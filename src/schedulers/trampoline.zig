@@ -37,9 +37,9 @@ pub const TrampolineScheduler = struct {
     max_depth: usize = 16,
     max_stack_bytes: usize = 4096,
 
-    /// Counts submit() calls in safety-checked builds so tests can assert that a
-    /// synchronous chain does not pay a hop per round. Always zero in release.
-    var submission_count: if (std.debug.runtime_safety) usize else void =
+    /// Counts this thread's submit() calls in safety-checked builds so tests can
+    /// assert that synchronous chains do not pay a hop per round. Zero otherwise.
+    threadlocal var submission_count: if (std.debug.runtime_safety) usize else void =
         if (std.debug.runtime_safety) 0 else {};
 
     pub fn submissions() usize {

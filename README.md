@@ -19,6 +19,9 @@ Detailed design notes are available in both English and Chinese under [`docs/`](
 
 ## Build and test
 
+ELF targets use Zig's new linker (`use_lld = false`, `use_new_linker = true`)
+for examples, tests, and microbenchmarks built through `build.zig`.
+
 ```sh
 zig build                  # Build the CPU, file I/O, and TCP echo examples
 zig build test             # Core, cancellation, shared-state, and generic I/O tests

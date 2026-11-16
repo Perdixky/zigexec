@@ -20,9 +20,8 @@ pub var inline_rounds: usize = 16;
 ///
 /// A round that completes synchronously is consumed by the `execute` call that
 /// started it, so an inline chain pays no per-round trampoline hop. A round
-/// that suspends completes later, off the loop's stack; that completion cleans
-/// up and owns the response itself. `inline` tells the two apart: it is true
-/// only while `child.start()` is on the stack.
+/// that suspends completes later, off the loop's stack. An atomic handshake
+/// hands off the response only after both start and child cleanup have finished.
 pub fn Repeat(comptime S: type, comptime until: bool) type {
     const fields = @typeInfo(S.Values).@"struct".field_types;
     if (until) {
@@ -43,18 +42,16 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                 child: c.OperationOf(S, *Op) = undefined,
                 started: StartGuard = .{},
                 child_connected: bool = false,
-                /// Advances on every child completion. `execute` snapshots this
-                /// across `child.start()`; an unchanged value means the round is
-                /// still in flight and will respond from its own completion.
-                completions: usize = 0,
-                /// True exactly while `child.start()` is on the stack. The
-                /// completion that arrives then must not drive its own
-                /// response; the loop that started it does.
-                inline_round: bool = false,
+                /// The second arrival (start returning or cleanup finishing)
+                /// owns delivery. Publishing completion also makes the outcome
+                /// and detached child visible to the starting thread.
+                phase: std.atomic.Value(Phase) = .init(.starting),
                 /// The terminal outcome of the round that just completed. Stays
                 /// `.none` while the loop should keep iterating.
                 terminal: Outcome = .none,
                 const Op = @This();
+
+                const Phase = enum(u8) { starting, waiting, completed };
 
                 const Outcome = union(enum) {
                     none,
@@ -97,14 +94,12 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                             c.connectChild(&self.child, self.sender, self);
                             self.child_connected = true;
                         }
-                        const before = self.completions;
-                        self.inline_round = true;
-                        self.child.start(); // May complete inline, or destroy self.
-                        self.inline_round = false;
-                        // The round suspended or completed on another thread.
-                        // Its own completion already delivered the terminal
-                        // result or resubmitted the next round.
-                        if (self.completions == before) return;
+                        self.phase.store(.starting, .monotonic);
+                        self.child.start();
+                        // If cleanup has not finished, hand off ownership. Its
+                        // continuation may now destroy self, so return without
+                        // accessing any operation storage afterwards.
+                        if (self.phase.swap(.waiting, .acq_rel) == .starting) return;
                         // Terminal: the round already detached its child, so the
                         // loop only has to deliver. This may destroy the
                         // operation, so nothing may be read afterwards.
@@ -147,15 +142,16 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                 /// was asynchronous, and recorded for the loop when it was not
                 /// (the loop delivers it once it stops iterating).
                 fn settle(self: *Op, outcome: Outcome) void {
-                    self.completions += 1;
-                    if (outcome != .none) self.terminal = outcome;
+                    self.terminal = outcome;
                     const Forward = struct {
                         op: *Op,
                         outcome: Outcome,
-                        on_stack: bool,
                         pub fn run(action: @This()) void {
                             const op = action.op;
-                            if (action.on_stack) return; // The loop owns delivery.
+                            // Publish only after cleanup has detached all child
+                            // resources. If start has not returned yet, the
+                            // starting thread owns delivery once it does.
+                            if (op.phase.swap(.completed, .acq_rel) == .starting) return;
                             switch (action.outcome) {
                                 .none => continue_round(op),
                                 .value => op.receiver.setValue(&.{}),
@@ -164,7 +160,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                             }
                         }
                     };
-                    self.cleanup(Forward{ .op = self, .outcome = outcome, .on_stack = self.inline_round });
+                    self.cleanup(Forward{ .op = self, .outcome = outcome });
                 }
 
                 fn continue_round(self: *Op) void {

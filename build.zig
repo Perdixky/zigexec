@@ -56,6 +56,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{.{ .name = "zigexec", .module = mod }},
         }) });
+        enableNewElfLinker(check);
         check.expect_errors = .{ .contains = case[1] };
         error_tests.dependOn(&check.step);
     }
@@ -137,4 +138,15 @@ pub fn build(b: *std.Build) void {
     const test_echo = b.step("test-echo", "Test the TCP echo example on loopback (requires Python 3)");
     test_echo.dependOn(&echo_test.step);
     test_echo.dependOn(&run_echo_unit.step);
+
+    for ([_]*std.Build.Step.Compile{ tests, io_tests, example, io_example, echo_example, micro, echo_unit }) |artifact| {
+        enableNewElfLinker(artifact);
+    }
+}
+
+fn enableNewElfLinker(artifact: *std.Build.Step.Compile) void {
+    if (artifact.root_module.resolved_target.?.result.ofmt == .elf) {
+        artifact.use_lld = false;
+        artifact.use_new_linker = true;
+    }
 }

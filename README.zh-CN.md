@@ -8,6 +8,9 @@
 
 ## 构建和测试
 
+ELF 目标通过 `build.zig` 构建的示例、测试与微基准均启用 Zig 新版链接器
+（`use_lld = false`、`use_new_linker = true`）。
+
 ```sh
 zig build                  # 构建 CPU、文件 I/O 与 TCP echo 示例
 zig build test             # 核心、取消、共享状态与通用 I/O 协议测试

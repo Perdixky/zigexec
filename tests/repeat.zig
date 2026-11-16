@@ -46,7 +46,7 @@ test "repeatInlineRounds tunes how many synchronous rounds share one hop" {
         const hops = ex.TrampolineScheduler.submissions() - before;
         // Every round still runs; only how many share a trampoline frame moves.
         try t.expectEqual(rounds, count);
-        try t.expectEqual(rounds / budget, hops);
+        if (std.debug.runtime_safety) try t.expectEqual(rounds / budget, hops) else try t.expectEqual(0, hops);
     }
 }
 
@@ -117,6 +117,73 @@ test "asynchronous repeats hand off drain ownership across completion threads" {
     const task = ex.readAllocator().startsOn(pool.getScheduler()).then(Tick, .{&count}).repeatUntil();
     try t.expect((try task.syncWait(.{ .allocator = t.allocator })) != null);
     try t.expectEqual(10_000, count);
+}
+
+test "repeat waits for asynchronous child cleanup after start returns" {
+    const DeferredCleanup = struct {
+        state: *State,
+        pub const Values = ex.Values(.{bool});
+        const State = struct {
+            entered: support.Event = .{},
+            release: support.Event = .{},
+            thread: ?std.Thread = null,
+            cleaned: std.atomic.Value(bool) = .init(false),
+        };
+        pub fn Operation(comptime R: type) type {
+            return struct {
+                state: *State,
+                receiver: ex.TypedReceiver(Values, R),
+                pub fn start(self: *@This()) void {
+                    const state = self.state;
+                    state.thread = std.Thread.spawn(.{}, complete, .{self}) catch @panic("thread spawn failed");
+                    // Completion has entered cleanup on another thread, but
+                    // cannot finish detaching the child until the test allows it.
+                    state.entered.wait();
+                }
+                fn complete(self: *@This()) void {
+                    self.receiver.setValue(&.{true});
+                }
+                pub fn cleanup(self: *@This(), continuation: anytype) void {
+                    const state = self.state;
+                    state.entered.set();
+                    state.release.wait();
+                    state.cleaned.store(true, .release);
+                    continuation.run();
+                }
+            };
+        }
+        pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
+            out.* = .{ .state = self.state, .receiver = .init(receiver) };
+        }
+    };
+    const Receiver = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        pub fn getEnv(_: *@This()) ex.Env {
+            return .{};
+        }
+        pub fn setValue(self: *@This(), _: *const ex.Values(.{})) void {
+            self.done.store(true, .release);
+        }
+        pub fn setError(_: *@This(), _: anyerror) void {
+            @panic("unexpected error");
+        }
+        pub fn setStopped(_: *@This()) void {
+            @panic("unexpected stop");
+        }
+    };
+    var state: DeferredCleanup.State = .{};
+    var receiver: Receiver = .{};
+    const sender = ex.asSender(DeferredCleanup{ .state = &state }).repeatUntil();
+    var op: ex.meta.OperationOf(@TypeOf(sender), *Receiver) = undefined;
+    sender.connectInto(&op, &receiver);
+    op.start();
+    const premature = receiver.done.load(.acquire);
+    // Always release and join, even when the regression is present.
+    state.release.set();
+    state.thread.?.join();
+    try t.expect(!premature);
+    try t.expect(state.cleaned.load(.acquire));
+    try t.expect(receiver.done.load(.acquire));
 }
 
 test "repeatUntil supports deferred expression composition" {
