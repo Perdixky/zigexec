@@ -4,13 +4,14 @@ const sync = @import("../detail/sync.zig");
 const Callback = @import("callback.zig");
 const Token = @import("token.zig");
 const Source = @This();
+pub const check_lifetime = std.debug.runtime_safety;
 
 requested: std.atomic.Value(bool) = .init(false),
 mutex: sync.Mutex = .{},
 finished: sync.Condition = .{},
 head: ?*Callback = null,
-running: usize = 0,
-registrations: usize = 0,
+running: if (check_lifetime) usize else void = if (check_lifetime) 0 else {},
+registrations: if (check_lifetime) usize else void = if (check_lifetime) 0 else {},
 
 pub fn token(self: *Source) Token {
     return .{ .source = self };
@@ -35,6 +36,7 @@ pub fn requestStop(self: *Source) bool {
 
 /// Check that all registrations and dispatches have ended before destroying a source.
 pub fn deinit(self: *Source) void {
+    if (!check_lifetime) return;
     self.mutex.lock();
     defer self.mutex.unlock();
     std.debug.assert(self.head == null and self.running == 0 and self.registrations == 0);
@@ -54,11 +56,11 @@ pub fn invokeLocked(self: *Source, callback: *Callback) void {
     callback.invocation = &invocation;
     const function = callback.function;
     const context = callback.context;
-    self.running += 1;
+    if (check_lifetime) self.running += 1;
     self.mutex.unlock();
     function(context);
     self.mutex.lock();
     if (!invocation.removed) callback.invocation = null;
-    self.running -= 1;
+    if (check_lifetime) self.running -= 1;
     self.finished.broadcast();
 }

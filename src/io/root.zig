@@ -35,3 +35,13 @@ pub const writeAll = @import("operations/transfer.zig").writeAll;
 pub const WriteAll = types.WriteAll;
 pub const recvExact = @import("operations/transfer.zig").recvExact;
 pub const RecvExact = types.RecvExact;
+
+pub const readable = @import("readiness.zig").readable;
+pub const writable = @import("readiness.zig").writable;
+pub const Poll = @import("readiness.zig").Poll;
+pub const copy = @import("copy.zig").copy;
+pub const Copy = @import("copy.zig").Copy;
+pub const CopyOptions = @import("copy.zig").Options;
+pub const Reader = @import("copy.zig").Reader;
+pub const Writer = @import("copy.zig").Writer;
+pub const Worker = @import("worker.zig");

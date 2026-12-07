@@ -4,7 +4,9 @@
 
 基于 **Zig 0.17 master** 的 sender/receiver 执行库，参考 [P2300](https://wg21.link/P2300R10) 与 [NVIDIA stdexec](https://github.com/NVIDIA/stdexec)。支持惰性组合、异步串联、并发汇合、线程池、可注册回调的取消、共享 sender，以及真实的 **io_uring 文件 / socket / 定时器 I/O**。
 
-库的协议、公共 API 和后端都不依赖 `std.Io`，无需 libc 或第三方库。目前提供 Linux futex 与 io_uring 后端。验证版本为 `0.17.0-dev.2127+e90365cd5`；master 的后续破坏性变更可能需要适配，不兼容 0.16。
+核心执行协议和 io_uring 后端直接使用 Linux 系统调用。高层域名解析在有界 worker 内使用 Zig 标准库。无需 libc 或第三方库。目前提供 Linux futex 与 io_uring 后端。验证版本为 `0.17.0-dev.2127+e90365cd5`；master 的后续破坏性变更可能需要适配，不兼容 0.16。
+
+Linux 高层网络、文件、时间和序列接口见[异步 I/O 使用指南](docs/async_io.zh-CN.md)。
 
 ## 构建和测试
 
@@ -191,14 +193,16 @@ _ = n;
 
 `ex.io` 是独立于具体后端的 sender 层，context 协议可接入其他实现。当前 io_uring 后端支持：
 
-- 文件：`openAt`、`readSome`、`writeSome`、`fsync`、`close`。
-- Socket：`accept`、`connect`、`recv`、`send`、处理短写的 `sendAll`。
+- 文件支持 `openAt`、`readSome`、`writeSome`、`readExact`、`writeAll`、`fsync` 和 `close`。
+- Socket 支持 `accept`、`connect`、`recv` 和 `send`。字节流可用 `recvExact` 读满缓冲区，或用 `sendAll` 完整发送。
 - 定时器：`sleepFor(context, nanoseconds)`；使用单调时钟。
 - 调度：`context.getScheduler().schedule()`。
 
 读写可能短传输；`readSome/recv` 返回 0 表示 EOF。文件 offset 显式传入，`io.current_offset` 表示使用当前偏移。buffer、path、socket address 和 fd 必须保持有效到完成；成功取得的 fd 由调用方关闭。对已取得 fd 的错误路径优先使用明确的 `defer` 清理，完整示例见 [io_uring 示例](examples/io_uring.zig)。
 
 context 自带一个 reactor 线程。I/O 完成后的 continuation 默认在该线程运行；CPU 密集任务使用 `.continuesOn(pool.getScheduler())` 转出。`shutdown()` 关闭新提交并取消剩余请求；`deinit()` 等待收尾并释放。取消会等原请求和取消请求的 CQE，避免 buffer 过早释放及地址复用问题。
+
+文件和网络的全量传输成功时返回字节数。非空的 exact 读取在填满前遇到 EOF 会返回 `error.UnexpectedEof`。高层资源和服务 API 的原始设计见[异步 I/O 库设计](docs/proposals/async-io-library.zh-CN.md)。
 
 更多生命周期、SQ 背压、内核要求和错误行为见 [io_uring 后端](docs/io_uring.zh-CN.md)。
 

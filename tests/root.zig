@@ -11,6 +11,7 @@ test {
     _ = @import("expressions.zig");
     _ = @import("type_api.zig");
     _ = @import("io.zig");
+    _ = @import("async_io.zig");
     _ = @import("stop_callback.zig");
     _ = @import("shared.zig");
     _ = @import("core.zig");

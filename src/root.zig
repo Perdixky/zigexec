@@ -150,3 +150,10 @@ pub const EnvOf = core.EnvOf;
 pub const StopCallbackFor = core.StopCallbackFor;
 pub const UnstoppableEnv = @import("execution/environment.zig").UnstoppableEnv;
 pub const NeverStopToken = @import("execution/environment.zig").NeverStopToken;
+
+pub const net = @import("net/root.zig");
+pub const fs = @import("fs/root.zig");
+pub const seq = @import("seq/root.zig");
+pub const time = @import("time/root.zig");
+pub const pipe = @import("io/pipe.zig");
+pub const sync = @import("sync/root.zig");

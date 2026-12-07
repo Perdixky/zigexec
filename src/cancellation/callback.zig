@@ -23,7 +23,7 @@ pub fn init(self: *Callback, token: Token, context: *anyopaque, function: *const
     self.* = .{ .source = token.source, .context = context, .function = function };
     const source = token.source orelse return;
     source.mutex.lock();
-    source.registrations += 1;
+    if (Source.check_lifetime) source.registrations += 1;
     if (source.requested.load(.acquire)) {
         source.invokeLocked(self);
     } else {
@@ -47,7 +47,7 @@ pub fn deinit(self: *Callback) void {
         }
         source.finished.waitForSignal(&source.mutex);
     }
-    source.registrations -= 1;
+    if (Source.check_lifetime) source.registrations -= 1;
     self.source = null;
     self.invocation = null;
 }

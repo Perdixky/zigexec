@@ -39,6 +39,17 @@ pub fn For(comptime Context: type) type {
         pub fn sleepFor(context: Context, nanoseconds: u64) SleepFor {
             return io.sleepFor(context, nanoseconds);
         }
+        pub const Poll = io.Poll(Context);
+        pub fn readable(context: Context, fd: i32) Poll {
+            return io.readable(context, fd);
+        }
+        pub fn writable(context: Context, fd: i32) Poll {
+            return io.writable(context, fd);
+        }
+        pub const SleepUntil = @import("../time/root.zig").SleepUntil(Context);
+        pub fn sleepUntil(context: Context, deadline: @import("../time/root.zig").Instant) SleepUntil {
+            return @import("../time/root.zig").sleepUntil(context, deadline);
+        }
         pub const OpenAt = io.OpenAt(Context);
         pub fn openAt(context: Context, dir: i32, path: [:0]const u8, flags: u32, mode: u32) OpenAt {
             return io.openAt(context, dir, path, flags, mode);

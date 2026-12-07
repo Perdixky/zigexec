@@ -758,3 +758,7 @@ test "file exact transfers preserve position and stream exact receive reports pr
     try t.expectError(error.UnexpectedEof, Io.recvExact(context, sockets[1], &buf).syncWait(.{}));
     try t.expectEqual(@as(u8, '!'), buf[0]);
 }
+
+test {
+    _ = @import("async_io_uring.zig");
+}

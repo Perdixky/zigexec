@@ -15,7 +15,16 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "zigexec", .module = mod }},
     }) });
     const run_tests = b.addRunArtifact(tests);
-    b.step("test", "Run the sender/receiver tests").dependOn(&run_tests.step);
+    const test_step = b.step("test", "Run the sender/receiver tests");
+    test_step.dependOn(&run_tests.step);
+    const resolver_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/net/address_lookup.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    enableNewElfLinker(resolver_tests);
+    const run_resolver_tests = b.addRunArtifact(resolver_tests);
+    test_step.dependOn(&run_resolver_tests.step);
 
     const error_tests = b.step("test-errors", "Verify compile-time API diagnostics");
     const let_value_operand_error = "zigexec.letValue: expected a sender factory type, a sender value, or an upstream() subchain (sender values require Values, Operation(R), and connectInto)";
@@ -72,7 +81,7 @@ pub fn build(b: *std.Build) void {
     const run_io_tests = b.addRunArtifact(io_tests);
     b.step("test-io", "Run real io_uring integration tests (requires Linux io_uring)").dependOn(&run_io_tests.step);
     const all_tests = b.step("test-all", "Run unit and io_uring integration tests");
-    all_tests.dependOn(&run_tests.step);
+    all_tests.dependOn(test_step);
     all_tests.dependOn(error_tests);
     all_tests.dependOn(&run_io_tests.step);
 
@@ -111,6 +120,21 @@ pub fn build(b: *std.Build) void {
     const run_echo = b.addRunArtifact(echo_example);
     run_echo.addPassthruArgs();
     b.step("run-echo", "Run the io_uring TCP echo server (pass --help for options)").dependOn(&run_echo.step);
+    const async_echo = b.addExecutable(.{
+        .name = "zigexec-async-echo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/async_echo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zigexec", .module = mod }},
+        }),
+    });
+    enableNewElfLinker(async_echo);
+    b.installArtifact(async_echo);
+    const run_async_echo = b.addRunArtifact(async_echo);
+    run_async_echo.addPassthruArgs();
+    b.step("run-async-echo", "Run the scoped TCP echo server").dependOn(&run_async_echo.step);
+
     const micro = b.addExecutable(.{
         .name = "zigexec-micro",
         .root_module = b.createModule(.{

@@ -9,13 +9,15 @@ composition, asynchronous sequencing, concurrent joins, thread pools,
 callback-based cancellation, shared senders, and real **io_uring file,
 socket, and timer I/O**.
 
-The protocol, public API, and backends do not depend on `std.Io`, libc, or
-third-party libraries. Linux futex and io_uring backends are currently
-available. The tested compiler version is
+The execution protocol and io_uring backend use Linux system calls. The
+high-level resolver calls the Zig standard library on a bounded worker. The
+library needs no libc or third-party dependencies. The tested compiler version is
 `0.17.0-dev.2127+e90365cd5`; later breaking changes on Zig master may require
 updates, and Zig 0.16 is not supported.
 
 Detailed design notes are available in both English and Chinese under [`docs/`](docs/).
+
+See the [async I/O guide](docs/async_io.zh-CN.md) for scoped network and file resources, sequences, and timers.
 
 ## Build and test
 
@@ -242,8 +244,8 @@ _ = n;
 
 The backend supports:
 
-- Files: `openAt`, `readSome`, `writeSome`, `fsync`, and `close`.
-- Sockets: `accept`, `connect`, `recv`, `send`, and short-write-safe `sendAll`.
+- File senders include `openAt`, `readSome`, `writeSome`, `readExact`, `writeAll`, `fsync`, and `close`.
+- Socket senders include `accept`, `connect`, `recv`, and `send`. Use `recvExact` to fill a buffer from a byte stream and `sendAll` to send a complete slice.
 - Timers: `sleepFor(context, nanoseconds)` using a monotonic clock.
 - Scheduling: `context.getScheduler().schedule()`.
 
