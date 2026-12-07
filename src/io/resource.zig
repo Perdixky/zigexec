@@ -53,7 +53,7 @@ pub const Control = struct {
     }
 };
 
-pub fn Close(comptime Context: type) type {
+fn CloseImpl(comptime Context: type) type {
     return struct {
         context: Context,
         control: *Control,
@@ -113,6 +113,7 @@ pub fn Owner(comptime View: type, comptime Context: type) type {
         control: Control = .{},
         context: Context = undefined,
         const Self = @This();
+        pub const Close = ex.Sender(CloseImpl(Context));
 
         pub fn adopt(self: *Self, context: Context, fd: i32) void {
             std.debug.assert(self.control.fd == -1 and fd >= 0);
@@ -141,8 +142,8 @@ pub fn Owner(comptime View: type, comptime Context: type) type {
         }
         /// Close cancels outstanding operations. The sender retires once all
         /// borrowed operations and their cleanup have finished.
-        pub fn close(self: *Self) ex.Sender(Close(Context)) {
-            return ex.asSender(Close(Context){ .context = self.context, .control = &self.control });
+        pub fn close(self: *Self) Close {
+            return ex.asSender(CloseImpl(Context){ .context = self.context, .control = &self.control });
         }
     };
 }
@@ -323,7 +324,7 @@ pub fn Scoped(comptime Context: type, comptime View: type, comptime Acquire: typ
                 acquire: ex.meta.OperationOf(Acquire, *Op) = undefined,
                 use: ex.meta.OperationOf(Use, UseReceiver) = undefined,
                 use_connected: bool = false,
-                close_op: ex.meta.OperationOf(ex.Sender(Close(Context)), CloseReceiver) = undefined,
+                close_op: ex.meta.OperationOf(Owner(View, Context).Close, CloseReceiver) = undefined,
                 receiver: ex.TypedReceiver(Values, R),
                 result: ex.Completion(Values) = undefined,
                 const Op = @This();

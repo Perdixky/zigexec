@@ -176,7 +176,8 @@ pub fn Shared(comptime S: type) type {
         }
         /// Keep an owner alive until this view's operation is started. Started
         /// subscriptions and upstream work retain their own references.
-        pub fn sender(self: Self) fluent.Sender(View) {
+        pub const Sender = fluent.Sender(View);
+        pub fn sender(self: Self) Sender {
             return fluent.asSender(View{ .state = self.state });
         }
         pub fn requestStop(self: Self) bool {

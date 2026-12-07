@@ -6,7 +6,8 @@ const Queue = @import("../detail/queue.zig").Queue;
 const Scheduled = @import("../detail/scheduled.zig").Scheduled;
 pub const QueueScheduler = struct {
     queue: *Queue,
-    pub fn schedule(self: QueueScheduler) fluent.Sender(Scheduled(QueueScheduler)) {
+    pub const Schedule = fluent.Sender(Scheduled(QueueScheduler));
+    pub fn schedule(self: QueueScheduler) Schedule {
         return fluent.asSender(Scheduled(QueueScheduler){ .scheduler = self });
     }
     pub fn submit(self: QueueScheduler, task: *Task) error{SchedulerStopped}!void {

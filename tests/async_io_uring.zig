@@ -50,15 +50,16 @@ fn echoRound(fd: i32) !void {
 test "serve admits only a bounded number of sessions and cancellation leaves another service alive" {
     const context = try ex.IoUring.init(t.allocator, .{ .entries = 4 });
     defer context.deinit();
+    const Stream = ex.net.TcpStreamView(C);
     const Handler = struct {
         count: *std.atomic.Value(usize),
         const Consume = struct {
-            stream: ex.net.TcpStreamView(C),
-            pub fn call(self: @This(), bytes: []const u8) @TypeOf(@as(ex.net.TcpStreamView(C), undefined).sendAll(undefined)) {
+            stream: Stream,
+            pub fn call(self: @This(), bytes: []const u8) Stream.SendAll {
                 return self.stream.sendAll(bytes);
             }
         };
-        pub fn call(self: @This(), stream: ex.net.TcpStreamView(C)) ex.Sender(ex.seq.ForEach(ex.net.ChunkSequence(C), Consume)) {
+        pub fn call(self: @This(), stream: Stream) ex.seq.ForEach(Stream.Chunks, Consume) {
             _ = self.count.fetchAdd(1, .release);
             return ex.seq.forEach(stream.chunks(.{}), Consume{ .stream = stream });
         }

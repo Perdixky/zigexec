@@ -21,12 +21,12 @@ The context prefers deferred task running when supported and can fall back to a 
 
 ## Choose a scheduling boundary
 
-| API | Where the work goes |
-|---|---|
-| `ctx.getScheduler().schedule()` | The reactor's task queue |
-| `ctx.getScheduler().scheduleNop()` | A kernel NOP and its CQE |
-| `Io.readSome(ctx, fd, buffer, offset)` | A kernel I/O request |
-| `sender.continuesOn(pool.getScheduler())` | Delivery of completion on a separate pool |
+| API | Result type | Where the work goes |
+|---|---|---|
+| `ctx.getScheduler().schedule()` | `IoUring.Scheduler.Schedule` | The reactor's task queue |
+| `ctx.getScheduler().scheduleNop()` | `IoUring.Scheduler.ScheduleNop` | A kernel NOP and its CQE |
+| `Io.readSome(ctx, fd, buffer, offset)` | `Io.ReadSome` | A kernel I/O request |
+| `sender.continuesOn(pool.getScheduler())` | `Sender.ContinuesOn(PoolScheduler)` | Delivery of completion on a separate pool |
 
 Requests submitted by other threads wake the reactor. When the SQ is temporarily full, requests wait in the backend queue. The reactor drains CQEs and dispatches default I/O continuations. Move CPU-heavy work off the reactor if it could delay other completions.
 

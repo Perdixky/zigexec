@@ -2,7 +2,11 @@
 const io = @import("root.zig");
 pub fn For(comptime Context: type) type {
     return struct {
-        pub const Schedule = io.Schedule(Context);
+        pub const ScheduleNop = io.ScheduleNop(Context);
+        pub const Schedule = ScheduleNop;
+        pub fn scheduleNop(context: Context) ScheduleNop {
+            return io.scheduleNop(context);
+        }
         pub const ReadSome = io.ReadSome(Context);
         pub fn readSome(context: Context, fd: i32, buffer: []u8, offset: u64) ReadSome {
             return io.readSome(context, fd, buffer, offset);
@@ -39,16 +43,18 @@ pub fn For(comptime Context: type) type {
         pub fn sleepFor(context: Context, nanoseconds: u64) SleepFor {
             return io.sleepFor(context, nanoseconds);
         }
+        pub const Readable = io.Readable(Context);
+        pub const Writable = io.Writable(Context);
         pub const Poll = io.Poll(Context);
-        pub fn readable(context: Context, fd: i32) Poll {
+        pub fn readable(context: Context, fd: i32) Readable {
             return io.readable(context, fd);
         }
-        pub fn writable(context: Context, fd: i32) Poll {
+        pub fn writable(context: Context, fd: i32) Writable {
             return io.writable(context, fd);
         }
-        pub const SleepUntil = @import("../time/root.zig").SleepUntil(Context);
+        pub const SleepUntil = io.SleepUntil(Context);
         pub fn sleepUntil(context: Context, deadline: @import("../time/root.zig").Instant) SleepUntil {
-            return @import("../time/root.zig").sleepUntil(context, deadline);
+            return io.sleepUntil(context, deadline);
         }
         pub const OpenAt = io.OpenAt(Context);
         pub fn openAt(context: Context, dir: i32, path: [:0]const u8, flags: u32, mode: u32) OpenAt {

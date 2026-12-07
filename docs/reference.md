@@ -4,6 +4,25 @@
 
 Examples use `const ex = @import("zigexec");`. Start with the guide for a complete usage example. Use the source link to inspect exact types and signatures.
 
+## Method and return type names
+
+Use lower camel case to construct a sender or sequence and upper camel case to name its exact type in a return declaration or field.
+
+| Value expression | Return type |
+|---|---|
+| `stream.sendAll(bytes)` | `Stream.SendAll` |
+| `listener.accept()` | `Listener.Accept` |
+| `file.readAt(buffer, offset)` | `File.ReadAt` |
+| `socket.recvFrom(buffer)` | `Socket.RecvFrom` |
+| `scheduler.schedule()` | `Scheduler.Schedule` |
+| `channel.receive()` | `Channel.Receive` |
+| `ex.io.readable(ctx, fd)` | `ex.io.Readable(Context)` |
+| `ex.net.serveOn(listener, options, handler)` | `ex.net.ServeOn(Context, Handler)` |
+| `ex.seq.forEach(sequence, handler)` | `ex.seq.ForEach(Sequence, Handler)` |
+| `ex.time.withTimeout(ctx, work, ns)` | `ex.time.WithTimeout(Context, Work)` |
+
+Here `Stream`, `Listener`, `File` and `Socket` are view types specialized for a context. A sender facade already exposes its implementation type through `.Implementation`. Synchronous helpers such as `pipe.open` and consumers such as `syncWait` return ordinary results.
+
 ## Execution
 
 | Need | API | Guide and source |

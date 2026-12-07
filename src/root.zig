@@ -16,6 +16,7 @@ pub const Then = types.Then;
 pub const UponError = types.UponError;
 pub const UponStopped = types.UponStopped;
 pub const LetValue = types.LetValue;
+pub const Upstream = @import("expressions/upstream.zig").Upstream;
 pub const upstream = @import("expressions/upstream.zig").upstream;
 pub const Fn = @import("callbacks/function.zig").Fn;
 const initCallback = @import("callbacks/init.zig").init;
@@ -24,6 +25,7 @@ pub const LetStopped = types.LetStopped;
 pub const WhenAll = types.WhenAll;
 pub const WhenAny = types.WhenAny;
 pub const Associated = @import("algorithms/associate.zig").Associated;
+pub const Associate = Associated;
 pub const associate = @import("algorithms/associate.zig").associate;
 pub const Bulk = types.Bulk;
 pub const Repeat = types.Repeat;
@@ -34,6 +36,7 @@ pub const StartsOn = types.StartsOn;
 pub const ContinuesOn = types.ContinuesOn;
 pub const Bind = @import("callbacks/bind.zig").Bind;
 pub const bind = @import("callbacks/bind.zig").bind;
+pub const AsSender = Sender;
 pub const asSender = fluent.asSender;
 
 pub const Env = core.Env;
@@ -128,6 +131,8 @@ pub const RunLoop = @import("schedulers/run_loop.zig").RunLoop;
 pub const syncWait = wait.syncWait;
 
 pub const Shared = @import("algorithms/split.zig").Shared;
+pub const Split = Shared;
+pub const SplitWithScheduler = Shared;
 pub const split = @import("algorithms/split.zig").split;
 pub const splitWithScheduler = @import("algorithms/split.zig").splitWithScheduler;
 

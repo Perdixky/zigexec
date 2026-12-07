@@ -9,7 +9,8 @@ pub const Association = Simple.Association;
 pub const Join = Simple.Join;
 pub const Token = struct {
     scope: *Self,
-    pub fn wrap(self: @This(), sender: anytype) ex.WithStopToken(@TypeOf(sender)) {
+    pub const Wrap = ex.WithStopToken;
+    pub fn wrap(self: @This(), sender: anytype) Wrap(@TypeOf(sender)) {
         return ex.withStopToken(sender, self.scope.stop.token());
     }
     pub fn tryAssociate(self: @This()) Association {

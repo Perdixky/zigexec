@@ -43,7 +43,7 @@ Explicit acquisition senders such as `fs.openFile` transfer ownership through a 
 ```zig
 const C = *ex.IoUring;
 const File = ex.fs.File(C);
-const Open = ex.meta.ReturnOf(ex.fs.openFile, .{ C, i32, [:0]const u8, ex.fs.OpenOptions });
+const Open = ex.fs.OpenFile(C);
 const Take = struct {
     owner: *File,
     pub fn call(self: @This(), ticket: ex.meta.ValueOf(Open)) !void {
@@ -54,7 +54,8 @@ const Take = struct {
 var owner: File = .{};
 const open = ex.fs.openFile(ctx, ex.fs.cwd, "/dev/null", .{});
 _ = (try open.then(Take, .{&owner}).syncWait(.{})) orelse return;
-_ = try owner.close().syncWait(.{});
+const close: File.Close = owner.close();
+_ = try close.syncWait(.{});
 ```
 
 `owner.view()` borrows a live handle. `owner.close()` returns a sender that closes admission, asks in-flight borrowers to stop, and waits for them to retire before closing the descriptor. Wait for that sender before reusing the owner storage. To give the fd back to raw-fd code, call `owner.release()` after outstanding borrows have retired.

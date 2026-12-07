@@ -36,7 +36,7 @@ fn retire(self: *Worker) void {
     _ = self.active.fetchSub(1, .release);
 }
 
-pub fn Job(comptime Spec: type) type {
+fn JobImpl(comptime Spec: type) type {
     return struct {
         worker: ?*Worker,
         spec: Spec,
@@ -83,6 +83,10 @@ pub fn Job(comptime Spec: type) type {
     };
 }
 
-pub fn job(worker: ?*Worker, spec: anytype) ex.Sender(Job(@TypeOf(spec))) {
-    return ex.asSender(Job(@TypeOf(spec)){ .worker = worker, .spec = spec });
+pub fn Job(comptime Spec: type) type {
+    return ex.Sender(JobImpl(Spec));
+}
+
+pub fn job(worker: ?*Worker, spec: anytype) Job(@TypeOf(spec)) {
+    return ex.asSender(JobImpl(@TypeOf(spec)){ .worker = worker, .spec = spec });
 }

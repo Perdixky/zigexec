@@ -6,7 +6,7 @@ const sync = @import("../../detail/sync.zig");
 const submitter = @import("submission.zig");
 const Description = @import("../../io/request.zig").Description;
 const decode = @import("completion.zig").decode;
-const nop = @import("../../io/operations/nop.zig").schedule;
+const io = @import("../../io/root.zig");
 const fluent = @import("../../execution/sender.zig");
 const Scheduled = @import("../../detail/scheduled.zig").Scheduled;
 const Context = @This();
@@ -168,17 +168,20 @@ pub fn deinit(self: *Context) void {
 
 pub const Scheduler = struct {
     context: *Context,
+    pub const Schedule = fluent.Sender(Scheduled(Scheduler));
+    pub const ScheduleNop = io.ScheduleNop(*Context);
+
     /// Allocation-free enqueue used by Env's type-erased start scheduler.
     pub fn submit(self: Scheduler, task: *Task) error{ContextClosed}!void {
         return self.context.submitTask(task);
     }
     /// Enqueue a reactor task. Tasks accepted before shutdown are drained.
-    pub fn schedule(self: Scheduler) fluent.Sender(Scheduled(Scheduler)) {
+    pub fn schedule(self: Scheduler) Schedule {
         return fluent.asSender(Scheduled(Scheduler){ .scheduler = self });
     }
     /// Submit a kernel IORING_OP_NOP and wait for its completion.
-    pub fn scheduleNop(self: Scheduler) @TypeOf(nop(self.context)) {
-        return nop(self.context);
+    pub fn scheduleNop(self: Scheduler) ScheduleNop {
+        return io.scheduleNop(self.context);
     }
 };
 pub fn getScheduler(self: *Context) Scheduler {

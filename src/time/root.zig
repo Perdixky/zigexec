@@ -18,6 +18,7 @@ pub const Instant = struct {
     }
 };
 
+pub const SleepFor = ex.io.SleepFor;
 pub const sleepFor = ex.io.sleepFor;
 
 pub fn SleepUntil(comptime Context: type) type {
@@ -91,12 +92,17 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
     };
 }
 
-pub fn withDeadline(context: anytype, target: anytype, deadline: Instant) ex.Sender(Deadline(@TypeOf(context), @TypeOf(target))) {
+pub fn WithDeadline(comptime Context: type, comptime Target: type) type {
+    return ex.Sender(Deadline(Context, Target));
+}
+pub const WithTimeout = WithDeadline;
+
+pub fn withDeadline(context: anytype, target: anytype, deadline: Instant) WithDeadline(@TypeOf(context), @TypeOf(target)) {
     const D = Deadline(@TypeOf(context), @TypeOf(target));
     return ex.asSender(D{ .context = context, .target = target, .limit = .{ .absolute = deadline } });
 }
 
-pub fn withTimeout(context: anytype, target: anytype, nanoseconds: u64) ex.Sender(Deadline(@TypeOf(context), @TypeOf(target))) {
+pub fn withTimeout(context: anytype, target: anytype, nanoseconds: u64) WithTimeout(@TypeOf(context), @TypeOf(target)) {
     const D = Deadline(@TypeOf(context), @TypeOf(target));
     return ex.asSender(D{ .context = context, .target = target, .limit = .{ .relative = nanoseconds } });
 }
@@ -129,7 +135,11 @@ fn Clock(comptime Context: type) type {
     };
 }
 
-pub fn ticks(context: anytype, period: u64) !ex.seq.Pull(Clock(@TypeOf(context))) {
+pub fn Ticks(comptime Context: type) type {
+    return ex.seq.Pull(Clock(Context));
+}
+
+pub fn ticks(context: anytype, period: u64) !Ticks(@TypeOf(context)) {
     if (period == 0) return error.InvalidPeriod;
     return .{ .producer = .{ .context = context, .period = period } };
 }

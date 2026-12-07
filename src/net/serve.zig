@@ -29,7 +29,7 @@ fn Service(comptime C: type, comptime F: type) type {
     const View = net.TcpStreamView(C);
     const Result = callable.InvokeResult(F, ex.Values(.{View}));
     const Work = callable.Payload(Result);
-    const Accept = net.AcceptedLeaf(C);
+    const Accept = net.ListenerView(C).AcceptRaw;
     const SemaphoreAcquire = @TypeOf(@as(*ex.sync.Semaphore, undefined).acquire());
 
     return struct {
@@ -95,7 +95,7 @@ fn Service(comptime C: type, comptime F: type) type {
                 handler: F,
                 association: ex.CountingScope.Association,
                 work: ex.Connection(Work, *Session) = undefined,
-                close_op: ex.meta.OperationOf(ex.Sender(res.Close(C)), CloseReceiver) = undefined,
+                close_op: ex.meta.OperationOf(net.TcpStream(C).Close, CloseReceiver) = undefined,
                 failure: ?anyerror = null,
 
                 pub fn getEnv(self: *Session) ex.Env {
@@ -324,22 +324,26 @@ fn UseListener(comptime C: type, comptime F: type) type {
     return struct {
         handler: F,
         options: Options,
-        pub fn call(self: @This(), listener: net.ListenerView(C)) ex.Sender(Service(C, F)) {
-            return ex.asSender(Service(C, F){ .handler = self.handler, .options = self.options, .listener = listener });
+        pub fn call(self: @This(), listener: net.ListenerView(C)) ServeOn(C, F) {
+            return serveOn(listener, self.options, self.handler);
         }
     };
 }
 
 pub fn Serve(comptime C: type, comptime F: type) type {
-    return ex.Sender(res.Scoped(C, net.ListenerView(C), net.BoundListener(C), UseListener(C, F)));
+    return net.WithListener(C, UseListener(C, callable.Stored(F)));
 }
 
-pub fn serve(context: anytype, endpoint: net.Endpoint, options: Options, handler: anytype) Serve(@TypeOf(context), callable.Stored(@TypeOf(handler))) {
+pub fn serve(context: anytype, endpoint: net.Endpoint, options: Options, handler: anytype) Serve(@TypeOf(context), @TypeOf(handler)) {
     return net.withListener(context, endpoint, options.listen, UseListener(@TypeOf(context), callable.Stored(@TypeOf(handler))){ .handler = handler, .options = options });
 }
 
+pub fn ServeOn(comptime C: type, comptime Handler: type) type {
+    return ex.Sender(Service(C, callable.Stored(Handler)));
+}
+
 /// Run the bounded accept loop on an already-bound listener.
-pub fn serveOn(listener: anytype, options: Options, handler: anytype) ex.Sender(Service(@FieldType(@TypeOf(listener), "context"), callable.Stored(@TypeOf(handler)))) {
+pub fn serveOn(listener: anytype, options: Options, handler: anytype) ServeOn(@FieldType(@TypeOf(listener), "context"), @TypeOf(handler)) {
     const S = Service(@FieldType(@TypeOf(listener), "context"), callable.Stored(@TypeOf(handler)));
     return ex.asSender(S{ .listener = listener, .options = options, .handler = handler });
 }

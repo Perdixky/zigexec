@@ -179,6 +179,21 @@ test "I/O named types match every constructor without running I/O" {
     try t.expectEqual(Io.Schedule, M.ReturnOf(ex.IoUring.Scheduler.scheduleNop, .{ex.IoUring.Scheduler}));
 }
 
+test "TCP stream methods return their named sender and sequence types" {
+    inline for (.{ *MockIo, *ex.IoUring }) |Context| {
+        const Stream = ex.net.TcpStreamView(Context);
+        const M = ex.meta;
+        try t.expectEqual(Stream.Recv, M.ReturnOf(Stream.recv, .{ Stream, []u8 }));
+        try t.expectEqual(Stream.ReadSome, M.ReturnOf(Stream.readSome, .{ Stream, []u8 }));
+        try t.expectEqual(Stream.RecvExact, M.ReturnOf(Stream.recvExact, .{ Stream, []u8 }));
+        try t.expectEqual(Stream.Send, M.ReturnOf(Stream.send, .{ Stream, []const u8 }));
+        try t.expectEqual(Stream.SendAll, M.ReturnOf(Stream.sendAll, .{ Stream, []const u8 }));
+        try t.expectEqual(Stream.WriteAll, M.ReturnOf(Stream.writeAll, .{ Stream, []const u8 }));
+        try t.expectEqual(Stream.ShutdownWrite, M.ReturnOf(Stream.shutdownWrite, .{Stream}));
+        try t.expectEqual(Stream.Chunks, M.ReturnOf(Stream.chunks, .{ Stream, ex.net.ChunkOptions }));
+    }
+}
+
 test "meta helpers describe operations and do not execute factories" {
     const Probe = struct {
         pub fn getEnv(_: *@This()) ex.Env {
@@ -211,4 +226,168 @@ test "tuple callbacks infer arbitrary upstream arity including an empty tuple" {
     };
     try t.expectEqual(0, (try ex.just(.{}).then(Sum, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
     try t.expectEqual(42, (try ex.just(.{ 20, 21, 1 }).then(Sum, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+}
+
+fn expectNamedMethod(comptime Namespace: type, comptime method: []const u8, comptime args: anytype) !void {
+    const name = comptime [_]u8{std.ascii.toUpper(method[0])} ++ method[1..];
+    try t.expectEqual(@field(Namespace, name), ex.meta.ReturnOf(@field(Namespace, method), args));
+}
+
+test "resource view methods have named result types" {
+    const C = *MockIo;
+    const File = ex.fs.FileView(C);
+    const Dir = ex.fs.DirView(C);
+    const Listener = ex.net.ListenerView(C);
+    const Socket = ex.net.DatagramSocketView(C);
+
+    inline for (.{ "readSome", "readExact" }) |name|
+        try expectNamedMethod(File, name, .{ File, []u8 });
+    inline for (.{ "writeSome", "writeAll" }) |name|
+        try expectNamedMethod(File, name, .{ File, []const u8 });
+    inline for (.{ "readAt", "readExactAt" }) |name|
+        try expectNamedMethod(File, name, .{ File, []u8, u64 });
+    inline for (.{ "writeAt", "writeAllAt" }) |name|
+        try expectNamedMethod(File, name, .{ File, []const u8, u64 });
+    inline for (.{ "fsync", "readable", "writable" }) |name|
+        try expectNamedMethod(File, name, .{File});
+
+    try expectNamedMethod(Dir, "statAt", .{ Dir, [:0]const u8, ex.fs.StatOptions });
+    try expectNamedMethod(Dir, "renameAt", .{ Dir, [:0]const u8, Dir, [:0]const u8, u32 });
+    try expectNamedMethod(Dir, "unlinkAt", .{ Dir, [:0]const u8, u32 });
+    try expectNamedMethod(Dir, "fsync", .{Dir});
+    try expectNamedMethod(Dir, "entries", .{ Dir, ex.fs.EntriesOptions });
+    try expectNamedMethod(Listener, "connections", .{Listener});
+    try expectNamedMethod(Listener, "accept", .{Listener});
+    try expectNamedMethod(Listener, "acceptRaw", .{Listener});
+    try expectNamedMethod(Socket, "recvFrom", .{ Socket, []u8 });
+    try expectNamedMethod(Socket, "sendTo", .{ Socket, []const u8, ex.net.Endpoint });
+
+    inline for (.{ ex.fs.File(C), ex.fs.Dir(C), ex.net.TcpStream(C), ex.net.Listener(C), ex.net.DatagramSocket(C) }) |Owner|
+        try expectNamedMethod(Owner, "close", .{*Owner});
+}
+
+test "free resource constructors and sequence consumers return public sender types" {
+    const C = *MockIo;
+    const Endpoint = ex.net.Endpoint;
+    const Stream = ex.net.TcpStreamView(C);
+    const Listener = ex.net.ListenerView(C);
+    const File = ex.fs.FileView(C);
+    const Dir = ex.fs.DirView(C);
+    const Use = struct {
+        pub fn call(_: @This(), _: anytype) ex.Just(.{}) {
+            return ex.just(.{});
+        }
+    };
+    const FileUse = struct {
+        fn call(_: File) ex.Just(.{}) {
+            return ex.just(.{});
+        }
+    };
+
+    try t.expectEqual(ex.net.Listen(C), ex.net.unix.Listen(C));
+    try t.expectEqual(ex.net.Dial(C), ex.net.unix.Dial(C));
+    try t.expectEqual(ex.net.BindDatagram(C), ex.net.unix.BindDatagram(C));
+    try t.expectEqual(ex.net.BindListener(C), @TypeOf(ex.net.bindListener(@as(C, undefined), undefined, .{})));
+    try t.expectEqual(ex.net.DialRaw(C), @TypeOf(ex.net.dialRaw(@as(C, undefined), undefined, .{})));
+    try t.expectEqual(ex.net.WithListener(C, Use), @TypeOf(ex.net.withListener(@as(C, undefined), undefined, .{}, Use{})));
+    try t.expectEqual(ex.net.WithConnection(C, Use), @TypeOf(ex.net.withConnection(@as(C, undefined), undefined, .{}, Use{})));
+    try t.expectEqual(ex.net.Serve(C, Use), @TypeOf(ex.net.serve(@as(C, undefined), @as(Endpoint, undefined), .{}, Use{})));
+    try t.expectEqual(ex.net.ServeOn(C, Use), @TypeOf(ex.net.serveOn(@as(Listener, undefined), .{}, Use{})));
+    try t.expectEqual(ex.fs.OpenFile(C), @TypeOf(ex.fs.openFile(@as(C, undefined), ex.fs.cwd, ".", .{})));
+    try t.expectEqual(ex.fs.WithFile(C, @TypeOf(FileUse.call)), @TypeOf(ex.fs.withFile(@as(C, undefined), ex.fs.cwd, ".", .{}, FileUse.call)));
+    try t.expectEqual(ex.fs.WithDir(C, Use), @TypeOf(ex.fs.withDir(@as(C, undefined), @as(Dir, undefined), ".", Use{})));
+    try t.expectEqual(ex.seq.ForEach(Stream.Chunks, Use), @TypeOf(ex.seq.forEach(@as(Stream.Chunks, undefined), Use{})));
+}
+
+test "poll, copy, timer and synchronization methods have public result types" {
+    const C = *MockIo;
+    const M = ex.meta;
+    const Io = ex.io.For(C);
+    const Reader = ex.io.Reader(C);
+    const Writer = ex.io.Writer(C);
+    const Channel = ex.sync.Channel(u32);
+    const Target = ex.Just(.{i64});
+    const JobSpec = struct {
+        pub const Values = ex.Values(.{});
+        pub fn run(_: @This()) !Values {
+            return .{};
+        }
+    };
+
+    try expectNamedMethod(Io, "readable", .{ C, i32 });
+    try expectNamedMethod(Io, "writable", .{ C, i32 });
+    try expectNamedMethod(Io, "sleepUntil", .{ C, ex.time.Instant });
+    try expectNamedMethod(Io, "scheduleNop", .{C});
+    try expectNamedMethod(Reader, "readSome", .{ Reader, []u8 });
+    try expectNamedMethod(Writer, "writeAll", .{ Writer, []const u8 });
+    try t.expectEqual(ex.io.Copy(Reader, Writer), M.ReturnOf(ex.io.copy, .{ Reader, Writer, []u8, ex.io.CopyOptions }));
+    try t.expectEqual(ex.pipe.Copy(Reader, Writer), M.ReturnOf(ex.pipe.copy, .{ Reader, Writer, []u8, ex.io.CopyOptions }));
+    try t.expectEqual(ex.io.Readable(C), M.ReturnOf(ex.io.readable, .{ C, i32 }));
+    try t.expectEqual(ex.io.Writable(C), M.ReturnOf(ex.io.writable, .{ C, i32 }));
+    try t.expectEqual(ex.pipe.Readable(C), M.ReturnOf(ex.pipe.readable, .{ C, i32 }));
+    try t.expectEqual(ex.pipe.Writable(C), M.ReturnOf(ex.pipe.writable, .{ C, i32 }));
+    try t.expectEqual(ex.time.SleepFor(C), M.ReturnOf(ex.time.sleepFor, .{ C, u64 }));
+    try t.expectEqual(ex.io.SleepUntil(C), M.ReturnOf(ex.io.sleepUntil, .{ C, ex.time.Instant }));
+    try t.expectEqual(ex.time.WithDeadline(C, Target), M.ReturnOf(ex.time.withDeadline, .{ C, Target, ex.time.Instant }));
+    try t.expectEqual(ex.time.WithTimeout(C, Target), M.ReturnOf(ex.time.withTimeout, .{ C, Target, u64 }));
+    try t.expectEqual(ex.time.Ticks(C), @typeInfo(M.ReturnOf(ex.time.ticks, .{ C, u64 })).error_union.payload);
+    try t.expectEqual(ex.io.Worker.Job(JobSpec), M.ReturnOf(ex.io.Worker.job, .{ ?*ex.io.Worker, JobSpec }));
+    try expectNamedMethod(Channel, "send", .{ *Channel, u32 });
+    try expectNamedMethod(Channel, "receive", .{*Channel});
+    try expectNamedMethod(ex.sync.Semaphore, "acquire", .{*ex.sync.Semaphore});
+}
+
+test "scheduler and owner sender methods have named result types" {
+    inline for (.{
+        ex.InlineScheduler,
+        ex.TrampolineScheduler,
+        ex.ThreadPool.Scheduler,
+        ex.RunLoop.Scheduler,
+        ex.StartScheduler,
+        ex.IoUring.Scheduler,
+    }) |Scheduler| {
+        try expectNamedMethod(Scheduler, "schedule", .{Scheduler});
+        try t.expectEqual(Scheduler.Schedule, ex.Schedule(Scheduler));
+    }
+    try expectNamedMethod(ex.IoUring.Scheduler, "scheduleNop", .{ex.IoUring.Scheduler});
+
+    const S = ex.Just(.{i64});
+    const Token = ex.CountingScope.Token;
+    const SimpleToken = ex.SimpleCountingScope.Token;
+    const Associated = S.Associate(Token);
+    try t.expectEqual(Token.Wrap(S), ex.meta.ReturnOf(Token.wrap, .{ Token, S }));
+    try t.expectEqual(SimpleToken.Wrap(S), ex.meta.ReturnOf(SimpleToken.wrap, .{ SimpleToken, S }));
+    try expectNamedMethod(Associated, "sender", .{*Associated});
+    try expectNamedMethod(Associated, "takeSender", .{*Associated});
+    try expectNamedMethod(S.Split, "sender", .{S.Split});
+    try t.expectEqual(S.SplitWithScheduler, ex.SplitWithScheduler(S));
+}
+
+test "deferred upstream stages use the same type naming as fluent senders" {
+    const Callback = struct {
+        pub fn call(_: @This(), _: anytype) void {}
+    };
+    const Factory = struct {
+        pub fn call(_: @This(), _: anytype) ex.Just(.{}) {
+            return ex.just(.{});
+        }
+    };
+    const Input = ex.Upstream;
+    const node = ex.upstream();
+    const scheduler = ex.InlineScheduler{};
+    try t.expectEqual(Input, @TypeOf(node));
+    try t.expectEqual(Input.Then(Callback), @TypeOf(node.then(Callback, .{})));
+    try t.expectEqual(Input.UponError(Callback), @TypeOf(node.uponError(Callback, .{})));
+    try t.expectEqual(Input.UponStopped(Callback), @TypeOf(node.uponStopped(Callback, .{})));
+    try t.expectEqual(Input.LetValue(Factory), @TypeOf(node.letValue(Factory, .{})));
+    try t.expectEqual(Input.LetError(Factory), @TypeOf(node.letError(Factory, .{})));
+    try t.expectEqual(Input.LetStopped(Factory), @TypeOf(node.letStopped(Factory, .{})));
+    try t.expectEqual(Input.StartsOn(ex.InlineScheduler), @TypeOf(node.startsOn(scheduler)));
+    try t.expectEqual(Input.ContinuesOn(ex.InlineScheduler), @TypeOf(node.continuesOn(scheduler)));
+    try t.expectEqual(Input.WithStopToken(), @TypeOf(node.withStopToken(.{})));
+    try t.expectEqual(Input.Bulk(Callback), @TypeOf(node.bulk(1, Callback, .{})));
+    try t.expectEqual(Input.Repeat(), @TypeOf(node.repeat()));
+    try t.expectEqual(Input.RepeatUntil(), @TypeOf(node.repeatUntil()));
+    try t.expectEqual(Input.RepeatEffect(), @TypeOf(node.repeatEffect()));
+    try t.expectEqual(Input.RepeatEffectUntil(), @TypeOf(node.repeatEffectUntil()));
 }

@@ -52,24 +52,33 @@ pub fn TcpStreamView(comptime C: type) type {
         pool: ?*ex.IoUring.ProvidedBufferPool = null,
         const Self = @This();
 
-        pub fn recv(self: Self, buffer: []u8) ex.Sender(res.Guard(ex.io.Recv(C))) {
+        pub const Recv = ex.Sender(res.Guard(ex.io.Recv(C)));
+        pub const ReadSome = Recv;
+        pub const RecvExact = ex.Sender(res.Guard(ex.io.RecvExact(C)));
+        pub const Send = ex.Sender(res.Guard(ex.io.Send(C)));
+        pub const SendAll = ex.Sender(res.Guard(ex.io.SendAll(C)));
+        pub const WriteAll = SendAll;
+        pub const ShutdownWrite = ex.Sender(res.Guard(ex.Sender(raw.Sender(C, .shutdown))));
+        pub const Chunks = ChunkSequence(C);
+
+        pub fn recv(self: Self, buffer: []u8) Recv {
             return res.guard(self.control, ex.io.recv(self.context, self.fd, buffer, 0));
         }
         pub const readSome = recv;
-        pub fn recvExact(self: Self, buffer: []u8) ex.Sender(res.Guard(ex.io.RecvExact(C))) {
+        pub fn recvExact(self: Self, buffer: []u8) RecvExact {
             return res.guard(self.control, ex.io.recvExact(self.context, self.fd, buffer));
         }
-        pub fn send(self: Self, buffer: []const u8) ex.Sender(res.Guard(ex.io.Send(C))) {
+        pub fn send(self: Self, buffer: []const u8) Send {
             return res.guard(self.control, ex.io.send(self.context, self.fd, buffer, 0));
         }
-        pub fn sendAll(self: Self, buffer: []const u8) ex.Sender(res.Guard(ex.io.SendAll(C))) {
+        pub fn sendAll(self: Self, buffer: []const u8) SendAll {
             return res.guard(self.control, ex.io.sendAll(self.context, self.fd, buffer, 0));
         }
         pub const writeAll = sendAll;
-        pub fn shutdownWrite(self: Self) ex.Sender(res.Guard(ex.Sender(raw.Sender(C, .shutdown)))) {
+        pub fn shutdownWrite(self: Self) ShutdownWrite {
             return res.guard(self.control, raw.make(.shutdown, self.context, .{ .shutdown = .{ .fd = self.fd, .how = linux.SHUT.WR } }));
         }
-        pub fn chunks(self: Self, options: ChunkOptions) ChunkSequence(C) {
+        pub fn chunks(self: Self, options: ChunkOptions) Chunks {
             var selected = options;
             selected.pool = options.pool orelse self.pool;
             return .{ .sequence = .{ .stream = self, .options = selected }, .control = self.control };
@@ -77,7 +86,7 @@ pub fn TcpStreamView(comptime C: type) type {
     };
 }
 
-fn Chunks(comptime C: type) type {
+fn ChunkProducer(comptime C: type) type {
     const Read = ex.io.Recv(C);
     return struct {
         stream: TcpStreamView(C),
@@ -120,7 +129,7 @@ pub fn ChunkSequence(comptime C: type) type {
 }
 
 fn ChunkSource(comptime C: type) type {
-    const Pull = ex.seq.Pull(Chunks(C));
+    const Pull = ex.seq.Pull(ChunkProducer(C));
     return struct {
         stream: TcpStreamView(C),
         options: ChunkOptions,
@@ -173,6 +182,10 @@ pub fn ListenerView(comptime C: type) type {
         control: ?*res.Control = null,
         const Self = @This();
 
+        pub const AcceptRaw = AcceptedLeaf(C);
+        pub const Accept = ex.Sender(res.Expose(C, TcpStreamView(C), Endpoint, AcceptRaw));
+        pub const Connections = Guarded(ex.seq.Pull(ConnectionProducer(C)));
+
         pub fn localEndpoint(self: Self) !Endpoint {
             if (self.control) |control| {
                 if (!control.acquire()) return error.ResourceClosed;
@@ -180,13 +193,13 @@ pub fn ListenerView(comptime C: type) type {
             defer if (self.control) |control| control.drop();
             return endpointFor(self.fd);
         }
-        pub fn accept(self: Self) ex.Sender(res.Expose(C, TcpStreamView(C), Endpoint, AcceptedLeaf(C))) {
+        pub fn accept(self: Self) Accept {
             return res.expose(C, TcpStreamView(C), Endpoint, self.acceptRaw());
         }
-        pub fn acceptRaw(self: Self) AcceptedLeaf(C) {
-            return res.guard(self.control, prep.make(.accept_peer, self.context, Accept(C){ .context = self.context, .fd = self.fd }));
+        pub fn acceptRaw(self: Self) AcceptRaw {
+            return res.guard(self.control, prep.make(.accept_peer, self.context, AcceptPeer(C){ .context = self.context, .fd = self.fd }));
         }
-        pub fn connections(self: Self) Guarded(ex.seq.Pull(Connections(C))) {
+        pub fn connections(self: Self) Connections {
             return .{ .sequence = .{ .producer = .{ .listener = self } }, .control = self.control };
         }
     };
@@ -194,9 +207,9 @@ pub fn ListenerView(comptime C: type) type {
 const endpointFor = localEndpoint;
 
 pub fn AcceptedLeaf(comptime C: type) type {
-    return ex.Sender(res.Guard(ex.Sender(prep.Prepared(C, .accept_peer, Accept(C)))));
+    return ex.Sender(res.Guard(ex.Sender(prep.Prepared(C, .accept_peer, AcceptPeer(C)))));
 }
-fn Accept(comptime C: type) type {
+fn AcceptPeer(comptime C: type) type {
     return struct {
         context: C,
         fd: i32,
@@ -214,7 +227,7 @@ fn Accept(comptime C: type) type {
     };
 }
 
-fn Connections(comptime C: type) type {
+fn ConnectionProducer(comptime C: type) type {
     return struct {
         listener: ListenerView(C),
         owner: TcpStream(C) = .{},
@@ -229,7 +242,7 @@ fn Connections(comptime C: type) type {
         pub fn pull(self: *Self) AcceptedLeaf(C).Then(Borrow) {
             return self.listener.acceptRaw().then(Borrow, .{self});
         }
-        pub fn retire(self: *Self) ex.Sender(res.Close(C)) {
+        pub fn retire(self: *Self) TcpStream(C).Close {
             return self.owner.close();
         }
     };
@@ -257,25 +270,29 @@ fn Bind(comptime C: type, comptime stream: bool) type {
         }
     };
 }
-pub fn BoundListener(comptime C: type) type {
+pub fn BindListener(comptime C: type) type {
     return ex.Sender(lazy.Lazy(Bind(C, true)));
 }
-pub fn bindListener(context: anytype, endpoint: Endpoint, options: ListenOptions) BoundListener(@TypeOf(context)) {
+pub const BoundListener = BindListener;
+pub fn bindListener(context: anytype, endpoint: Endpoint, options: ListenOptions) BindListener(@TypeOf(context)) {
     return lazy.make(Bind(@TypeOf(context), true){ .context = context, .endpoint = endpoint, .reuse_address = options.reuse_address, .backlog = options.backlog });
 }
 pub fn Listen(comptime C: type) type {
-    return ex.Sender(res.Expose(C, ListenerView(C), void, BoundListener(C)));
+    return ex.Sender(res.Expose(C, ListenerView(C), void, BindListener(C)));
 }
 pub fn listen(context: anytype, endpoint: Endpoint, options: ListenOptions) Listen(@TypeOf(context)) {
     const C = @TypeOf(context);
     return res.expose(C, ListenerView(C), void, bindListener(context, endpoint, options));
 }
-pub fn withListener(context: anytype, endpoint: Endpoint, options: ListenOptions, handler: anytype) ex.Sender(res.Scoped(@TypeOf(context), ListenerView(@TypeOf(context)), BoundListener(@TypeOf(context)), callable.Stored(@TypeOf(handler)))) {
+pub fn WithListener(comptime C: type, comptime Handler: type) type {
+    return ex.Sender(res.Scoped(C, ListenerView(C), BindListener(C), callable.Stored(Handler)));
+}
+pub fn withListener(context: anytype, endpoint: Endpoint, options: ListenOptions, handler: anytype) WithListener(@TypeOf(context), @TypeOf(handler)) {
     const C = @TypeOf(context);
     return res.scoped(C, ListenerView(C), bindListener(context, endpoint, options), handler);
 }
 
-fn DialRaw(comptime C: type) type {
+fn DialImpl(comptime C: type) type {
     return struct {
         context: C,
         endpoint: Endpoint,
@@ -283,7 +300,7 @@ fn DialRaw(comptime C: type) type {
         pub const Values = ex.Values(.{res.Acquired(C, void)});
         const Self = @This();
         pub fn Operation(comptime R: type) type {
-            const Timed = ex.Sender(ex.time.Deadline(C, ex.io.Connect(C)));
+            const Timed = ex.time.WithDeadline(C, ex.io.Connect(C));
             return struct {
                 sender: Self,
                 address: Endpoint.Address = undefined,
@@ -350,16 +367,22 @@ fn DialRaw(comptime C: type) type {
 }
 
 pub fn Dial(comptime C: type) type {
-    return ex.Sender(res.Expose(C, TcpStreamView(C), void, ex.Sender(DialRaw(C))));
+    return ex.Sender(res.Expose(C, TcpStreamView(C), void, DialRaw(C)));
 }
 pub fn dial(context: anytype, endpoint: Endpoint, options: DialOptions) Dial(@TypeOf(context)) {
     const C = @TypeOf(context);
     return res.expose(C, TcpStreamView(C), void, dialRaw(context, endpoint, options));
 }
-pub fn dialRaw(context: anytype, endpoint: Endpoint, options: DialOptions) ex.Sender(DialRaw(@TypeOf(context))) {
-    return ex.asSender(DialRaw(@TypeOf(context)){ .context = context, .endpoint = endpoint, .deadline = options.deadline });
+pub fn DialRaw(comptime C: type) type {
+    return ex.Sender(DialImpl(C));
 }
-pub fn withConnection(context: anytype, endpoint: Endpoint, options: DialOptions, handler: anytype) ex.Sender(res.Scoped(@TypeOf(context), TcpStreamView(@TypeOf(context)), ex.Sender(DialRaw(@TypeOf(context))), callable.Stored(@TypeOf(handler)))) {
+pub fn dialRaw(context: anytype, endpoint: Endpoint, options: DialOptions) DialRaw(@TypeOf(context)) {
+    return ex.asSender(DialImpl(@TypeOf(context)){ .context = context, .endpoint = endpoint, .deadline = options.deadline });
+}
+pub fn WithConnection(comptime C: type, comptime Handler: type) type {
+    return ex.Sender(res.Scoped(C, TcpStreamView(C), DialRaw(C), callable.Stored(Handler)));
+}
+pub fn withConnection(context: anytype, endpoint: Endpoint, options: DialOptions, handler: anytype) WithConnection(@TypeOf(context), @TypeOf(handler)) {
     const C = @TypeOf(context);
     return res.scoped(C, TcpStreamView(C), dialRaw(context, endpoint, options), handler);
 }
@@ -384,7 +407,7 @@ const ReceiveFrom = struct {
     }
 };
 
-const SendTo = struct {
+const SendDatagram = struct {
     fd: i32,
     buffer: []const u8,
     peer: Endpoint,
@@ -408,6 +431,10 @@ pub fn DatagramSocketView(comptime C: type) type {
         fd: i32,
         control: ?*res.Control = null,
         const Self = @This();
+
+        pub const RecvFrom = ex.Sender(res.Guard(ex.Sender(prep.Prepared(C, .recvmsg, ReceiveFrom))));
+        pub const SendTo = ex.Sender(res.Guard(ex.Sender(prep.Prepared(C, .sendmsg, SendDatagram))));
+
         pub fn localEndpoint(self: Self) !Endpoint {
             if (self.control) |control| {
                 if (!control.acquire()) return error.ResourceClosed;
@@ -415,11 +442,11 @@ pub fn DatagramSocketView(comptime C: type) type {
             defer if (self.control) |control| control.drop();
             return endpointFor(self.fd);
         }
-        pub fn recvFrom(self: Self, buffer: []u8) ex.Sender(res.Guard(ex.Sender(prep.Prepared(C, .recvmsg, ReceiveFrom)))) {
+        pub fn recvFrom(self: Self, buffer: []u8) RecvFrom {
             return res.guard(self.control, prep.make(.recvmsg, self.context, ReceiveFrom{ .fd = self.fd, .buffer = buffer }));
         }
-        pub fn sendTo(self: Self, buffer: []const u8, peer: Endpoint) ex.Sender(res.Guard(ex.Sender(prep.Prepared(C, .sendmsg, SendTo)))) {
-            return res.guard(self.control, prep.make(.sendmsg, self.context, SendTo{ .fd = self.fd, .buffer = buffer, .peer = peer }));
+        pub fn sendTo(self: Self, buffer: []const u8, peer: Endpoint) SendTo {
+            return res.guard(self.control, prep.make(.sendmsg, self.context, SendDatagram{ .fd = self.fd, .buffer = buffer, .peer = peer }));
         }
     };
 }
@@ -434,6 +461,9 @@ pub fn bindDatagram(context: anytype, endpoint: Endpoint, options: DatagramOptio
 }
 
 pub const unix = struct {
+    pub const Listen = @import("root.zig").Listen;
+    pub const Dial = @import("root.zig").Dial;
+    pub const BindDatagram = @import("root.zig").BindDatagram;
     pub const listen = @import("root.zig").listen;
     pub const dial = @import("root.zig").dial;
     pub const bindDatagram = @import("root.zig").bindDatagram;
@@ -445,6 +475,7 @@ pub const ServeBufferOptions = @import("serve.zig").BufferOptions;
 pub const ServeOptions = @import("serve.zig").Options;
 pub const Serve = @import("serve.zig").Serve;
 pub const serve = @import("serve.zig").serve;
+pub const ServeOn = @import("serve.zig").ServeOn;
 pub const serveOn = @import("serve.zig").serveOn;
 
 pub const ResolveOptions = @import("resolve.zig").Options;

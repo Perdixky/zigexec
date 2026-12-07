@@ -54,7 +54,8 @@ const DoubleLater = struct {
         return ex.just(input * 2);
     }
 };
-const body = ex.upstream().letValue(DoubleLater, .{}).then(Add, .{1});
+const Body = ex.Upstream.LetValue(DoubleLater).Then(Add);
+const body: Body = ex.upstream().letValue(DoubleLater, .{}).then(Add, .{1});
 const result = (try ex.just(20).letValue(body, .{}).syncWait(.{})).?[0];
 ```
 

@@ -6,6 +6,8 @@
 
 每个 handler 接收一个流视图，并返回处理该连接的 sender。这个 echo 服务会完整回写收到的 slice，等回写完成并清理后，再确认该项。
 
+流视图用小驼峰命名方法，用大驼峰命名返回类型。返回值声明可直接写 `Stream.SendAll`，用 `stream.sendAll(bytes)` 构造 sender。 `Stream.Chunks` 是 `stream.chunks(options)` 返回的序列类型。
+
 ```zig
 const std = @import("std");
 const ex = @import("zigexec");
@@ -14,13 +16,13 @@ const Stream = ex.net.TcpStreamView(C);
 
 const EchoChunk = struct {
     stream: Stream,
-    pub fn call(self: @This(), bytes: []const u8) @TypeOf(@as(Stream, undefined).sendAll(undefined)) {
+    pub fn call(self: @This(), bytes: []const u8) Stream.SendAll {
         return self.stream.sendAll(bytes);
     }
 };
 
 const Echo = struct {
-    pub fn call(_: @This(), stream: Stream) ex.Sender(ex.seq.ForEach(ex.net.ChunkSequence(C), EchoChunk)) {
+    pub fn call(_: @This(), stream: Stream) ex.seq.ForEach(Stream.Chunks, EchoChunk) {
         return ex.seq.forEach(stream.chunks(.{}), EchoChunk{ .stream = stream });
     }
 };
@@ -30,8 +32,8 @@ pub fn main() !void {
     const ctx = try ex.IoUring.init(allocator, .{});
     defer ctx.deinit();
     const endpoint = try ex.net.Endpoint.parse("127.0.0.1", 9000);
-    _ = try ex.net.serve(ctx, endpoint, .{ .max_connections = 128 }, Echo{})
-        .syncWait(.{ .allocator = allocator });
+    const service: ex.net.Serve(C, Echo) = ex.net.serve(ctx, endpoint, .{ .max_connections = 128 }, Echo{});
+    _ = try service.syncWait(.{ .allocator = allocator });
 }
 ```
 

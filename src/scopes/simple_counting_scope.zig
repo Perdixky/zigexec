@@ -54,7 +54,10 @@ pub const Association = struct {
 };
 pub const Token = struct {
     scope: *Self,
-    pub fn wrap(_: @This(), sender: anytype) @TypeOf(sender) {
+    pub fn Wrap(comptime S: type) type {
+        return S;
+    }
+    pub fn wrap(_: @This(), sender: anytype) Wrap(@TypeOf(sender)) {
         return sender;
     }
     pub fn tryAssociate(self: @This()) Association {

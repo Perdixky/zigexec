@@ -179,8 +179,8 @@ test "scoped files, metadata, directory batches, pipe readiness and bounded copy
                 return ex.just(.{});
             }
         };
-        const Sequence = @TypeOf(@as(ex.fs.DirView(C), undefined).entries(undefined));
-        pub fn call(self: @This(), view: ex.fs.DirView(C)) ex.Sender(ex.seq.ForEach(Sequence, Visit)) {
+        const Sequence = ex.fs.DirView(C).Entries;
+        pub fn call(self: @This(), view: ex.fs.DirView(C)) ex.seq.ForEach(Sequence, Visit) {
             return ex.seq.forEach(view.entries(self.options), Visit{ .found = self.found });
         }
     };
@@ -380,7 +380,7 @@ test "worker queue remains full until a running blocking call returns after canc
     try t.expect(receiver.terminal.? == .stopped);
 }
 
-const FileOpen = @TypeOf(ex.fs.openFile(@as(C, undefined), ex.fs.cwd, "/dev/null", .{}));
+const FileOpen = ex.fs.OpenFile(C);
 const FileTicket = @FieldType(FileOpen.Values, "0");
 
 test "release requires the last borrow and then closes admission" {

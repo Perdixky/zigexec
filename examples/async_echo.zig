@@ -7,12 +7,12 @@ const Stream = ex.net.TcpStreamView(Context);
 const Echo = struct {
     const Handler = struct {
         stream: Stream,
-        pub fn call(self: @This(), bytes: []const u8) @TypeOf(@as(Stream, undefined).sendAll(undefined)) {
+        pub fn call(self: @This(), bytes: []const u8) Stream.SendAll {
             return self.stream.sendAll(bytes);
         }
     };
 
-    pub fn call(_: @This(), stream: Stream) ex.Sender(ex.seq.ForEach(ex.net.ChunkSequence(Context), Handler)) {
+    pub fn call(_: @This(), stream: Stream) ex.seq.ForEach(Stream.Chunks, Handler) {
         return ex.seq.forEach(stream.chunks(.{}), Handler{ .stream = stream });
     }
 };
@@ -21,7 +21,7 @@ const Listen = struct {
     multishot: bool,
     tcp_nodelay: bool,
 
-    const Service = @TypeOf(ex.net.serveOn(@as(ex.net.ListenerView(Context), undefined), .{}, Echo{}));
+    const Service = ex.net.ServeOn(Context, Echo);
     pub fn call(self: @This(), listener: ex.net.ListenerView(Context)) !Service {
         const address = try listener.localEndpoint();
         std.debug.print("listening on 127.0.0.1:{d}\n", .{address.ipv4.port});

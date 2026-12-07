@@ -16,6 +16,9 @@ pub fn open(context: anytype, reader: *ReadEnd(@TypeOf(context)), writer: *Write
     reader.adopt(context, fds[0]);
     writer.adopt(context, fds[1]);
 }
+pub const Readable = ex.io.Readable;
+pub const Writable = ex.io.Writable;
+pub const Copy = ex.io.Copy;
 pub const readable = ex.io.readable;
 pub const writable = ex.io.writable;
 pub const copy = ex.io.copy;

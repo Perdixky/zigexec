@@ -57,7 +57,7 @@ const Lookup = struct {
     }
 };
 
-const Job = ex.Sender(ex.io.Worker.Job(Lookup));
+const Job = ex.io.Worker.Job(Lookup);
 
 fn lookup(host: []const u8, port: u16, options: Options) Job {
     const numeric = net.Endpoint.parse(host, port) catch null;

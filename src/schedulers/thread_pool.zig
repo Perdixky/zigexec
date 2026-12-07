@@ -133,7 +133,8 @@ const Worker = struct {
 pub const ThreadPool = struct {
     pub const Scheduler = struct {
         pool: *ThreadPool,
-        pub fn schedule(self: Scheduler) fluent.Sender(Scheduled(Scheduler)) {
+        pub const Schedule = fluent.Sender(Scheduled(Scheduler));
+        pub fn schedule(self: Scheduler) Schedule {
             return fluent.asSender(Scheduled(Scheduler){ .scheduler = self });
         }
         pub fn submit(self: Scheduler, task: *Task) error{SchedulerStopped}!void {

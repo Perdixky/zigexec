@@ -23,6 +23,7 @@ pub fn init(pointer: anytype) Self {
 pub fn submit(self: Self, task: *Task) anyerror!void {
     return self.submit_fn(self.context, task);
 }
-pub fn schedule(self: Self) fluent.Sender(Scheduled(Self)) {
+pub const Schedule = fluent.Sender(Scheduled(Self));
+pub fn schedule(self: Self) Schedule {
     return fluent.asSender(Scheduled(Self){ .scheduler = self });
 }

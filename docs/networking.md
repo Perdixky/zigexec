@@ -6,6 +6,8 @@
 
 A handler receives a stream view and returns the sender for one connection. Here, every received slice is echoed back before the next item is acknowledged.
 
+The stream view exposes method results as named types. Use `Stream.SendAll` in a return declaration and `stream.sendAll(bytes)` to construct the sender. `Stream.Chunks` names the sequence returned by `stream.chunks(options)`.
+
 ```zig
 const std = @import("std");
 const ex = @import("zigexec");
@@ -14,13 +16,13 @@ const Stream = ex.net.TcpStreamView(C);
 
 const EchoChunk = struct {
     stream: Stream,
-    pub fn call(self: @This(), bytes: []const u8) @TypeOf(@as(Stream, undefined).sendAll(undefined)) {
+    pub fn call(self: @This(), bytes: []const u8) Stream.SendAll {
         return self.stream.sendAll(bytes);
     }
 };
 
 const Echo = struct {
-    pub fn call(_: @This(), stream: Stream) ex.Sender(ex.seq.ForEach(ex.net.ChunkSequence(C), EchoChunk)) {
+    pub fn call(_: @This(), stream: Stream) ex.seq.ForEach(Stream.Chunks, EchoChunk) {
         return ex.seq.forEach(stream.chunks(.{}), EchoChunk{ .stream = stream });
     }
 };
@@ -30,8 +32,8 @@ pub fn main() !void {
     const ctx = try ex.IoUring.init(allocator, .{});
     defer ctx.deinit();
     const endpoint = try ex.net.Endpoint.parse("127.0.0.1", 9000);
-    _ = try ex.net.serve(ctx, endpoint, .{ .max_connections = 128 }, Echo{})
-        .syncWait(.{ .allocator = allocator });
+    const service: ex.net.Serve(C, Echo) = ex.net.serve(ctx, endpoint, .{ .max_connections = 128 }, Echo{});
+    _ = try service.syncWait(.{ .allocator = allocator });
 }
 ```
 

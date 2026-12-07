@@ -6,7 +6,7 @@ const ex = @import("../root.zig");
 const core = @import("../execution/protocol.zig");
 const callable = @import("../detail/callable.zig");
 
-pub fn ForEach(comptime Sequence: type, comptime Handler: type) type {
+fn ForEachImpl(comptime Sequence: type, comptime Handler: type) type {
     const Item = Sequence.Item;
     const Result = callable.InvokeResult(Handler, Item.Values);
     const Work = callable.Payload(Result);
@@ -136,8 +136,12 @@ pub fn ForEach(comptime Sequence: type, comptime Handler: type) type {
     };
 }
 
-pub fn forEach(sequence: anytype, handler: anytype) ex.Sender(ForEach(@TypeOf(sequence), callable.Stored(@TypeOf(handler)))) {
-    const F = ForEach(@TypeOf(sequence), callable.Stored(@TypeOf(handler)));
+pub fn ForEach(comptime Sequence: type, comptime Handler: type) type {
+    return ex.Sender(ForEachImpl(Sequence, callable.Stored(Handler)));
+}
+
+pub fn forEach(sequence: anytype, handler: anytype) ForEach(@TypeOf(sequence), @TypeOf(handler)) {
+    const F = ForEach(@TypeOf(sequence), @TypeOf(handler)).Implementation;
     return ex.asSender(F{ .sequence = sequence, .handler = handler });
 }
 

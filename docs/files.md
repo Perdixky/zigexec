@@ -12,7 +12,7 @@ const ex = @import("zigexec");
 const File = ex.fs.FileView(*ex.IoUring);
 
 const WriteNote = struct {
-    pub fn call(_: @This(), file: File) File.WriteAll {
+    pub fn call(_: @This(), file: File) File.WriteAllAt {
         return file.writeAllAt("hello\n", 0);
     }
 };

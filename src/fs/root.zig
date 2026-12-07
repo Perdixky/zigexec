@@ -26,27 +26,37 @@ pub fn FileView(comptime C: type) type {
         fd: i32,
         control: ?*res.Control = null,
         const Self = @This();
-        pub const Read = ex.Sender(res.Guard(ex.io.ReadSome(C)));
-        pub const Write = ex.Sender(res.Guard(ex.io.WriteSome(C)));
+        pub const ReadSome = ex.Sender(res.Guard(ex.io.ReadSome(C)));
+        pub const WriteSome = ex.Sender(res.Guard(ex.io.WriteSome(C)));
         pub const ReadExact = ex.Sender(res.Guard(ex.io.ReadExact(C)));
         pub const WriteAll = ex.Sender(res.Guard(ex.io.WriteAll(C)));
+        pub const ReadAt = ReadSome;
+        pub const WriteAt = WriteSome;
+        pub const ReadExactAt = ReadExact;
+        pub const WriteAllAt = WriteAll;
+        pub const Fsync = ex.Sender(res.Guard(ex.io.Fsync(C)));
+        pub const Readable = ex.Sender(res.Guard(ex.io.Readable(C)));
+        pub const Writable = ex.Sender(res.Guard(ex.io.Writable(C)));
 
-        pub fn readAt(self: Self, data: []u8, offset: u64) Read {
+        pub const Read = ReadSome;
+        pub const Write = WriteSome;
+
+        pub fn readAt(self: Self, data: []u8, offset: u64) ReadAt {
             return res.guard(self.control, ex.io.readSome(self.context, self.fd, data, offset));
         }
-        pub fn writeAt(self: Self, data: []const u8, offset: u64) Write {
+        pub fn writeAt(self: Self, data: []const u8, offset: u64) WriteAt {
             return res.guard(self.control, ex.io.writeSome(self.context, self.fd, data, offset));
         }
-        pub fn readExactAt(self: Self, data: []u8, offset: u64) ReadExact {
+        pub fn readExactAt(self: Self, data: []u8, offset: u64) ReadExactAt {
             return res.guard(self.control, ex.io.readExact(self.context, self.fd, data, offset));
         }
-        pub fn writeAllAt(self: Self, data: []const u8, offset: u64) WriteAll {
+        pub fn writeAllAt(self: Self, data: []const u8, offset: u64) WriteAllAt {
             return res.guard(self.control, ex.io.writeAll(self.context, self.fd, data, offset));
         }
-        pub fn readSome(self: Self, data: []u8) Read {
+        pub fn readSome(self: Self, data: []u8) ReadSome {
             return self.readAt(data, ex.io.current_offset);
         }
-        pub fn writeSome(self: Self, data: []const u8) Write {
+        pub fn writeSome(self: Self, data: []const u8) WriteSome {
             return self.writeAt(data, ex.io.current_offset);
         }
         pub fn readExact(self: Self, data: []u8) ReadExact {
@@ -55,13 +65,13 @@ pub fn FileView(comptime C: type) type {
         pub fn writeAll(self: Self, data: []const u8) WriteAll {
             return self.writeAllAt(data, ex.io.current_offset);
         }
-        pub fn fsync(self: Self) ex.Sender(res.Guard(ex.io.Fsync(C))) {
+        pub fn fsync(self: Self) Fsync {
             return res.guard(self.control, ex.io.fsync(self.context, self.fd));
         }
-        pub fn readable(self: Self) ex.Sender(res.Guard(ex.io.Poll(C))) {
+        pub fn readable(self: Self) Readable {
             return res.guard(self.control, ex.io.readable(self.context, self.fd));
         }
-        pub fn writable(self: Self) ex.Sender(res.Guard(ex.io.Poll(C))) {
+        pub fn writable(self: Self) Writable {
             return res.guard(self.control, ex.io.writable(self.context, self.fd));
         }
     };
@@ -96,15 +106,24 @@ fn open(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions
     return res.guard(directoryControl(dir), sender);
 }
 
-pub fn withFile(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions, handler: anytype) ex.Sender(res.Scoped(@TypeOf(context), FileView(@TypeOf(context)), OpenLeaf(@TypeOf(context)), callable.Stored(@TypeOf(handler)))) {
+pub fn WithFile(comptime C: type, comptime Handler: type) type {
+    return ex.Sender(res.Scoped(C, FileView(C), OpenLeaf(C), callable.Stored(Handler)));
+}
+pub fn withFile(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions, handler: anytype) WithFile(@TypeOf(context), @TypeOf(handler)) {
     const C = @TypeOf(context);
     return res.scoped(C, FileView(C), open(context, dir, path, options), handler);
 }
-pub fn openFile(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions) ex.Sender(res.Expose(@TypeOf(context), FileView(@TypeOf(context)), void, OpenLeaf(@TypeOf(context)))) {
+pub fn OpenFile(comptime C: type) type {
+    return ex.Sender(res.Expose(C, FileView(C), void, OpenLeaf(C)));
+}
+pub fn openFile(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions) OpenFile(@TypeOf(context)) {
     const C = @TypeOf(context);
     return res.expose(C, FileView(C), void, open(context, dir, path, options));
 }
-pub fn withDir(context: anytype, dir: anytype, path: [:0]const u8, handler: anytype) ex.Sender(res.Scoped(@TypeOf(context), DirView(@TypeOf(context)), OpenLeaf(@TypeOf(context)), callable.Stored(@TypeOf(handler)))) {
+pub fn WithDir(comptime C: type, comptime Handler: type) type {
+    return ex.Sender(res.Scoped(C, DirView(C), OpenLeaf(C), callable.Stored(Handler)));
+}
+pub fn withDir(context: anytype, dir: anytype, path: [:0]const u8, handler: anytype) WithDir(@TypeOf(context), @TypeOf(handler)) {
     const C = @TypeOf(context);
     return res.scoped(C, DirView(C), open(context, dir, path, .{ .flags = .{ .DIRECTORY = true } }), handler);
 }
@@ -170,7 +189,7 @@ fn Directory(comptime C: type) type {
             }
         };
 
-        pub fn pull(self: *Self) ex.Sender(res.Guard(ex.Sender(ex.io.Worker.Job(Next)))) {
+        pub fn pull(self: *Self) ex.Sender(res.Guard(ex.io.Worker.Job(Next))) {
             const worker = if (self.cursor == self.count) self.options.worker else null;
             return res.guard(self.dir.control, ex.io.Worker.job(worker, Next{ .producer = self }));
         }
@@ -183,22 +202,29 @@ pub fn DirView(comptime C: type) type {
         fd: i32,
         control: ?*res.Control = null,
         const Self = @This();
+
+        pub const StatAt = ex.Sender(res.Guard(ex.Sender(prep.Prepared(C, .statx, Stat))));
+        pub const RenameAt = ex.Sender(res.Guard(ex.Sender(res.Guard(Rename))));
+        pub const UnlinkAt = ex.Sender(res.Guard(ex.Sender(raw.Sender(C, .unlink_at))));
+        pub const Fsync = FileView(C).Fsync;
+        pub const Entries = Guarded(ex.seq.Pull(Directory(C)));
+
         const Rename = ex.Sender(raw.Sender(C, .rename_at));
 
-        pub fn statAt(self: Self, path: [:0]const u8, options: StatOptions) ex.Sender(res.Guard(ex.Sender(prep.Prepared(C, .statx, Stat)))) {
+        pub fn statAt(self: Self, path: [:0]const u8, options: StatOptions) StatAt {
             return res.guard(self.control, prep.make(.statx, self.context, Stat{ .fd = self.fd, .path = path, .options = options }));
         }
-        pub fn renameAt(self: Self, path: [:0]const u8, destination: Self, new_path: [:0]const u8, flags: u32) ex.Sender(res.Guard(ex.Sender(res.Guard(Rename)))) {
+        pub fn renameAt(self: Self, path: [:0]const u8, destination: Self, new_path: [:0]const u8, flags: u32) RenameAt {
             const sender = raw.make(.rename_at, self.context, .{ .rename_at = .{ .from_dir = self.fd, .from = path, .to_dir = destination.fd, .to = new_path, .flags = flags } });
             return res.guard(self.control, res.guard(destination.control, sender));
         }
-        pub fn unlinkAt(self: Self, path: [:0]const u8, flags: u32) ex.Sender(res.Guard(ex.Sender(raw.Sender(C, .unlink_at)))) {
+        pub fn unlinkAt(self: Self, path: [:0]const u8, flags: u32) UnlinkAt {
             return res.guard(self.control, raw.make(.unlink_at, self.context, .{ .unlink_at = .{ .dir = self.fd, .path = path, .flags = flags } }));
         }
-        pub fn fsync(self: Self) ex.Sender(res.Guard(ex.io.Fsync(C))) {
+        pub fn fsync(self: Self) Fsync {
             return res.guard(self.control, ex.io.fsync(self.context, self.fd));
         }
-        pub fn entries(self: Self, options: EntriesOptions) Guarded(ex.seq.Pull(Directory(C))) {
+        pub fn entries(self: Self, options: EntriesOptions) Entries {
             return .{ .sequence = .{ .producer = .{ .dir = self, .options = options } }, .control = self.control };
         }
     };

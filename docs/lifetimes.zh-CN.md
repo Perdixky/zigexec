@@ -43,7 +43,7 @@ operation.start();
 ```zig
 const C = *ex.IoUring;
 const File = ex.fs.File(C);
-const Open = ex.meta.ReturnOf(ex.fs.openFile, .{ C, i32, [:0]const u8, ex.fs.OpenOptions });
+const Open = ex.fs.OpenFile(C);
 const Take = struct {
     owner: *File,
     pub fn call(self: @This(), ticket: ex.meta.ValueOf(Open)) !void {
@@ -54,7 +54,8 @@ const Take = struct {
 var owner: File = .{};
 const open = ex.fs.openFile(ctx, ex.fs.cwd, "/dev/null", .{});
 _ = (try open.then(Take, .{&owner}).syncWait(.{})) orelse return;
-_ = try owner.close().syncWait(.{});
+const close: File.Close = owner.close();
+_ = try close.syncWait(.{});
 ```
 
 `owner.view()` 借用打开的句柄。 `owner.close()` 返回一个 sender，运行后会停止接纳借用、请求取消在途请求，并在它们收尾后关闭描述符。复用 owner 存储前先等关闭完成。要交还裸 fd，可在借用全部收尾后调用 `owner.release()`。

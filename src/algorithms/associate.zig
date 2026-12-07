@@ -12,6 +12,8 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
         const Self = @This();
         pub const Values = S.Values;
         pub const View = ex.Sender(ViewImpl);
+        pub const Sender = View;
+        pub const TakeSender = View;
 
         /// One owner per association. Ordinary copies are not ownership clones.
         pub fn deinit(self: *Self) void {
@@ -28,12 +30,12 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
             return .{ .wrapped = self.wrapped, .association = self.association.tryAssociate() };
         }
         /// Borrow until start; start acquires a distinct operation association.
-        pub fn sender(self: *Self) View {
+        pub fn sender(self: *Self) Sender {
             return ex.asSender(ViewImpl{ .owner = self, .transfer = false });
         }
         /// Borrow until start; transfer the existing association on first start.
         /// This permits previously associated work to start after scope.close().
-        pub fn takeSender(self: *Self) View {
+        pub fn takeSender(self: *Self) TakeSender {
             return ex.asSender(ViewImpl{ .owner = self, .transfer = true });
         }
 

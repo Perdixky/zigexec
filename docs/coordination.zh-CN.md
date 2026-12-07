@@ -7,8 +7,10 @@
 用 `time.withTimeout` 为 sender 设置相对超时。示例从已打开的流中精确读取 16 字节，从启动起最多等待两秒。
 
 ```zig
+const Stream = ex.net.TcpStreamView(*ex.IoUring);
+const Read = ex.time.WithTimeout(*ex.IoUring, Stream.RecvExact);
 var buffer: [16]u8 = undefined;
-const read = ex.time.withTimeout(ctx, stream.recvExact(&buffer), 2 * std.time.ns_per_s);
+const read: Read = ex.time.withTimeout(ctx, stream.recvExact(&buffer), 2 * std.time.ns_per_s);
 const values = (try read.syncWait(.{})) orelse return;
 std.debug.print("read {d} bytes\n", .{values[0]});
 ```
@@ -26,25 +28,27 @@ std.debug.print("read {d} bytes\n", .{values[0]});
 
 ## 周期 tick
 
-`time.ticks(ctx, period_ns)` 返回可以交给 `seq.forEach` 的序列。每个条目包含计划的 `Instant` 与错过的周期数。调度沿固定时间线推进，慢 handler 会收到错过的周期数，并从下一周期继续处理。
+`time.ticks(ctx, period_ns)` 返回 `time.Ticks(Context)` 序列，可以交给 `seq.forEach`。每个条目包含计划的 `Instant` 与错过的周期数。调度沿固定时间线推进，慢 handler 会收到错过的周期数，并从下一周期继续处理。
 
 ## 限制队列与资源数量
 
 用分配器和正容量创建 `sync.Channel(T)`。队列满时发送方等待，队列打开且为空时接收方等待。发送和接收都是可组合的 sender，支持取消。
 
 ```zig
-var messages = try ex.sync.Channel(u32).init(allocator, 2);
+const Channel = ex.sync.Channel(u32);
+var messages = try Channel.init(allocator, 2);
 defer messages.deinit();
 
 _ = try messages.send(0).syncWait(.{});
 messages.close();
-const first = (try messages.receive().syncWait(.{})).?[0]; // @as(?u32, 0)
+const receive: Channel.Receive = messages.receive();
+const first = (try receive.syncWait(.{})).?[0]; // @as(?u32, 0)
 const end = (try messages.receive().syncWait(.{})).?[0]; // null
 ```
 
 通道关闭后拒绝新发送，已有值仍可读完。 `receive` 成功元组里的 optional 表示值或已排空。 `syncWait` 的外层 optional 表示成功或停止。销毁前先等所有等待者收尾，并排空通道。
 
-用 `sync.Semaphore.init(available, maximum)` 管理许可。许可用尽时，`acquire()` 返回的 sender 按 FIFO 排队。成功取得许可后，用 `release()` 归还。取消会摘除等待节点。
+用 `sync.Semaphore.init(available, maximum)` 管理许可。许可用尽时，`acquire()` 返回的 `sync.Semaphore.Acquire` sender 按 FIFO 排队。成功取得许可后，用 `release()` 归还。取消会摘除等待节点。
 
 ## 限制阻塞任务
 

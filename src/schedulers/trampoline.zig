@@ -46,7 +46,8 @@ pub const TrampolineScheduler = struct {
         return if (std.debug.runtime_safety) submission_count else 0;
     }
 
-    pub fn schedule(self: TrampolineScheduler) fluent.Sender(Scheduled(TrampolineScheduler)) {
+    pub const Schedule = fluent.Sender(Scheduled(TrampolineScheduler));
+    pub fn schedule(self: TrampolineScheduler) Schedule {
         return fluent.asSender(Scheduled(TrampolineScheduler){ .scheduler = self });
     }
     pub fn submit(self: TrampolineScheduler, task: *Task) error{}!void {

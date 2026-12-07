@@ -1,9 +1,11 @@
 const ex = @import("../root.zig");
 const Expression = @import("chain.zig").Expression;
 
+pub const Upstream = Expression(Input);
+
 /// Borrow the nearest letValue scope's completion storage without rebuilding a
 /// just sender. Business callbacks keep their declared argument types.
-pub fn upstream() Expression(Input) {
+pub fn upstream() Upstream {
     return .{ .inner = .{} };
 }
 

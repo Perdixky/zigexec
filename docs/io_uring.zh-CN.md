@@ -21,12 +21,12 @@ Context 优先使用内核支持的延迟任务执行。内核拒绝这些初始
 
 ## 选择调度位置
 
-| API | 执行位置 |
-|---|---|
-| `ctx.getScheduler().schedule()` | Reactor 的任务队列 |
-| `ctx.getScheduler().scheduleNop()` | 内核 NOP 与对应 CQE |
-| `Io.readSome(ctx, fd, buffer, offset)` | 内核 I/O 请求 |
-| `sender.continuesOn(pool.getScheduler())` | 在指定线程池交付完成信号 |
+| API | 返回类型 | 执行位置 |
+|---|---|---|
+| `ctx.getScheduler().schedule()` | `IoUring.Scheduler.Schedule` | Reactor 的任务队列 |
+| `ctx.getScheduler().scheduleNop()` | `IoUring.Scheduler.ScheduleNop` | 内核 NOP 与对应 CQE |
+| `Io.readSome(ctx, fd, buffer, offset)` | `Io.ReadSome` | 内核 I/O 请求 |
+| `sender.continuesOn(pool.getScheduler())` | `Sender.ContinuesOn(PoolScheduler)` | 在指定线程池交付完成信号 |
 
 其他线程提交请求时会唤醒 reactor。SQ 短时填满时，请求进入后端队列等待。Reactor 消费 CQE，并在默认情况下执行 I/O 后续操作。可能长时间占用 CPU 的处理可移到其他调度器，以便 reactor 继续交付完成事件。
 

@@ -13,46 +13,87 @@ pub fn Expression(comptime Impl: type) type {
         pub fn Bound(comptime Input: type) type {
             return Impl.Bound(Input);
         }
-        pub fn bindInput(self: Self, input: anytype) Bound(@typeInfo(@TypeOf(input)).pointer.child) {
+        pub const BindInput = Bound;
+        pub fn bindInput(self: Self, input: anytype) BindInput(@typeInfo(@TypeOf(input)).pointer.child) {
             return self.inner.bindInput(input);
         }
-        pub fn then(self: Self, comptime Callback: type, args: anytype) Step(Self, Callback, .then) {
+
+        pub fn Then(comptime Callback: type) type {
+            return Step(Self, Callback, .then);
+        }
+        pub fn LetValue(comptime Target: type) type {
+            return Step(Self, Target, .let_value);
+        }
+        pub fn UponError(comptime Callback: type) type {
+            return Step(Self, Callback, .upon_error);
+        }
+        pub fn UponStopped(comptime Callback: type) type {
+            return Step(Self, Callback, .upon_stopped);
+        }
+        pub fn LetError(comptime Callback: type) type {
+            return Step(Self, Callback, .let_error);
+        }
+        pub fn LetStopped(comptime Callback: type) type {
+            return Step(Self, Callback, .let_stopped);
+        }
+        pub fn StartsOn(comptime Scheduler: type) type {
+            return Step(Self, Scheduler, .starts_on);
+        }
+        pub fn ContinuesOn(comptime Scheduler: type) type {
+            return Step(Self, Scheduler, .continues_on);
+        }
+        pub fn Bulk(comptime Callback: type) type {
+            return Step(Self, BulkState(Callback), .bulk);
+        }
+        pub fn WithStopToken() type {
+            return Step(Self, ex.StopToken, .with_stop_token);
+        }
+        pub fn Repeat() type {
+            return Step(Self, void, .repeat);
+        }
+        pub fn RepeatUntil() type {
+            return Step(Self, void, .repeat_until);
+        }
+        pub const RepeatEffect = Repeat;
+        pub const RepeatEffectUntil = RepeatUntil;
+
+        pub fn then(self: Self, comptime Callback: type, args: anytype) Then(Callback) {
             return step(self, init(Callback, args), .then);
         }
-        pub fn letValue(self: Self, target: anytype, args: anytype) Step(Self, if (@TypeOf(target) == type) target else @TypeOf(target), .let_value) {
+        pub fn letValue(self: Self, target: anytype, args: anytype) LetValue(if (@TypeOf(target) == type) target else @TypeOf(target)) {
             return step(self, continuation.capture(target, args), .let_value);
         }
-        pub fn uponError(self: Self, comptime Callback: type, args: anytype) Step(Self, Callback, .upon_error) {
+        pub fn uponError(self: Self, comptime Callback: type, args: anytype) UponError(Callback) {
             return step(self, init(Callback, args), .upon_error);
         }
-        pub fn uponStopped(self: Self, comptime Callback: type, args: anytype) Step(Self, Callback, .upon_stopped) {
+        pub fn uponStopped(self: Self, comptime Callback: type, args: anytype) UponStopped(Callback) {
             return step(self, init(Callback, args), .upon_stopped);
         }
-        pub fn letError(self: Self, comptime Callback: type, args: anytype) Step(Self, Callback, .let_error) {
+        pub fn letError(self: Self, comptime Callback: type, args: anytype) LetError(Callback) {
             return step(self, init(Callback, args), .let_error);
         }
-        pub fn letStopped(self: Self, comptime Callback: type, args: anytype) Step(Self, Callback, .let_stopped) {
+        pub fn letStopped(self: Self, comptime Callback: type, args: anytype) LetStopped(Callback) {
             return step(self, init(Callback, args), .let_stopped);
         }
         /// Compatibility aliases; prefer repeat / repeatUntil.
         pub const repeatEffect = repeat;
         pub const repeatEffectUntil = repeatUntil;
-        pub fn repeat(self: Self) Step(Self, void, .repeat) {
+        pub fn repeat(self: Self) Repeat() {
             return step(self, {}, .repeat);
         }
-        pub fn repeatUntil(self: Self) Step(Self, void, .repeat_until) {
+        pub fn repeatUntil(self: Self) RepeatUntil() {
             return step(self, {}, .repeat_until);
         }
-        pub fn startsOn(self: Self, scheduler: anytype) Step(Self, @TypeOf(scheduler), .starts_on) {
+        pub fn startsOn(self: Self, scheduler: anytype) StartsOn(@TypeOf(scheduler)) {
             return step(self, scheduler, .starts_on);
         }
-        pub fn continuesOn(self: Self, scheduler: anytype) Step(Self, @TypeOf(scheduler), .continues_on) {
+        pub fn continuesOn(self: Self, scheduler: anytype) ContinuesOn(@TypeOf(scheduler)) {
             return step(self, scheduler, .continues_on);
         }
-        pub fn withStopToken(self: Self, token: ex.StopToken) Step(Self, ex.StopToken, .with_stop_token) {
+        pub fn withStopToken(self: Self, token: ex.StopToken) WithStopToken() {
             return step(self, token, .with_stop_token);
         }
-        pub fn bulk(self: Self, count: usize, comptime Callback: type, args: anytype) Step(Self, BulkState(Callback), .bulk) {
+        pub fn bulk(self: Self, count: usize, comptime Callback: type, args: anytype) Bulk(Callback) {
             return step(self, BulkState(Callback){ .count = count, .callback = init(Callback, args) }, .bulk);
         }
     };

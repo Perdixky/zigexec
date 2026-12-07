@@ -13,8 +13,9 @@ pub const Semaphore = struct {
         if (maximum == 0 or available > maximum) return error.InvalidPermitCount;
         return .{ .available = available, .maximum = maximum };
     }
-    pub fn acquire(self: *Semaphore) ex.Sender(wait.Wait(Acquire)) {
-        return ex.asSender(wait.Wait(Acquire){ .spec = .{ .semaphore = self } });
+    pub const Acquire = ex.Sender(wait.Wait(AcquireSpec));
+    pub fn acquire(self: *Semaphore) Acquire {
+        return ex.asSender(wait.Wait(AcquireSpec){ .spec = .{ .semaphore = self } });
     }
     pub fn release(self: *Semaphore) !void {
         var batch: wait.Batch = .{};
@@ -29,7 +30,7 @@ pub const Semaphore = struct {
         batch.run();
     }
 
-    const Acquire = struct {
+    const AcquireSpec = struct {
         semaphore: *Semaphore,
         pub const Values = ex.Values(.{});
         pub fn mutex(self: @This()) *wait.Mutex {
@@ -67,11 +68,13 @@ pub fn Channel(comptime T: type) type {
             std.debug.assert(self.sending.head == null and self.receiving.head == null and self.count == 0);
             self.allocator.free(self.slots);
         }
-        pub fn send(self: *Self, value: T) ex.Sender(wait.Wait(Send)) {
-            return ex.asSender(wait.Wait(Send){ .spec = .{ .channel = self, .entry = .{ .value = value } } });
+        pub const Send = ex.Sender(wait.Wait(SendSpec));
+        pub fn send(self: *Self, value: T) Send {
+            return ex.asSender(wait.Wait(SendSpec){ .spec = .{ .channel = self, .entry = .{ .value = value } } });
         }
-        pub fn receive(self: *Self) ex.Sender(wait.Wait(Receive)) {
-            return ex.asSender(wait.Wait(Receive){ .spec = .{ .channel = self } });
+        pub const Receive = ex.Sender(wait.Wait(ReceiveSpec));
+        pub fn receive(self: *Self) Receive {
+            return ex.asSender(wait.Wait(ReceiveSpec){ .spec = .{ .channel = self } });
         }
         pub fn close(self: *Self) void {
             var batch: wait.Batch = .{};
@@ -103,7 +106,7 @@ pub fn Channel(comptime T: type) type {
             return value;
         }
 
-        const Send = struct {
+        const SendSpec = struct {
             channel: *Self,
             entry: Entry,
             pub const Values = ex.Values(.{});
@@ -130,7 +133,7 @@ pub fn Channel(comptime T: type) type {
             }
         };
 
-        const Receive = struct {
+        const ReceiveSpec = struct {
             channel: *Self,
             entry: Entry = .{},
             pub const Values = ex.Values(.{?T});

@@ -8,7 +8,8 @@ pub fn Reader(comptime Context: type) type {
     return struct {
         context: Context,
         fd: i32,
-        pub fn readSome(self: @This(), buffer: []u8) ex.io.ReadSome(Context) {
+        pub const ReadSome = ex.io.ReadSome(Context);
+        pub fn readSome(self: @This(), buffer: []u8) ReadSome {
             return ex.io.readSome(self.context, self.fd, buffer, ex.io.current_offset);
         }
     };
@@ -18,13 +19,14 @@ pub fn Writer(comptime Context: type) type {
     return struct {
         context: Context,
         fd: i32,
-        pub fn writeAll(self: @This(), buffer: []const u8) ex.io.WriteAll(Context) {
+        pub const WriteAll = ex.io.WriteAll(Context);
+        pub fn writeAll(self: @This(), buffer: []const u8) WriteAll {
             return ex.io.writeAll(self.context, self.fd, buffer, ex.io.current_offset);
         }
     };
 }
 
-pub fn Copy(comptime Source: type, comptime Destination: type) type {
+fn CopyImpl(comptime Source: type, comptime Destination: type) type {
     const Read = @TypeOf(@as(Source, undefined).readSome(undefined));
     const Write = @TypeOf(@as(Destination, undefined).writeAll(undefined));
     return struct {
@@ -130,6 +132,10 @@ pub fn Copy(comptime Source: type, comptime Destination: type) type {
     };
 }
 
-pub fn copy(reader: anytype, writer: anytype, scratch: []u8, options: Options) ex.Sender(Copy(@TypeOf(reader), @TypeOf(writer))) {
-    return ex.asSender(Copy(@TypeOf(reader), @TypeOf(writer)){ .reader = reader, .writer = writer, .scratch = scratch, .options = options });
+pub fn Copy(comptime Source: type, comptime Destination: type) type {
+    return ex.Sender(CopyImpl(Source, Destination));
+}
+
+pub fn copy(reader: anytype, writer: anytype, scratch: []u8, options: Options) Copy(@TypeOf(reader), @TypeOf(writer)) {
+    return ex.asSender(CopyImpl(@TypeOf(reader), @TypeOf(writer)){ .reader = reader, .writer = writer, .scratch = scratch, .options = options });
 }

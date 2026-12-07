@@ -4,6 +4,25 @@
 
 示例用 `const ex = @import("zigexec");` 导入库。完整用法见指南，准确签名和类型可直接查阅源码。
 
+## 方法名和返回类型
+
+构造 sender 或序列时使用小驼峰方法，在函数返回值或字段里用对应的大驼峰类型。
+
+| 调用 | 返回类型 |
+|---|---|
+| `stream.sendAll(bytes)` | `Stream.SendAll` |
+| `listener.accept()` | `Listener.Accept` |
+| `file.readAt(buffer, offset)` | `File.ReadAt` |
+| `socket.recvFrom(buffer)` | `Socket.RecvFrom` |
+| `scheduler.schedule()` | `Scheduler.Schedule` |
+| `channel.receive()` | `Channel.Receive` |
+| `ex.io.readable(ctx, fd)` | `ex.io.Readable(Context)` |
+| `ex.net.serveOn(listener, options, handler)` | `ex.net.ServeOn(Context, Handler)` |
+| `ex.seq.forEach(sequence, handler)` | `ex.seq.ForEach(Sequence, Handler)` |
+| `ex.time.withTimeout(ctx, work, ns)` | `ex.time.WithTimeout(Context, Work)` |
+
+表中的 `Stream`、`Listener`、`File` 和 `Socket` 是针对具体 context 的视图类型。需要查询 sender 的实现类型时使用 `.Implementation`。 `pipe.open` 等同步工具与 `syncWait` 等消费者直接返回普通结果。
+
 ## 执行层
 
 | 需求 | API | 指南与源码 |

@@ -26,6 +26,10 @@ pub const Fsync = types.Fsync;
 pub const Accept = types.Accept;
 pub const Connect = types.Connect;
 pub const Schedule = types.Schedule;
+pub const ScheduleNop = types.Schedule;
+pub const scheduleNop = @import("operations/nop.zig").schedule;
+pub const SleepUntil = @import("../time/root.zig").SleepUntil;
+pub const sleepUntil = @import("../time/root.zig").sleepUntil;
 
 pub const sendAll = @import("operations/send_all.zig").sendAll;
 pub const SendAll = types.SendAll;
@@ -38,6 +42,8 @@ pub const RecvExact = types.RecvExact;
 
 pub const readable = @import("readiness.zig").readable;
 pub const writable = @import("readiness.zig").writable;
+pub const Readable = @import("readiness.zig").Readable;
+pub const Writable = @import("readiness.zig").Writable;
 pub const Poll = @import("readiness.zig").Poll;
 pub const copy = @import("copy.zig").copy;
 pub const Copy = @import("copy.zig").Copy;
