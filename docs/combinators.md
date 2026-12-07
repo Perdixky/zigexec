@@ -1,6 +1,6 @@
 # Sender composition
 
-**English** · [简体中文](combinators.zh-CN.md) · [Home](../README.md)
+**English** · [简体中文](combinators.zh-CN.md) · [Documentation](README.md)
 
 A sender describes one execution. Its completion carries a success tuple, an error, or a stopped signal. Use `syncWait` to run it from a synchronous boundary. The return value is the success tuple, `null` for stopped, or an error.
 
@@ -28,4 +28,64 @@ Use local inference for expressions. Sender types such as `ex.Just(.{i64}).Then(
 - `whenAny` takes a tuple or named struct of senders. Successful completion yields one tagged union holding the winning branch’s tuple. If the winner errors or stops, that signal is forwarded instead. The race waits for the other branches to retire. Named fields make result switches easier to read.
 - `repeat()` restarts an empty-success sender until it errors or stops. `repeatUntil()` restarts a sender that returns `false` and completes with an empty tuple on `true`. Each round cleans up before its operation storage is reused. For synchronous loops, `setRepeatInlineRounds` tunes the work done per trampoline frame.
 
-For work shared by multiple subscribers, see [shared senders and scope ownership](lifetimes.md#shared-work-and-scopes). For timeouts, see [async I/O](io_uring.md#timers-and-blocking-work).
+For work shared by multiple subscribers, see [shared senders and scope ownership](lifetimes.md#shared-work-and-scopes). For timeouts, see [deadlines](coordination.md#deadlines).
+
+## Transform a value or start more work
+
+Use a callback with captured state to configure an execution step. In this example, the callback captures `20`, reads `21` from upstream, and produces `41`.
+
+```zig
+const Add = struct {
+    amount: i64,
+    pub fn call(self: @This(), value: i64) i64 {
+        return value + self.amount;
+    }
+};
+const value = (try ex.just(21).then(Add, .{20}).syncWait(.{})).?[0];
+```
+
+Use a factory when the input determines which sender to run. For example, the short transfer result can determine the slice for the next write. The runnable [file example](../examples/io_uring.zig) uses that pattern to read back the exact number of bytes reported by a write. For factory captures that lend buffers to an asynchronous child, see [operation storage](lifetimes.md#stable-operation-storage).
+
+From the previous example, reuse `Add` and create a reusable subchain. `upstream()` takes the success values of the outer `letValue`.
+
+```zig
+const DoubleLater = struct {
+    pub fn call(_: @This(), input: i64) ex.Just(.{i64}) {
+        return ex.just(input * 2);
+    }
+};
+const body = ex.upstream().letValue(DoubleLater, .{}).then(Add, .{1});
+const result = (try ex.just(20).letValue(body, .{}).syncWait(.{})).?[0];
+```
+
+The factory starts a sender that produces `40`. The following `then` increases it to `41`.
+
+A callback can return a tuple as a single result. Use a subsequent callback with one tuple-typed parameter to consume it. A success with several separate parameters originates from a sender such as `just(.{ a, b })` or `whenAll`. Compare the result shapes in this table.
+
+| Expression | Success arguments |
+|---|---|
+| `ex.just(.{})` | None |
+| `ex.just(.{@as(i64, 7), true})` | An `i64` and a `bool` |
+| `ex.whenAll(.{ ex.just(7), ex.just(true) })` | An `i64` and a `bool` |
+| `ex.whenAny(.{ .value = ex.just(7), .fallback = ex.just(true) })` | One union with `.value` and `.fallback` variants |
+
+## Read a race result
+
+```zig
+const race = ex.whenAny(.{
+    .number = ex.just(42),
+    .fallback = ex.just(false),
+});
+if (try race.syncWait(.{})) |values| {
+    switch (values[0]) {
+        .number => |tuple| std.debug.print("number: {d}\n", .{tuple[0]}),
+        .fallback => |tuple| std.debug.print("fallback: {}\n", .{tuple[0]}),
+    }
+}
+```
+
+The branches above complete synchronously. For parallel work, place `startsOn(pool.getScheduler())` on the branches that should run on workers. The [parallel square-and-sum example](../examples/pipeline.zig) shows how to combine independent work with a final aggregation.
+
+## Recover on the intended channel
+
+Return an error from `then` or a factory to signal failure. For a failed operation, use `uponError` when a plain value completes recovery and `letError` when recovery requires another sender. Handle stopped explicitly with `uponStopped` or `letStopped` when it calls for distinct behavior. A timeout from [`time.withTimeout`](coordination.md#deadlines) uses the error channel. An external stop request uses stopped when it wins the race.

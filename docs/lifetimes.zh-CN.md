@@ -1,6 +1,6 @@
 # 执行与所有权
 
-[English](lifetimes.md) · **简体中文** · [首页](../README.zh-CN.md)
+[English](lifetimes.md) · **简体中文** · [文档目录](README.zh-CN.md)
 
 ## 环境与取消
 
@@ -33,3 +33,71 @@ operation.start();
 - `associate` 为惰性任务显式建立作用域关联。用 `sender()` 借用关联，或用 `takeSender()` 在启动时转移关联。
 
 参见[计数作用域示例与测试](../tests/counting_scope.zig)、[共享任务测试](../tests/shared.zig)和[公开接口](../src/root.zig)。
+
+## I/O 资源交接
+
+如果整个操作能写在一个 handler 里，用 `fs.withFile` 或 `net.withConnection` 等作用域接口。Handler 借用视图，返回的值须能脱离视图。独立取得的资源可以作为交接槽留给下游取用。
+
+`fs.openFile` 等显式获取接口通过一次性交接槽传递所有权。在后续操作中取走它。 `syncWait` 在编译期检查返回值是否还含有 I/O 交接槽。这个示例中的 owner 在 `syncWait` 返回后仍然存活。
+
+```zig
+const C = *ex.IoUring;
+const File = ex.fs.File(C);
+const Open = ex.meta.ReturnOf(ex.fs.openFile, .{ C, i32, [:0]const u8, ex.fs.OpenOptions });
+const Take = struct {
+    owner: *File,
+    pub fn call(self: @This(), ticket: ex.meta.ValueOf(Open)) !void {
+        try ticket.take(self.owner);
+    }
+};
+
+var owner: File = .{};
+const open = ex.fs.openFile(ctx, ex.fs.cwd, "/dev/null", .{});
+_ = (try open.then(Take, .{&owner}).syncWait(.{})) orelse return;
+_ = try owner.close().syncWait(.{});
+```
+
+`owner.view()` 借用打开的句柄。 `owner.close()` 返回一个 sender，运行后会停止接纳借用、请求取消在途请求，并在它们收尾后关闭描述符。复用 owner 存储前先等关闭完成。要交还裸 fd，可在借用全部收尾后调用 `owner.release()`。
+
+## 选择生命周期边界
+
+| 场景 | 边界 |
+|---|---|
+| 等待一个普通结果 | `syncWait` |
+| 访问 chunk 或目录条目 | 当前 handler 完成且清理结束 |
+| 把独立拥有的 fd 交给常规代码 | 在 continuation 里从交接槽取走 fd |
+| 生产任务运行时启动独立子任务 | 显式计数作用域及 join |
+| 释放自定义任务的存储 | 收到终止信号并完成 operation 清理 |
+
+[生命周期测试](../tests/lifetime.zig)覆盖跨调度器借用值。[异步 I/O 测试](../tests/async_io.zig)展示了共享交接槽、嵌套打开文件和异步 cleanup。
+
+## 实现自定义 sender
+
+这个 sender 在启动时交付结果。成功元组保存在 operation 中，通知 receiver 是对 operation 的最后一次访问。
+
+```zig
+const Number = struct {
+    value: i64,
+    pub const Values = ex.Values(.{i64});
+    pub const can_error = false;
+
+    pub fn Operation(comptime R: type) type {
+        return struct {
+            receiver: ex.TypedReceiver(Values, R),
+            result: Values,
+
+            pub fn start(self: *@This()) void {
+                self.receiver.setValue(&self.result);
+            }
+        };
+    }
+
+    pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
+        out.* = .{ .receiver = .init(receiver), .result = .{self.value} };
+    }
+};
+
+const result = (try ex.asSender(Number{ .value = 7 }).syncWait(.{})).?;
+```
+
+对于延后完成的 I/O，在提交请求前注册取消，在发出终止信号前注销。如果 sender 在完成后仍持有资源，实现 `cleanup(self, continuation)`，等资源释放后调用一次 `continuation.run()`。参见 [I/O sender](../src/io/sender.zig)和[清理辅助函数](../src/execution/cleanup.zig)。

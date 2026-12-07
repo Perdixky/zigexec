@@ -1,0 +1,53 @@
+# API index
+
+**English** · [简体中文](reference.zh-CN.md) · [Documentation](README.md)
+
+Examples use `const ex = @import("zigexec");`. Start with the guide for a complete usage example. Use the source link to inspect exact types and signatures.
+
+## Execution
+
+| Need | API | Guide and source |
+|---|---|---|
+| Create a completion | `just`, `justError`, `justStopped` | [Composition](combinators.md) · [Exports](../src/root.zig) |
+| Continue on a completion channel | `then`, `letValue`, `uponError`, `letError`, `uponStopped`, `letStopped` | [Composition](combinators.md) · [Fluent API](../src/execution/sender.zig) |
+| Combine parallel work | `whenAll`, `whenAny` | [Composition](combinators.md#scheduling-and-concurrency) · [Exports](../src/root.zig) |
+| Visit a range of indices | `bulk` | Runs each index on the upstream completion thread. [Implementation](../src/algorithms/bulk.zig) |
+| Repeat work | `repeat`, `repeatUntil`, `getRepeatInlineRounds`, `setRepeatInlineRounds` | [Composition](combinators.md#scheduling-and-concurrency) · [Repeat](../src/algorithms/repeat.zig) |
+| Schedule work | `schedule`, `startsOn`, `continuesOn`, `ThreadPool`, `RunLoop`, `InlineScheduler`, `TrampolineScheduler` | [Composition](combinators.md#scheduling-and-concurrency) · [Schedulers](../src/schedulers/) |
+| Wait or connect manually | `syncWait`, `connectInto`, `Connection`, `cleanupOperation` | [Operation storage](lifetimes.md#stable-operation-storage) · [Connection](../src/execution/connect.zig) |
+| Read the environment or cancel | `readEnv`, `readAllocator`, `Env`, `UnstoppableEnv`, `StopSource`, `StopCallback`, `withStopToken` | [Cancellation](lifetimes.md#environment-and-cancellation) · [Environment](../src/execution/environment.zig) |
+| Share a result or own tasks | `split`, `splitWithScheduler`, `CountingScope`, `SimpleCountingScope`, `spawn`, `associate`, `runInScope` | [Ownership](lifetimes.md#shared-work-and-scopes) · [Scopes](../src/scopes/) |
+
+`ex.Values(.{T, U})` constructs a tuple type from field types. `meta.ValuesOf(S)` returns the whole success tuple type and `meta.ValueOf(S)` returns its only field type when the sender has exactly one value. `meta.OperationOf(S, R)` gives a sender's concrete operation type for receiver `R`. Use `meta.WaitResult(S)` for the corresponding `syncWait` return type. [Type queries](../src/meta.zig)
+
+## I/O and coordination
+
+| Namespace | Entry points | Guide and source |
+|---|---|---|
+| `ex.io` | Raw fd operations, `For`, `copy`, `readable`, `writable`, `Worker` | [Files and pipes](files.md) · [I/O exports](../src/io/root.zig) |
+| `ex.net` | `Endpoint`, `withListener`, `withConnection`, `listen`, `dial`, `serve`, `serveOn`, `bindDatagram`, `resolve`, `dialHost` | [Networking](networking.md) · [Network exports](../src/net/root.zig) |
+| `ex.fs` | `File`, `Dir`, `withFile`, `withDir`, `openFile` | [File I/O](files.md) · [Filesystem exports](../src/fs/root.zig) |
+| `ex.pipe` | `open`, `readable`, `writable`, `copy` | [Pipes](files.md#copy-and-poll) · [Pipe exports](../src/io/pipe.zig) |
+| `ex.seq` | `forEach`, `Pull` | [Stream processing](networking.md#choose-a-transfer-strategy) · [Sequence exports](../src/seq/root.zig) |
+| `ex.time` | `Instant`, `sleepFor`, `sleepUntil`, `withTimeout`, `withDeadline`, `ticks` | [Timers](coordination.md#deadlines) · [Time exports](../src/time/root.zig) |
+| `ex.sync` | `Channel(T)`, `Semaphore` | [Bounded queues and permits](coordination.md#bound-a-queue-or-a-shared-resource) · [Sync exports](../src/sync/root.zig) |
+| `ex.IoUring` | `init`, `getScheduler`, `shutdown`, `deinit`, `ProvidedBufferPool`, `RecvSequence` | [Backend](io_uring.md) · [Context](../src/backends/io_uring/context.zig) |
+
+## Result shapes and common errors
+
+| Result | When to expect it |
+|---|---|
+| `null` from `syncWait` | The sender completed with stopped. |
+| `.{null}` as a successful channel receive | A closed channel was fully drained. |
+| Zero bytes from stream or file read | EOF for a nonempty buffer. Datagram APIs also accept zero-length messages. |
+| `UnexpectedEof` | An exact read reached EOF before filling a nonempty destination. |
+| `WriteZero` | A full-write sender received zero progress before it finished. |
+| `ResourceClosed` | A resource view cannot acquire a new borrow. |
+| `ResourceAlreadyTaken` | The acquisition ticket has already handed off its resource. |
+| `ResourceBusy` | An owner still has outstanding borrows, or the destination owner already holds a resource. |
+| `TimedOut` | The deadline passed, or the underlying operation reported a timeout. |
+| `WorkerQueueFull` | The blocking worker reached its admission capacity. |
+| `MissingAllocator` | An operation required an allocator and found none in its environment. |
+| `ContextClosed` | An io_uring context rejected a submission while shutting down. |
+
+For real use cases, see the [integration tests](../tests/async_io_uring.zig) and [examples](../examples/).

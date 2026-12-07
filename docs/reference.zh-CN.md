@@ -1,0 +1,53 @@
+# API 索引
+
+[English](reference.md) · **简体中文** · [文档目录](README.zh-CN.md)
+
+示例用 `const ex = @import("zigexec");` 导入库。完整用法见指南，准确签名和类型可直接查阅源码。
+
+## 执行层
+
+| 需求 | API | 指南与源码 |
+|---|---|---|
+| 构造完成值 | `just`、`justError`、`justStopped` | [Sender 组合](combinators.zh-CN.md) · [导出入口](../src/root.zig) |
+| 按完成通道继续执行 | `then`、`letValue`、`uponError`、`letError`、`uponStopped`、`letStopped` | [Sender 组合](combinators.zh-CN.md) · [链式接口](../src/execution/sender.zig) |
+| 汇合并发工作 | `whenAll`、`whenAny` | [调度与并发](combinators.zh-CN.md) · [导出入口](../src/root.zig) |
+| 逐个处理索引 | `bulk` | 在上游完成线程依次运行各索引。[实现](../src/algorithms/bulk.zig) |
+| 重复执行 | `repeat`、`repeatUntil`、`getRepeatInlineRounds`、`setRepeatInlineRounds` | [调度与并发](combinators.zh-CN.md) · [Repeat 实现](../src/algorithms/repeat.zig) |
+| 调度任务 | `schedule`、`startsOn`、`continuesOn`、`ThreadPool`、`RunLoop`、`InlineScheduler`、`TrampolineScheduler` | [调度与并发](combinators.zh-CN.md) · [调度器](../src/schedulers/) |
+| 等待或手动连接 | `syncWait`、`connectInto`、`Connection`、`cleanupOperation` | [稳定存储](lifetimes.zh-CN.md) · [连接协议](../src/execution/connect.zig) |
+| 查询环境或取消 | `readEnv`、`readAllocator`、`Env`、`UnstoppableEnv`、`StopSource`、`StopCallback`、`withStopToken` | [环境与取消](lifetimes.zh-CN.md) · [环境类型](../src/execution/environment.zig) |
+| 共享结果或管理任务 | `split`、`splitWithScheduler`、`CountingScope`、`SimpleCountingScope`、`spawn`、`associate`、`runInScope` | [执行与所有权](lifetimes.zh-CN.md) · [计数作用域](../src/scopes/) |
+
+`ex.Values(.{T, U})` 从字段类型构造元组类型。 `meta.ValuesOf(S)` 返回完整成功元组类型，`meta.ValueOf(S)` 用于查询只有一个成功值时的字段类型。 `meta.OperationOf(S, R)` 查询 sender 对指定 receiver 的具体 operation 类型。 `meta.WaitResult(S)` 返回该 sender 的 `syncWait` 返回类型。[类型查询](../src/meta.zig)
+
+## I/O 与协调
+
+| 命名空间 | 入口 | 指南与源码 |
+|---|---|---|
+| `ex.io` | 裸 fd 操作、`For`、`copy`、`readable`、`writable`、`Worker` | [文件与管道](files.zh-CN.md) · [I/O 导出](../src/io/root.zig) |
+| `ex.net` | `Endpoint`、`withListener`、`withConnection`、`listen`、`dial`、`serve`、`serveOn`、`bindDatagram`、`resolve`、`dialHost` | [网络](networking.zh-CN.md) · [网络导出](../src/net/root.zig) |
+| `ex.fs` | `File`、`Dir`、`withFile`、`withDir`、`openFile` | [文件 I/O](files.zh-CN.md) · [文件系统导出](../src/fs/root.zig) |
+| `ex.pipe` | `open`、`readable`、`writable`、`copy` | [管道](files.zh-CN.md) · [管道导出](../src/io/pipe.zig) |
+| `ex.seq` | `forEach`、`Pull` | [流式处理](networking.zh-CN.md) · [序列导出](../src/seq/root.zig) |
+| `ex.time` | `Instant`、`sleepFor`、`sleepUntil`、`withTimeout`、`withDeadline`、`ticks` | [定时器](coordination.zh-CN.md) · [定时器导出](../src/time/root.zig) |
+| `ex.sync` | `Channel(T)`、`Semaphore` | [队列和许可](coordination.zh-CN.md) · [同步原语导出](../src/sync/root.zig) |
+| `ex.IoUring` | `init`、`getScheduler`、`shutdown`、`deinit`、`ProvidedBufferPool`、`RecvSequence` | [后端](io_uring.zh-CN.md) · [Context 实现](../src/backends/io_uring/context.zig) |
+
+## 完成值与常见错误
+
+| 结果 | 含义 |
+|---|---|
+| `syncWait` 返回 `null` | Sender 以 stopped 完成。 |
+| 通道接收成功值为 `.{null}` | 已关闭的通道已经排空。 |
+| 文件或流读取返回零字节 | 用非空缓冲区读取时表示 EOF。报文 API 也允许零长度报文。 |
+| `UnexpectedEof` | 精确读取在填满非空目标前到达 EOF。 |
+| `WriteZero` | 完整写入尚未结束，但本次写入无进展。 |
+| `ResourceClosed` | 资源视图无法建立新的借用。 |
+| `ResourceAlreadyTaken` | 资源已从当前交接槽取走。 |
+| `ResourceBusy` | Owner 仍有未收尾的借用，或目标 owner 已持有资源。 |
+| `TimedOut` | 截止时间已到，或底层操作返回超时。 |
+| `WorkerQueueFull` | 阻塞 worker 已达到接纳上限。 |
+| `MissingAllocator` | 操作需要分配器，环境没有提供。 |
+| `ContextClosed` | io_uring context 关闭期间拒绝提交。 |
+
+参见[集成测试](../tests/async_io_uring.zig)与[可运行示例](../examples/)。

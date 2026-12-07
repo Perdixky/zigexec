@@ -1,6 +1,6 @@
 # Execution and ownership
 
-**English** · [简体中文](lifetimes.zh-CN.md) · [Home](../README.md)
+**English** · [简体中文](lifetimes.zh-CN.md) · [Documentation](README.md)
 
 ## Environment and cancellation
 
@@ -33,3 +33,71 @@ When managing a connection directly, call `cleanupOperation(&operation, continua
 - `associate` acquires an explicit scope association for lazy work. Use `sender()` to borrow it or `takeSender()` to transfer it on start.
 
 See [scope examples and tests](../tests/counting_scope.zig), [shared state tests](../tests/shared.zig), and the [public exports](../src/root.zig).
+
+## I/O handoffs
+
+Choose a scoped API such as `fs.withFile` or `net.withConnection` when work fits inside one handler. The handler borrows a view. Return a value independent of the view, or an independent acquisition ticket to be taken downstream.
+
+Explicit acquisition senders such as `fs.openFile` transfer ownership through a one-shot ticket. Take it from a continuation. `syncWait` checks at compile time that its result has no outstanding I/O tickets. In this example the owner survives the call to `syncWait`.
+
+```zig
+const C = *ex.IoUring;
+const File = ex.fs.File(C);
+const Open = ex.meta.ReturnOf(ex.fs.openFile, .{ C, i32, [:0]const u8, ex.fs.OpenOptions });
+const Take = struct {
+    owner: *File,
+    pub fn call(self: @This(), ticket: ex.meta.ValueOf(Open)) !void {
+        try ticket.take(self.owner);
+    }
+};
+
+var owner: File = .{};
+const open = ex.fs.openFile(ctx, ex.fs.cwd, "/dev/null", .{});
+_ = (try open.then(Take, .{&owner}).syncWait(.{})) orelse return;
+_ = try owner.close().syncWait(.{});
+```
+
+`owner.view()` borrows a live handle. `owner.close()` returns a sender that closes admission, asks in-flight borrowers to stop, and waits for them to retire before closing the descriptor. Wait for that sender before reusing the owner storage. To give the fd back to raw-fd code, call `owner.release()` after outstanding borrows have retired.
+
+## Choose a lifetime boundary
+
+| Situation | Lifetime boundary |
+|---|---|
+| Wait for a single ordinary result | `syncWait` |
+| Read chunk bytes or a directory entry | Completion and cleanup of the item handler |
+| Return an already owned fd to regular code | Take the acquisition ticket in a continuation |
+| Start independent children during production | An explicit counting scope and a join |
+| Free storage used by custom work | Terminal completion followed by operation cleanup |
+
+The [lifetime tests](../tests/lifetime.zig) cover borrowed values across scheduler hops. The [async I/O tests](../tests/async_io.zig) demonstrate shared tickets, nested file acquisition, and asynchronous cleanup using the wait loop.
+
+## Implement a sender
+
+This sender computes its result at start. The tuple lives in the operation and the receiver call is the operation's final access.
+
+```zig
+const Number = struct {
+    value: i64,
+    pub const Values = ex.Values(.{i64});
+    pub const can_error = false;
+
+    pub fn Operation(comptime R: type) type {
+        return struct {
+            receiver: ex.TypedReceiver(Values, R),
+            result: Values,
+
+            pub fn start(self: *@This()) void {
+                self.receiver.setValue(&self.result);
+            }
+        };
+    }
+
+    pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
+        out.* = .{ .receiver = .init(receiver), .result = .{self.value} };
+    }
+};
+
+const result = (try ex.asSender(Number{ .value = 7 }).syncWait(.{})).?;
+```
+
+For deferred I/O, register cancellation before submitting the request and unregister before publishing the terminal result. If the sender holds resources beyond completion, implement `cleanup(self, continuation)` and call `continuation.run()` once teardown is done. See [the I/O sender](../src/io/sender.zig) and [the cleanup helper](../src/execution/cleanup.zig).

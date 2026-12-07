@@ -39,16 +39,15 @@ const dep = b.dependency("zigexec", .{ .target = target, .optimize = optimize })
 exe.root_module.addImport("zigexec", dep.module("zigexec"));
 ```
 
-## Guides
+## Documentation
 
-| Topic | What it covers |
-|---|---|
-| [Sender composition](docs/combinators.md) | Callbacks, scheduling, joins, and repetition |
-| [Execution and ownership](docs/lifetimes.md) | Cancellation, allocators, shared results, scopes, and custom senders |
-| [Async I/O](docs/io_uring.md) | Scoped sockets and files, byte streams, timers, and io_uring setup |
-| [Benchmarks](benchmarks/README.md) | Recent measurements, reproduction commands, and the results archive |
+Browse the [documentation index](docs/README.md) for tutorials and reference pages.
 
-Run `zig build test-all` for unit tests, compile-time diagnostics, and real io_uring integration tests. The integration tests require a kernel and environment that permit io_uring.
+- [Getting started](docs/getting_started.md) covers integration into a Zig build and running the examples.
+- [Networking](docs/networking.md) walks through a TCP echo service, sockets, and DNS.
+- [API index](docs/reference.md) lists entry points by namespace and links to their guides.
+
+`zig build test-all` runs unit tests, compile-time diagnostics, and real io_uring integration tests. See [backend setup](docs/io_uring.md) for the kernel requirements.
 
 ## License
 

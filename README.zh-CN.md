@@ -39,16 +39,15 @@ const dep = b.dependency("zigexec", .{ .target = target, .optimize = optimize })
 exe.root_module.addImport("zigexec", dep.module("zigexec"));
 ```
 
-## 使用指南
+## 文档
 
-| 主题 | 内容 |
-|---|---|
-| [Sender 组合](docs/combinators.zh-CN.md) | 回调、调度、并发汇合和重复执行 |
-| [执行与所有权](docs/lifetimes.zh-CN.md) | 取消、分配器、共享结果、作用域及自定义 sender |
-| [异步 I/O](docs/io_uring.zh-CN.md) | 套接字和文件的作用域管理、字节流、定时器及 io_uring 配置 |
-| [性能基准](benchmarks/README.md) | 近期测量、复现方式和历史结果 |
+[文档目录](docs/README.zh-CN.md)按入门、异步 I/O 实战和接口参考组织。
 
-`zig build test-all` 运行单元测试、编译诊断测试与真实 io_uring 集成测试。集成测试需要内核支持并允许进程使用 io_uring。
+- [快速开始](docs/getting_started.zh-CN.md)说明如何接入 Zig 项目并运行示例。
+- [网络指南](docs/networking.zh-CN.md)提供 TCP echo、套接字和域名解析的用法。
+- [API 索引](docs/reference.zh-CN.md)按命名空间列出入口，并链接到相应指南。
+
+`zig build test-all` 运行单元测试、编译诊断和真实 io_uring 集成测试。内核要求见[后端配置](docs/io_uring.zh-CN.md)。
 
 ## 许可证
 

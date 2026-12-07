@@ -1,6 +1,6 @@
 # Sender 组合
 
-[English](combinators.md) · **简体中文** · [首页](../README.zh-CN.md)
+[English](combinators.md) · **简体中文** · [文档目录](README.zh-CN.md)
 
 Sender 描述一次执行。完成时会交付成功元组、错误或 stopped 信号。同步代码可以用 `syncWait` 启动 sender 并等待结果，成功时返回元组，停止时返回 `null`，失败时返回错误。
 
@@ -28,4 +28,64 @@ Sender 描述一次执行。完成时会交付成功元组、错误或 stopped �
 - `whenAny` 接受 sender 元组或命名结构体。获胜分支成功时返回一个带标签的 union，内部保存该分支的成功元组。获胜分支出错或停止时，直接转发对应信号。竞速会等其他分支收尾。命名字段便于编写分支处理。
 - `repeat()` 重复运行成功值为空的 sender，直至其出错或停止。 `repeatUntil()` 在 sender 返回 `false` 时继续，返回 `true` 时以空元组完成。每一轮在复用 operation 存储前完成清理。同步循环可用 `setRepeatInlineRounds` 调节每个 trampoline 栈帧的执行轮数。
 
-多个订阅者共享任务时，参见[执行与所有权](lifetimes.zh-CN.md)。超时与定时器见[异步 I/O](io_uring.zh-CN.md)。
+多个订阅者共享任务时，参见[执行与所有权](lifetimes.zh-CN.md)。超时与定时器见[定时器、队列与许可](coordination.zh-CN.md)。
+
+## 转换值与启动后续工作
+
+回调结构体的捕获字段可用来配置该步骤。以下示例捕获 `20`，读到上游的 `21` 后计算得到 `41`。
+
+```zig
+const Add = struct {
+    amount: i64,
+    pub fn call(self: @This(), value: i64) i64 {
+        return value + self.amount;
+    }
+};
+const value = (try ex.just(21).then(Add, .{20}).syncWait(.{})).?[0];
+```
+
+需要根据输入决定执行哪个 sender 时使用工厂。例如，第一次传输的长度可以决定下一次 I/O 使用哪个 slice。[文件示例](../examples/io_uring.zig)用这个方式精确读回刚写入的字节。如果工厂把自己的缓冲区借给异步子任务，参见[执行与所有权](lifetimes.zh-CN.md)。
+
+复用上一个示例中的 `Add`，构造一条子链。 `upstream()` 接收外层 `letValue` 的成功值。
+
+```zig
+const DoubleLater = struct {
+    pub fn call(_: @This(), input: i64) ex.Just(.{i64}) {
+        return ex.just(input * 2);
+    }
+};
+const body = ex.upstream().letValue(DoubleLater, .{}).then(Add, .{1});
+const result = (try ex.just(20).letValue(body, .{}).syncWait(.{})).?[0];
+```
+
+工厂返回一个产生 `40` 的 sender，后面的 `then` 再将它加到 `41`。
+
+回调返回的元组是一个结果值，下游可用一个元组参数接收。 `just(.{ a, b })` 或 `whenAll` 则可以产生多个独立参数。
+
+| 表达式 | 成功参数 |
+|---|---|
+| `ex.just(.{})` | 无 |
+| `ex.just(.{@as(i64, 7), true})` | 一个 `i64` 和一个 `bool` |
+| `ex.whenAll(.{ ex.just(7), ex.just(true) })` | 一个 `i64` 和一个 `bool` |
+| `ex.whenAny(.{ .value = ex.just(7), .fallback = ex.just(true) })` | 一个包含 `.value`、`.fallback` 分支的 union |
+
+## 读取竞速结果
+
+```zig
+const race = ex.whenAny(.{
+    .number = ex.just(42),
+    .fallback = ex.just(false),
+});
+if (try race.syncWait(.{})) |values| {
+    switch (values[0]) {
+        .number => |tuple| std.debug.print("number: {d}\n", .{tuple[0]}),
+        .fallback => |tuple| std.debug.print("fallback: {}\n", .{tuple[0]}),
+    }
+}
+```
+
+示例里的分支同步完成。要将工作分给线程池，在相应分支上使用 `startsOn(pool.getScheduler())`。[并行平方求和示例](../examples/pipeline.zig)展示了独立计算与最终汇总。
+
+## 按完成通道处理失败
+
+在 `then` 或工厂中返回错误即可让该步骤失败。只需计算替代值时用 `uponError`，恢复过程还要执行另一个 sender 时用 `letError`。需要单独处理 stopped 时用 `uponStopped` 或 `letStopped`。[`time.withTimeout`](coordination.zh-CN.md) 的超时走错误通道。外部取消赢得竞速时走 stopped 通道。
