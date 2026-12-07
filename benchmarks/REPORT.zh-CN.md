@@ -134,9 +134,8 @@ connect 把这个适配器交给上游，外层 operation 只保存构造完成�
 这些是协议重构的目标，尚未实现或测量其收益。把缓冲区单独堆分配可用于对照，
 但不能替代 operation 构造与布局的修正。
 
-P2300 的规范、stdexec 的构造代码以及 C++ 原地构造实验见
-[P2300 operation 研究](../docs/p2300-operation-state.zh-CN.md)。其中纠正了先前
-将“父指针必然要求延迟 connect”作为一般原因的分析。
+P2300 的规范与 C++ 原地构造实验记录保存在 Git 历史中。zigexec 当前的原地构造协议见
+[执行与所有权](../docs/lifetimes.zh-CN.md)。
 
 布局探针与输出见 [`layout.py`](layout.py) 和 [记录](results/2026-09-19-layout.txt)。
 

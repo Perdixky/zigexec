@@ -1,192 +1,49 @@
-# io_uring Backend
+# Async I/O on Linux
 
-**English** | [简体中文](io_uring.zh-CN.md)
+**English** · [简体中文](io_uring.zh-CN.md) · [Home](../README.md)
 
-`ex.IoUring.init(allocator, .{ .entries = 64 })` creates a context, eventfd, and
-reactor thread; the reactor creates the ring itself and reports setup errors
-back before `init` returns. The reactor performs every SQ/CQ operation;
-remote submissions use a lock-protected intrusive inbox detached in batches.
-Reentrant submissions on this reactor are written straight into the SQ when it
-has room and nothing is queued ahead of them; otherwise they append to a local
-queue. Neither path locks or writes eventfd. Cancellation uses atomic flags and wakes only for remote calls. The backend requires neither `std.Io` nor
-liburing and uses Zig's low-level `std.os.linux.IoUring` directly.
+Start with the [scoped TCP echo server](../examples/async_echo.zig) or the [file I/O pipeline](../examples/io_uring.zig).
 
-## API and kernel requirements
+```sh
+zig build run-io
+zig build run-async-echo -- 9000
+zig build run-async-echo -- 9000 --multishot
+```
 
-`ex.io` provides `readSome`, `writeSome`, `recv`, `send`, `openAt`,
-`close`, `fsync`, `accept`, `connect`, and `sleepFor`. These senders
-depend on the context protocol rather than io_uring itself.
+## Resources and ownership
 
-`context.getScheduler().schedule()` queues a reactor task. Use
-`context.getScheduler().scheduleNop()` to submit an explicit kernel NOP and
-wait for its completion.
+Use `net.withListener`, `net.withConnection`, `fs.withFile`, or `fs.withDir` to run a sender against a borrowed view. The scope closes the resource after the handler’s sender finishes. Return values must remain valid after the view closes. A file opened independently inside `withDir` can be handed off to the caller.
 
-The entry count must be a power of two of at least 2 and is subject to kernel
-limits. Initialization requires `IORING_FEAT_SINGLE_MMAP` (required by Zig's
-wrapper), `IORING_FEAT_NODROP`, and `IORING_ASYNC_CANCEL_ANY` (Linux 5.19+),
-which is probed at startup; a missing feature returns `error.SystemOutdated`.
-Deployment must permit io_uring syscalls.
+For explicit ownership, `listen`, `dial`, `dialHost`, `accept`, `bindDatagram`, and `openFile` publish a one-shot ticket. Use `ticket.take(&owner)` in a continuation such as `then`. Initialize the owner at a stable address with `.{}`. `syncWait` can return ordinary values after that continuation. An untaken ticket is reclaimed when its operation is cleaned up.
 
-By default the ring is created with `SINGLE_ISSUER | DEFER_TASKRUN |
-COOP_TASKRUN` (Linux 6.1+). The kernel then queues completion work until the
-reactor enters the ring asking for events, instead of interrupting it; every
-`io_uring_enter` passes `GETEVENTS`. Kernels that reject these flags fall back
-to a ring without them. `.defer_taskrun = false` opts out explicitly.
-Unsupported kernels or permissions return initialization errors; there is no
-implicit fallback to blocking I/O.
+Use `owner.view()` to borrow a live owner and run `owner.close()` to stop admitting borrows, cancel outstanding work, and close the fd after it retires. For raw fd interop, use `adopt(ctx, fd)` and `release()`. Release requires all borrows to have retired. See [operation lifetimes](lifetimes.md#stable-operation-storage) when connecting manually.
 
-The backend is tested on Linux `7.2.4-arch1-2` with Zig
-`0.17.0-dev.2127+e90365cd5`. Older kernels are not tested version by version;
-an unavailable opcode reports through that operation's error channel.
+## Networking and sequences
 
-Common parameter conventions:
+- `net.Endpoint.parse(host, port)` handles numeric IPv4 and IPv6, including numeric IPv6 scope IDs. Use `unixPath` and `unixAbstract` for Unix addresses. The caller manages filesystem socket paths. A listener bound to port 0 reports its assigned address through `localEndpoint()`.
+- `net.serve` manages the listener and connection sessions. Use `serveOn` for an existing listener view. `max_connections` bounds active sessions. A service stop drains its sessions while the I/O context remains available to other services. Use `.session_errors = .fail_fast` when a session error should stop the service.
+- Pass `stream.chunks(.{})` or `listener.connections()` to `seq.forEach`. The handler returns a sender. Both its completion and cleanup finish before the item is retired. Chunk slices borrow receive buffers and may cross application message boundaries.
+- Use `provided_buffers` on a service or `pool` on chunks to enable provided-buffer receive. The pool bounds queued items across connections. `private_buffer_limit` bounds 16 KiB fallback buffers. The reactor handles buffer return when a handler finishes on another scheduler.
+- For UDP and Unix datagrams, `recvFrom` returns `copied_len`, an optional `peer`, and `truncated`. Empty packets are valid. `sendTo` sends one packet.
 
-- Offsets are `u64`; `io.current_offset` uses the file's current position.
-- `openAt` flags are raw POSIX/Linux `u32` bits and may be constructed with
-  `@bitCast(linux.O{...})`; mode contains permission bits.
-- `accept` returns a new descriptor; `connect` borrows a sockaddr and length.
-- `send` adds `MSG_NOSIGNAL`, turning a disconnected peer into an error
-  instead of process termination.
-- `sleepFor` takes relative monotonic nanoseconds; expiration is success.
-- Read, write, receive, and send perform one transfer and may be short. There is
-  no implicit read-exact or write-all loop.
+## Files, pipes, and byte transfers
 
-## Completion and memory lifetime
+Use `io.For(*Context)` or the functions in `io` for raw fds. `readSome` and `writeSome` may transfer fewer bytes than requested. `readExact` and `recvExact` return `UnexpectedEof` if EOF arrives before filling a nonempty buffer. `writeAll` and `sendAll` continue until the entire slice is sent or an error occurs. On error or stop, a prefix may already have transferred.
 
-Buffers, paths, addresses, and descriptors must remain valid until completion.
-Transfers send their byte count, open and accept send a descriptor, and
-value-less operations send an empty tuple. EOF is a successful zero-byte read.
-Kernel errors map to Zig errors such as `BadFileDescriptor`, `FileNotFound`,
-and `ConnectionReset`; an unknown errno becomes `UnexpectedIoError`.
+`FileView.readAt/writeAt` use explicit offsets. `readSome/writeSome` on the view use the current position. A `DirView` provides `statAt`, `renameAt`, `unlinkAt`, and `entries`. Directory enumeration uses a worker and caller-provided scratch space. Names are valid through item acknowledgement.
 
-The caller owns successfully acquired descriptors. If another `whenAll`
-branch fails, a successful value can be discarded, and Zig does not run an
-implicit destructor. Arrange cleanup within each branch or use an explicit
-owner/defer strategy.
+`pipe.open(ctx, &reader, &writer, options)` initializes two stable owners. `readable` and `writable` report readiness. A subsequent operation may still return `WouldBlock`. `io.copy` transfers through caller-provided scratch space and accepts an optional `max_bytes`.
 
-Each operation embeds its backend `Request`. Submission and cancellation do
-not allocate request nodes in user space, though the kernel may allocate its own
-resources.
+## Timers and blocking work
 
-## Cancellation and CQE tracking
+- `sleepFor`, `sleepUntil`, and `time.Instant` use a monotonic clock. `withTimeout` measures its duration from start. `withDeadline` uses an absolute instant. The race drains both operations before returning `error.TimedOut`, the target result, or stopped. `ticks` reports the scheduled instant and how many periods were missed.
+- `net.resolve` parses numeric addresses directly and sends hostname lookups to a bounded `io.Worker`. Take ownership of the addresses with `AddressList.take()` and release them with `Addresses.deinit()`. `dialHost` tries addresses in order under one deadline. A running lookup may extend cancellation or timeout completion until its blocking call returns.
+- `sync.Semaphore` grants permits in FIFO order. `sync.Channel(T)` buffers a fixed number of values, rejects sends after close, and lets receivers drain buffered values. A successful empty optional means the closed channel is drained.
 
-1. On start, the sender registers a stop callback on the environment token and
-   marks the request `cancellable` when that token can actually fire. Only
-   cancellable requests are linked into the reactor's active list, so ordinary
-   I/O never writes into neighbouring operations' cache lines.
-2. The callback marks `cancel_requested`, then the context's `cancel_dirty`;
-   remote calls write eventfd. It never touches the SQ or CQ.
-3. An unsubmitted request can stop immediately; an in-flight request receives
-   an `ASYNC_CANCEL` submission.
-4. Original and cancellation requests use separate `user_data` values, with
-   the low bit identifying a cancellation CQE.
-5. Once cancellation is submitted, both CQEs must arrive before the receiver is
-   notified and the request storage is released.
+## Backend setup
 
-The active list is scanned only after a cancellation event. SQ
-pressure preserves the dirty flag for a retry. Consuming the flag before the
-scan ensures concurrent cancellations trigger this or the next scan. This is
-still an O(active) scan per cancellation batch, not stdexec's individual
-cancellation-task queue.
+Use a Linux kernel that supports io_uring and allows it for your process. The backend probes `IORING_FEAT_NODROP` and cancel-all support. Provided-buffer and multishot receive depend on kernel capabilities. Tune the submission and completion queues separately with `IoUring.Options.entries` and `completion_entries`.
 
-Waiting for both completions prevents a late cancellation from referencing a
-reused operation address and ensures the kernel no longer borrows the buffer.
-`-ECANCELED` becomes stopped. If the original operation already succeeded,
-success may still win; cancellation is neither preemption nor rollback.
+`context.getScheduler().schedule()` queues work on the reactor. `scheduleNop()` submits a kernel NOP. Keep buffers and descriptors alive until completion. `shutdown()` stops admission and requests cancellation. `deinit()` joins the reactor, so call it from outside that reactor.
 
-The stop callback is removed before final notification, so cancellation already
-running on another thread is allowed to finish. The final notification may destroy
-the root connection. No request, receiver, or operation access follows it.
-
-## Submission pressure and wakeups
-
-SQ capacity limits a submission batch, not the number of outstanding requests.
-When the SQ fills, requests remain queued while the current batch is submitted.
-The implementation neither fabricates `SubmissionQueueFull` nor waits for
-pending reads before submitting later writes or cancellations.
-
-Local scheduler tasks also execute in batches; reentrant jobs wait for the next
-iteration. Remote submission and shutdown share an admission lock, so accepted
-inbox entries cannot be lost during shutdown.
-
-The eventfd poll is always preserved or rebuilt first so cross-thread wakeups
-remain possible under pressure. The reactor continues nonblocking submissions
-while user requests or pending cancellations remain, and waits for a CQE only
-when there is no such work.
-
-`NODROP` lets the kernel retain overflow completions when the CQ is full. The
-reactor consumes the CQ and flushes overflow. Cancellation submissions take
-priority over new I/O, but there is no fairness or bounded queue-length
-guarantee; request nodes belong to caller operations.
-
-## Shutdown and errors
-
-`shutdown()` may be called from any thread, including a reactor callback. It
-rejects new submissions, cancels queued and in-flight work, and waits for real
-completion, but does not join the worker. Queued requests complete as stopped;
-in-flight requests, cancellable or not, are cancelled by one
-`ASYNC_CANCEL_ANY | ASYNC_CANCEL_ALL` submission. Nothing is submitted after
-shutdown is observed, so that single cancellation reaches every request.
-Scheduler tasks accepted before shutdown still run on the reactor and honor
-their receiver's stop token.
-
-`deinit()` calls shutdown, joins the worker, destroys the ring, and closes
-eventfd. It must not run on the reactor thread. The context must outlive every
-concurrent submit, cancel, or shutdown call. Kernel work that cannot be
-interrupted may extend shutdown indefinitely; no fixed cancellation latency is
-promised.
-
-New requests and scheduler tasks after shutdown receive `error.ContextClosed`. Ordinary operation
-failures use the sender error channel. Interrupted `io_uring_enter` calls and
-temporary resource pressure are retried. Irrecoverable ring infrastructure
-damage panics rather than pretending completion and releasing memory the kernel
-might still use.
-
-Continuations run on the reactor thread by default. Do not block that thread in
-`syncWait` on the same context; move expensive work with
-`continuesOn(cpu_scheduler)`.
-
-## Tests and complete sends
-
-`zig build test-io` runs real-kernel tests for file content and EOF, kernel
-errors, timers, socket pairs, loopback connect/accept, in-flight and shutdown
-cancellation, 128 queued reads on a two-entry ring, address reuse, connection
-retirement from completion, and shared-timer ownership. Restricted kernels
-are not silently skipped.
-
-`sendAll(context, fd, buffer, flags)` issues ordinary sends and retries short
-writes, resuming through the trampoline between sends. It returns `buffer.len`, reports
-`WriteZero` when a nonempty write makes no progress, and may already have sent
-partial data before an error or cancellation. It borrows the buffer until
-completion. See the runnable [TCP echo example](../examples/tcp_echo.zig).
-
-The echo server uses one accept loop. Dispatch manually connects and starts
-client operations on the reactor. Each Client owns a buffer and Connection;
-an intrusive list tracks live clients, and completion unlinks, closes the fd,
-and frees storage. This single-reactor example needs no spawn, CountingScope,
-or per-client stop source. The completion protocol permits immediate operation reclamation without
-generic execution counts. `--once` drains its one client. Accept failure shuts down
-the context and drains actual I/O completions. Tests include allocation-failure
-fd cleanup, accept-failure drain, and 32 simultaneous clients plus an idle client.
-
-## Receiving a TCP byte stream as a sequence sender
-
-`IoUring.RecvSequence{ .pool = pool, .fd = socket }` offers items of type
-`Just(.{[]const u8})`. Call `subscribeInto(&subscription, receiver)` and start
-the subscription once. The backend moves it to the reactor. Keep its address stable and keep the
-socket and registered `ProvidedBufferPool` alive through terminal completion.
-Each slice contains the bytes from one receive and can cross application message boundaries.
-
-The receiver implements `setNext(item)` and returns a sender. Its empty value
-completion permits the next item. Its stopped completion requests early termination.
-The echo receiver composes the item with `sendAll`. On a write error it saves
-the error, ends iteration with stopped, and reports the error to its caller.
-The subscription returns a buffer only after the next sender completes and its
-cleanup finishes. The kernel can continue receiving during that time. The
-subscription queues those buffers in order and drains pending items after EOF.
-
-Subscriptions accept stop tokens. When a next sender completes or cleans up
-on another scheduler, the backend hands buffer retirement back to the reactor.
-Run `zig build test-echo-multishot` or
-start the [echo example](../examples/provided_echo.zig) with
-`zig build run-echo -Doptimize=ReleaseFast -- 9000 --multishot --entries 256`.
+Run `zig build test-io` for kernel integration tests. `zig build test-echo test-echo-multishot` also requires Python 3 and permission to use loopback sockets.

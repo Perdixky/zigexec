@@ -1,103 +1,31 @@
-# 并发结果：tuple 与 union
+# Sender 组合
 
-[English](combinators.md) | **简体中文**
+[English](combinators.md) · **简体中文** · [首页](../README.zh-CN.md)
 
-`whenAll` 拼接完成参数，`whenAny` 传递一个 tagged union。结果类型在编译期确定，
-算法本身不分配堆内存；普通 `then` 和 `letValue` 的返回约定保持不变。
+Sender 描述一次执行。完成时会交付成功元组、错误或 stopped 信号。同步代码可以用 `syncWait` 启动 sender 并等待结果，成功时返回元组，停止时返回 `null`，失败时返回错误。
 
-## whenAll：拼接完成参数
+## 值与后续操作
 
-```zig
-const Add = struct {
-    pub fn call(_: @This(), left: i64, right: i64) i64 {
-        return left + right;
-    }
-};
-const task = ex.whenAll(.{ ex.just(20), ex.just(22) });
-const answer = (try task.then(Add, .{}).syncWait(.{})).?[0]; // 42
-const pair = (try task.syncWait(.{})).?; // .{ 20, 22 }
-```
+`just(42)` 交付一个值，`just(.{ a, b })` 交付两个值，`just(.{})` 交付空元组。未显式指定类型的整数与浮点数默认使用 `i64` 与 `f64`。下游要求其他类型时使用 `@as`。
 
-与 [P2300 的 when_all](https://eel.is/c++draft/exec.when.all) 一致，按输入顺序
-拼接各分支的成功参数，再作为独立参数传给下一级 `then` callback 或 `letValue` 工厂：
+| 操作 | 行为 |
+|---|---|
+| `then(Callback, captures)` | 成功时调用回调。返回值成为下一个成功值，`void` 产生空元组，错误进入错误通道。 |
+| `letValue(Factory, captures)` | 成功时调用工厂，并运行返回的 sender。工厂也可以直接返回错误。 |
+| `letValue(sender, .{})` | 上游成功后运行已构造的 sender。 |
+| `letValue(ex.upstream().…, .{})` | 将后续操作绑定到最近一层 `letValue` 的输入。 |
+| `uponError` / `uponStopped` | 在对应完成通道调用回调来恢复执行。 |
+| `letError` / `letStopped` | 用工厂返回的 sender 恢复执行。 |
 
-```zig
-const result = (try ex.whenAll(.{
-    ex.just(@as(i64, 20)),
-    ex.just(.{ true, @as(u8, 22) }),
-}).syncWait(.{})) orelse return;
-// result 类型为 tuple { i64, bool, u8 }，值为 .{ 20, true, 22 }。
-// 若后接 then，其 call 接收 (self, number: i64, flag: bool, byte: u8)。
-```
+回调结构体声明 `pub fn call(self, ...)` 或 `callTuple(self, args)`。 `then` 或 `letValue` 的第二个参数初始化捕获字段，完成元组提供剩余参数。普通函数用 `ex.Fn(function)` 适配，也可通过 `ex.bind(function, captures)` 绑定前置参数。回调在启动后执行。
 
-`syncWait` 将完成参数打包为返回的 tuple。库内部的 `SenderType.Values` 也用
-一个 tuple 表示这些参数，供 operation 稳定存储及 `setValue(*const Values)` 协议使用。
-这个存储 tuple 不会变成额外的业务参数：普通 `call` 会展开它。
-如果业务函数希望整体接收参数，仍可显式使用 `callTuple(self, values)`。
+局部变量可以推导类型。函数返回值和结构体字段可使用 `ex.Just(.{i64}).Then(Double)` 等命名类型。 `ex.meta.ValuesOf`、`OperationOf` 与 `ReturnOf` 可在编译期查询具体类型。参见[类型示例](../tests/type_api.zig)和[并行任务示例](../examples/pipeline.zig)。
 
-空分支不贡献参数；`whenAll(.{})` 以零参数成功完成，`syncWait` 返回非 null 的空 tuple。
-嵌套的 `whenAll` 同样拼接参数。若 `then` 业务函数主动返回一个 tuple 值，
-它仍作为一个参数保留，不会递归展开其字段。
+## 调度与并发
 
-所有分支都会启动。某分支 error/stopped 会请求其他分支停止，并等待全部分支完成；
-最终 error 优先于 stopped，报告最先观察到的错误。分支与取消协调结束后才向下游
-转发完成，此时根 receiver 可以销毁整张图；生产者 completion 后不再访问自身。
+- `startsOn(scheduler)` 将启动交给调度器，`continuesOn(scheduler)` 将上游完成信号交给调度器。用 `schedule` 插入显式调度步骤。
+- `whenAll(.{ a, b })` 按输入顺序拼接子任务的成功值。失败或停止时会请求取消其他子任务并等待它们收尾。
+- `whenAny` 接受 sender 元组或命名结构体。获胜分支成功时返回一个带标签的 union，内部保存该分支的成功元组。获胜分支出错或停止时，直接转发对应信号。竞速会等其他分支收尾。命名字段便于编写分支处理。
+- `repeat()` 重复运行成功值为空的 sender，直至其出错或停止。 `repeatUntil()` 在 sender 返回 `false` 时继续，返回 `true` 时以空元组完成。每一轮在复用 operation 存储前完成清理。同步循环可用 `setRepeatInlineRounds` 调节每个 trampoline 栈帧的执行轮数。
 
-`ex.WhenAll(.{ A, B })` 是 sender 类型构造器；`ex.meta.ValuesOf(SenderType)`
-或 `SenderType.Values` 取得完整成功参数 tuple 类型。
-`meta.ValueOf` 仅适用于恰好有一个成功参数的 sender。
-
-## whenAny：传递一个 tagged union
-
-```zig
-const race = ex.whenAny(.{
-    .read = ex.io.recv(context, socket, buffer, 0),
-    .timeout = ex.io.sleepFor(context, 5 * std.time.ns_per_s),
-});
-const Handle = struct {
-    pub fn call(_: @This(), result: ex.meta.ValueOf(@TypeOf(race))) !usize {
-        return switch (result) {
-            .read => |values| values[0],
-            .timeout => error.Timeout,
-        };
-    }
-};
-const bytes = (try race.then(Handle, .{}).syncWait(.{})) orelse return;
-```
-
-命名输入的字段名就是 union tag。每个分支 payload 为它的**完整成功 tuple**：
-单值分支仍包装为单元素 tuple，无值的 timer 是空 tuple。
-也接受 tuple 输入，此时 tag 为 `.@"0"`、`.@"1"` 等；需要 switch 时建议命名输入。
-
-**最先观察到的完成通道获胜**，包括 value、error、stopped。
-只有 value 产生 union，error/stopped 仍通过原来的独立通道传递。
-后来的错误不会覆盖已经获胜的成功结果。竞争按实际 callback 顺序决定，
-不承诺公平；同步分支按声明顺序启动。所有分支都会启动，即使 token 已请求停止。
-
-确定赢家后请求其他分支停止，并等待**所有分支完成**才调用下游。
-因此 recv 与 timer 的竞争会等内核取消请求收尾，再允许下游复用 buffer。
-不响应取消的分支可能无限拖延整体完成；这不是强制超时或后台遗留任务。
-外部 stop 同样是协作请求，不会覆盖已经确定的赢家。
-
-类型构造器接受包含 sender 类型的命名 struct 或 tuple **类型**：
-
-```zig
-const Io = ex.io.For(*ex.IoUring);
-const Race = ex.WhenAny(struct { read: Io.Recv, timeout: Io.SleepFor });
-const Result = ex.meta.ValueOf(Race);
-```
-
-空输入和非 sender 分支在编译期报错。算法不会把业务函数返回的 tuple/union
-解释成 sender 图。`then` 返回 tuple 或 tagged union 时，它就是一个普通值；
-`letValue` 工厂仍返回 sender 或 `!sender`。
-
-## 所有权边界
-
-聚合结果构造在 operation 存储中，指针和 slice 仍是浅拷贝，不延长所指对象生命周期。
-`whenAny` 分支完成后，内嵌 operation 与关联资源仍保持到下游消费结束。
-`repeat` 在每一轮完成时沿具体子 operation 图清理，由关联 child 自行摘除资源清理动作。
-
-算法不自动析构用户资源。失败的 `whenAll` 会丢弃其他分支的成功值，
-`whenAny` 输掉的分支也可能已打开文件或接受 socket。应在分支中安排清理，
-或通过覆盖整个图的显式 owner 管理资源。不能通过 `syncWait` 返回指向
-operation 内部存储的指针，因为返回后该 operation 已不再存在。
+多个订阅者共享任务时，参见[执行与所有权](lifetimes.zh-CN.md)。超时与定时器见[异步 I/O](io_uring.zh-CN.md)。
