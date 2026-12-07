@@ -12,8 +12,11 @@ const Echo = struct {
         }
     };
 
-    pub fn call(_: @This(), stream: Stream) ex.seq.ForEach(Stream.Chunks, Handler) {
-        return ex.seq.forEach(stream.chunks(.{}), Handler{ .stream = stream });
+    const Writes = Stream.Chunks.TransformEach(ex.Upstream.LetValue(Handler));
+
+    pub fn call(_: @This(), stream: Stream) Writes.IgnoreAllValues {
+        const write = ex.upstream().letValue(Handler, .{stream});
+        return stream.chunks(.{}).transformEach(write).ignoreAllValues();
     }
 };
 

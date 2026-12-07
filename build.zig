@@ -17,14 +17,13 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run the sender/receiver tests");
     test_step.dependOn(&run_tests.step);
-    const resolver_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/net/address_lookup.zig"),
+    const internal_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     }) });
-    enableNewElfLinker(resolver_tests);
-    const run_resolver_tests = b.addRunArtifact(resolver_tests);
-    test_step.dependOn(&run_resolver_tests.step);
+    enableNewElfLinker(internal_tests);
+    test_step.dependOn(&b.addRunArtifact(internal_tests).step);
 
     const error_tests = b.step("test-errors", "Verify compile-time API diagnostics");
     const let_value_operand_error = "zigexec.letValue: expected a sender factory type, a sender value, or an upstream() subchain (sender values require Values, Operation(R), and connectInto)";
@@ -37,7 +36,6 @@ pub fn build(b: *std.Build) void {
         .{ "spawn_fallible_handler", "zigexec.spawn: sender may complete with error; handle errors with an infallible uponError or letError before spawning" },
         .{ "spawn_schedule_error", "zigexec.spawn: sender may complete with error; handle errors with an infallible uponError or letError before spawning" },
         .{ "spawn_values", "zigexec.spawn: task must complete with no values; consume results with then first" },
-        .{ "scope_run_values", "zigexec.runInScope: producer must complete with no values" },
         .{ "wrong_input", "upstream argument 0: expected []const u8, got i64" },
         .{ "deferred_input", "upstream argument 0: expected []const u8, got i64" },
         .{ "wrong_arity", "expects 2 upstream value(s), but upstream provides 1" },
@@ -55,6 +53,8 @@ pub fn build(b: *std.Build) void {
         .{ "sender_invalid_args", "zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks" },
         .{ "factory_instance", "zigexec.letValue: pass the factory type as the first argument and its captures as the second" },
         .{ "sender_type", "zigexec.letValue: pass a constructed sender/subchain value; only a factory callback is passed as a type" },
+        .{ "sequence_ack_error", "setNext must return a sender with empty success and no error channel" },
+        .{ "sequence_ack_value", "setNext must return a sender with empty success and no error channel" },
         .{ "repeat_values", "zigexec.repeat: expected an empty completion tuple; use then to discard values" },
         .{ "repeat_condition", "zigexec.repeatUntil: expected one bool completion value; true finishes, false repeats" },
         .{ "receiver_env", "zigexec.receiver: provide getEnv() returning an Env" },

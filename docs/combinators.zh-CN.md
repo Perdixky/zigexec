@@ -25,7 +25,7 @@ Sender 描述一次执行。完成时会交付成功元组、错误或 stopped �
 
 - `startsOn(scheduler)` 将启动交给调度器，`continuesOn(scheduler)` 将上游完成信号交给调度器。用 `schedule` 插入显式调度步骤。
 - `whenAll(.{ a, b })` 按输入顺序拼接子任务的成功值。失败或停止时会请求取消其他子任务并等待它们收尾。
-- `whenAny` 接受 sender 元组或命名结构体。获胜分支成功时返回一个带标签的 union，内部保存该分支的成功元组。获胜分支出错或停止时，直接转发对应信号。竞速会等其他分支收尾。命名字段便于编写分支处理。
+- `whenAny` 接受 sender 元组或命名结构体。分支的成功元组类型相同时直接转发该元组。存在多种成功元组时，Zig 使用带标签的 union，每种元组类型用首次出现的分支名标记。获胜分支出错或停止时，直接转发对应信号。启动前已取消会直接停止。所有分支收尾时若已收到外部取消，则以 stopped 完成。命名字段便于编写分支处理。
 - `repeat()` 重复运行成功值为空的 sender，直至其出错或停止。 `repeatUntil()` 在 sender 返回 `false` 时继续，返回 `true` 时以空元组完成。每一轮在复用 operation 存储前完成清理。同步循环可用 `setRepeatInlineRounds` 调节每个 trampoline 栈帧的执行轮数。
 
 多个订阅者共享任务时，参见[执行与所有权](lifetimes.zh-CN.md)。超时与定时器见[定时器、队列与许可](coordination.zh-CN.md)。

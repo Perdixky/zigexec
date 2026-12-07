@@ -48,10 +48,6 @@ pub const Connection = @import("execution/connect.zig").Connection;
 pub const Scope = core.Scope;
 pub const SimpleCountingScope = @import("scopes/simple_counting_scope.zig");
 pub const CountingScope = @import("scopes/counting_scope.zig");
-pub const runInScope = @import("algorithms/run_in_scope.zig").runInScope;
-pub fn RunInScope(comptime S: type) type {
-    return Sender(@import("algorithms/run_in_scope.zig").RunInScope(S));
-}
 pub const spawn = @import("consumers/spawn.zig").spawn;
 pub const StartScheduler = @import("schedulers/start_scheduler.zig");
 pub const ScheduleTask = @import("detail/task.zig").Task;
@@ -162,3 +158,9 @@ pub const seq = @import("seq/root.zig");
 pub const time = @import("time/root.zig");
 pub const pipe = @import("io/pipe.zig");
 pub const sync = @import("sync/root.zig");
+
+test {
+    _ = @import("net/address_lookup.zig");
+    _ = @import("seq/pull.zig");
+    _ = @import("net/service_lifetime.zig");
+}

@@ -10,6 +10,10 @@ pub fn upstream() Upstream {
 }
 
 const Input = struct {
+    pub const Applied = ex.Sender;
+    pub fn apply(_: @This(), sender: anytype) Applied(@TypeOf(sender)) {
+        return ex.asSender(sender);
+    }
     pub fn Bound(comptime Values: type) type {
         return ex.Sender(Borrowed(Values));
     }

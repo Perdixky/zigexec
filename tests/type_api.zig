@@ -296,7 +296,13 @@ test "free resource constructors and sequence consumers return public sender typ
     try t.expectEqual(ex.fs.OpenFile(C), @TypeOf(ex.fs.openFile(@as(C, undefined), ex.fs.cwd, ".", .{})));
     try t.expectEqual(ex.fs.WithFile(C, @TypeOf(FileUse.call)), @TypeOf(ex.fs.withFile(@as(C, undefined), ex.fs.cwd, ".", .{}, FileUse.call)));
     try t.expectEqual(ex.fs.WithDir(C, Use), @TypeOf(ex.fs.withDir(@as(C, undefined), @as(Dir, undefined), ".", Use{})));
-    try t.expectEqual(ex.seq.ForEach(Stream.Chunks, Use), @TypeOf(ex.seq.forEach(@as(Stream.Chunks, undefined), Use{})));
+    const pipeline = ex.upstream().letValue(Use, .{});
+    const chunks: Stream.Chunks = undefined;
+    const transformed = chunks.transformEach(pipeline);
+    try t.expectEqual(@TypeOf(ex.seq.transformEach(chunks, pipeline)), Stream.Chunks.TransformEach(@TypeOf(pipeline)));
+    try t.expectEqual(@TypeOf(transformed.ignoreAllValues()), @TypeOf(transformed).IgnoreAllValues);
+    try t.expectEqual(ex.seq.TransformEach(Stream.Chunks, @TypeOf(pipeline)), @TypeOf(transformed));
+    try t.expectEqual(ex.seq.IgnoreAllValues(@TypeOf(transformed)), @TypeOf(ex.seq.ignoreAllValues(transformed)));
 }
 
 test "poll, copy, timer and synchronization methods have public result types" {

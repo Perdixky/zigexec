@@ -14,6 +14,10 @@ pub fn Expression(comptime Impl: type) type {
             return Impl.Bound(Input);
         }
         pub const BindInput = Bound;
+        /// Apply this pipeline as a sender adaptor closure, e.g. to a sequence item.
+        pub fn call(self: Self, sender: anytype) Impl.Applied(@TypeOf(sender)) {
+            return self.inner.apply(sender);
+        }
         pub fn bindInput(self: Self, input: anytype) BindInput(@typeInfo(@TypeOf(input)).pointer.child) {
             return self.inner.bindInput(input);
         }
@@ -114,7 +118,12 @@ fn Step(comptime Parent: type, comptime State: type, comptime kind: Kind) type {
         parent: Parent,
         state: State,
         pub fn Bound(comptime Input: type) type {
-            const S = Parent.Bound(Input);
+            return Result(Parent.Bound(Input));
+        }
+        pub fn Applied(comptime S: type) type {
+            return Result(@TypeOf(@as(Parent, undefined).call(@as(S, undefined))));
+        }
+        fn Result(comptime S: type) type {
             return switch (kind) {
                 .then => ex.Then(S, State),
                 .let_value => ex.LetValue(S, State),
@@ -131,7 +140,12 @@ fn Step(comptime Parent: type, comptime State: type, comptime kind: Kind) type {
             };
         }
         pub fn bindInput(self: @This(), input: anytype) Bound(@typeInfo(@TypeOf(input)).pointer.child) {
-            const parent = self.parent.bindInput(input);
+            return self.append(self.parent.bindInput(input));
+        }
+        pub fn apply(self: @This(), sender: anytype) Applied(@TypeOf(sender)) {
+            return self.append(self.parent.call(sender));
+        }
+        fn append(self: @This(), parent: anytype) Result(@TypeOf(parent)) {
             return switch (kind) {
                 .then => parent.then(State, self.state),
                 .let_value => if (comptime continuation.kind(State) == .factory)

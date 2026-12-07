@@ -1,11 +1,9 @@
-//! Higher-level producer policy, separate from counting and spawn: normal exit
-//! closes and drains; producer failure/cancellation cancels children, then drains.
+//! TCP service shutdown: close admission after accept ends, cancel on failure, and join every session.
 const std = @import("std");
 const ex = @import("../root.zig");
 const Empty = ex.Values(.{});
 
-pub fn RunInScope(comptime S: type) type {
-    if (S.Values != Empty) @compileError("zigexec.runInScope: producer must complete with no values");
+fn AcceptLoop(comptime S: type) type {
     const Wrapped = ex.WithStopToken(S);
     return struct {
         scope: *ex.CountingScope,
@@ -85,6 +83,94 @@ pub fn RunInScope(comptime S: type) type {
         }
     };
 }
-pub fn runInScope(scope: *ex.CountingScope, producer: anytype) ex.Sender(RunInScope(@TypeOf(producer))) {
-    return ex.asSender(RunInScope(@TypeOf(producer)){ .scope = scope, .producer = producer });
+pub fn Running(comptime Producer: type) type {
+    return ex.Sender(AcceptLoop(Producer));
+}
+
+pub fn run(scope: *ex.CountingScope, producer: anytype) Running(@TypeOf(producer)) {
+    return ex.asSender(AcceptLoop(@TypeOf(producer)){ .scope = scope, .producer = producer });
+}
+
+const t = std.testing;
+const alloc_env: ex.Env = .{ .allocator = t.allocator };
+const inline_scheduler: ex.InlineScheduler = .{};
+const IgnoreError = struct {
+    pub fn call(_: @This(), err: anyerror) void {
+        std.debug.panic("unexpected error {s}", .{@errorName(err)});
+    }
+};
+const Capture = struct {
+    token: ex.StopToken = .{},
+    finished: bool = false,
+    stopped: bool = false,
+    pub fn getEnv(self: *@This()) ex.Env {
+        return .{ .stop_token = self.token, .start_scheduler = ex.StartScheduler.init(&inline_scheduler) };
+    }
+    pub fn setValue(self: *@This(), _: *const Empty) void {
+        self.finished = true;
+    }
+    pub fn setStopped(self: *@This()) void {
+        self.finished = true;
+        self.stopped = true;
+    }
+    pub fn setError(_: *@This(), err: anyerror) void {
+        std.debug.panic("unexpected error {s}", .{@errorName(err)});
+    }
+};
+
+test "service lifetime producer errors cancel children drain and report original error" {
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    var gate = try ex.sync.Semaphore.init(0, 1);
+    try ex.spawn(gate.acquire().uponError(IgnoreError, .{}), scope.getToken(), alloc_env);
+    try t.expectError(error.AcceptFailed, run(&scope, ex.justError(Empty, error.AcceptFailed)).syncWait(.{}));
+}
+
+test "service lifetime outer cancellation cancels producer and children then drains" {
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    var stop: ex.StopSource = .{};
+    defer stop.deinit();
+    var gate = try ex.sync.Semaphore.init(0, 1);
+    try ex.spawn(gate.acquire().uponError(IgnoreError, .{}), scope.getToken(), alloc_env);
+    var capture: Capture = .{ .token = stop.token() };
+    var operation: ex.Connection(@TypeOf(run(&scope, gate.acquire())), @TypeOf(&capture)) = undefined;
+    ex.connectInto(&operation, run(&scope, gate.acquire()), &capture);
+    operation.start();
+    _ = stop.requestStop();
+    try t.expect(capture.finished and capture.stopped);
+}
+
+test "service lifetime successful producer drains without canceling children" {
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    var gate = try ex.sync.Semaphore.init(0, 1);
+    try ex.spawn(gate.acquire().uponError(IgnoreError, .{}), scope.getToken(), alloc_env);
+    var capture: Capture = .{};
+    var operation: ex.Connection(@TypeOf(run(&scope, ex.just(.{}))), @TypeOf(&capture)) = undefined;
+    ex.connectInto(&operation, run(&scope, ex.just(.{})), &capture);
+    operation.start();
+    try t.expect(!capture.finished);
+    try t.expect(!scope.stop.token().stopRequested());
+    try gate.release();
+    try t.expect(capture.finished and !capture.stopped);
+}
+
+test "service lifetime pre-cancellation and cancellation after producer retirement" {
+    var stop: ex.StopSource = .{};
+    defer stop.deinit();
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    var gate = try ex.sync.Semaphore.init(0, 1);
+    try ex.spawn(gate.acquire().uponError(IgnoreError, .{}), scope.getToken(), alloc_env);
+    var capture: Capture = .{ .token = stop.token() };
+    var operation: ex.Connection(@TypeOf(run(&scope, ex.just(.{}))), @TypeOf(&capture)) = undefined;
+    ex.connectInto(&operation, run(&scope, ex.just(.{})), &capture);
+    operation.start();
+    try t.expect(!capture.finished);
+    _ = stop.requestStop();
+    try t.expect(capture.finished and capture.stopped);
+    var other: ex.CountingScope = .{};
+    defer other.deinit();
+    try t.expectEqual(null, try run(&other, gate.acquire()).syncWait(.{ .stop_token = stop.token() }));
 }

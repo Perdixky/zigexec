@@ -29,7 +29,7 @@ operation.start();
 - `split(allocator)` 在第一个订阅启动时执行一次上游，并向各订阅者交付缓存结果。借用的 sender 启动前须有一个共享 owner 存活。额外 owner 通过 `clone()` 取得，每个 owner 调用一次 `deinit()`。任一订阅者都可以请求停止共享上游。
 - 最后一个引用释放时清理上游。成功交付 I/O 交接槽的订阅会持有共享状态直到订阅清理。所有订阅只能取走同一资源一次。 `splitWithScheduler` 为上游提供启动调度器，该调度器须存活到上游清理。
 - `SimpleCountingScope` 统计关联任务，`CountingScope` 同时支持协作式停止。 `close()` 停止接纳新任务，`requestStop()` 请求取消，`join()` 等待关联任务收尾。挂起的 join 使用环境中的启动调度器。环境缺少调度器时，`syncWait` 会提供一个。
-- `spawn(sender, scope.getToken(), env)` 启动独立拥有的任务。提供分配器，并在 spawn 前处理子任务的错误与成功值。 `runInScope(scope, producer)` 在生产任务结束后关闭作用域并等待任务收尾。生产任务出错或停止时，还会请求取消活动子任务。
+- `spawn(sender, scope.getToken(), env)` 启动独立拥有的任务。提供分配器，并在 spawn 前处理子任务的错误与成功值。
 - `associate` 为惰性任务显式建立作用域关联。用 `sender()` 借用关联，或用 `takeSender()` 在启动时转移关联。
 
 参见[计数作用域示例与测试](../tests/counting_scope.zig)、[共享任务测试](../tests/shared.zig)和[公开接口](../src/root.zig)。

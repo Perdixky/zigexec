@@ -1,6 +1,7 @@
 //! Linux stream and datagram sockets. Views borrow a stable owner.
 const std = @import("std");
 const ex = @import("../root.zig");
+const PullSequence = @import("../seq/pull.zig").Pull;
 const linux = std.os.linux;
 const os = @import("../io/linux.zig");
 const res = @import("../io/resource.zig");
@@ -129,7 +130,7 @@ pub fn ChunkSequence(comptime C: type) type {
 }
 
 fn ChunkSource(comptime C: type) type {
-    const Pull = ex.seq.Pull(ChunkProducer(C));
+    const Pull = PullSequence(ChunkProducer(C));
     return struct {
         stream: TcpStreamView(C),
         options: ChunkOptions,
@@ -184,7 +185,7 @@ pub fn ListenerView(comptime C: type) type {
 
         pub const AcceptRaw = AcceptedLeaf(C);
         pub const Accept = ex.Sender(res.Expose(C, TcpStreamView(C), Endpoint, AcceptRaw));
-        pub const Connections = Guarded(ex.seq.Pull(ConnectionProducer(C)));
+        pub const Connections = Guarded(PullSequence(ConnectionProducer(C)));
 
         pub fn localEndpoint(self: Self) !Endpoint {
             if (self.control) |control| {

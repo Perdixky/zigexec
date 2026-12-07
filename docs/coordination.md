@@ -28,7 +28,7 @@ The deadline wrapper waits for both sides to retire. A target blocked in a syste
 
 ## Periodic ticks
 
-`time.ticks(ctx, period_ns)` creates a `time.Ticks(Context)` sequence. Use it with `seq.forEach`. Each item includes the scheduled `Instant` and a count of missed periods. The schedule advances on a fixed timeline. A slow handler sees the missed count and processing resumes from the next period.
+`time.ticks(ctx, period_ns)` creates a `time.Ticks(Context)` sequence. Apply an item sender pipeline with `seq.transformEach` and wait for the sequence with `seq.ignoreAllValues`. Each item includes the scheduled `Instant` and a count of missed periods. The schedule advances on a fixed timeline. A slow handler sees the missed count and processing resumes from the next period.
 
 ## Bound a queue or a shared resource
 

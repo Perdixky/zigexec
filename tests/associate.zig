@@ -233,11 +233,8 @@ test "whenAny keeps winning association across asynchronous downstream borrowing
     var owner = ex.associate(ex.just(.{}), scope.getToken());
     defer owner.deinit();
     var loop: ex.RunLoop = .{};
-    const Discard = struct {
-        pub fn call(_: @This(), _: anytype) void {}
-    };
     const task = ex.whenAny(.{ .winner = owner.takeSender() })
-        .continuesOn(loop.getScheduler()).then(Discard, .{});
+        .continuesOn(loop.getScheduler());
     var capture: Capture = .{};
     var op: ex.Connection(@TypeOf(task), @TypeOf(&capture)) = undefined;
     ex.connectInto(&op, task, &capture);

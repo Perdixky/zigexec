@@ -1,6 +1,7 @@
 //! Borrowed, position-aware file and directory operations.
 const std = @import("std");
 const ex = @import("../root.zig");
+const PullSequence = @import("../seq/pull.zig").Pull;
 const linux = std.os.linux;
 const os = @import("../io/linux.zig");
 const res = @import("../io/resource.zig");
@@ -207,7 +208,7 @@ pub fn DirView(comptime C: type) type {
         pub const RenameAt = ex.Sender(res.Guard(ex.Sender(res.Guard(Rename))));
         pub const UnlinkAt = ex.Sender(res.Guard(ex.Sender(raw.Sender(C, .unlink_at))));
         pub const Fsync = FileView(C).Fsync;
-        pub const Entries = Guarded(ex.seq.Pull(Directory(C)));
+        pub const Entries = Guarded(PullSequence(Directory(C)));
 
         const Rename = ex.Sender(raw.Sender(C, .rename_at));
 

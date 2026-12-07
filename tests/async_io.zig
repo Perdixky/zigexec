@@ -113,7 +113,7 @@ test "stream owners transfer exactly once and exchange bytes over IPv4, IPv6 and
                 return ex.justError(ex.Values(.{}), error.ExpectedEof);
             }
         };
-        _ = try ex.seq.forEach(server.view().chunks(.{}), Check{}).syncWait(Env);
+        _ = try server.view().chunks(.{}).transformEach(ex.upstream().letValue(Check, .{})).ignoreAllValues().syncWait(Env);
         const stale = server.view();
         _ = try server.close().syncWait(.{});
         try t.expectError(error.ResourceClosed, stale.recv(&received).syncWait(.{}));
@@ -180,8 +180,8 @@ test "scoped files, metadata, directory batches, pipe readiness and bounded copy
             }
         };
         const Sequence = ex.fs.DirView(C).Entries;
-        pub fn call(self: @This(), view: ex.fs.DirView(C)) ex.seq.ForEach(Sequence, Visit) {
-            return ex.seq.forEach(view.entries(self.options), Visit{ .found = self.found });
+        pub fn call(self: @This(), view: ex.fs.DirView(C)) ex.seq.IgnoreAllValues(ex.seq.TransformEach(Sequence, ex.Upstream.LetValue(Visit))) {
+            return view.entries(self.options).transformEach(ex.upstream().letValue(Visit, .{ .found = self.found })).ignoreAllValues();
         }
     };
     _ = try ex.fs.withDir(&backend, dir, ".", Scan{ .found = &found, .options = .{ .worker = &worker, .scratch = &scratch } }).syncWait(.{});
@@ -226,7 +226,7 @@ test "timeout checks the deadline before starting the target and ticks retire on
             return ex.justError(ex.Values(.{}), error.TickHandled);
         }
     };
-    try t.expectError(error.TickHandled, ex.seq.forEach(try ex.time.ticks(&backend, 1000), Handle{}).syncWait(.{}));
+    try t.expectError(error.TickHandled, (try ex.time.ticks(&backend, 1000)).transformEach(ex.upstream().letValue(Handle, .{})).ignoreAllValues().syncWait(.{}));
 }
 
 test "channel close drains buffered zero values and a canceled semaphore wait consumes no permit" {
@@ -450,71 +450,6 @@ test "split retains an owning result across a downstream scheduler hop after its
     _ = try file.close().syncWait(.{});
 }
 
-const CleanupProbe = struct {
-    counter: *usize,
-    terminal: enum { value, err, stopped } = .value,
-    pub const Values = ex.Values(.{});
-
-    pub fn Operation(comptime R: type) type {
-        return struct {
-            spec: CleanupProbe,
-            receiver: R,
-
-            pub fn start(self: *@This()) void {
-                switch (self.spec.terminal) {
-                    .value => self.receiver.setValue(&.{}),
-                    .err => self.receiver.setError(error.ReleaseFailed),
-                    .stopped => self.receiver.setStopped(),
-                }
-            }
-            pub fn cleanup(self: *@This(), continuation: anytype) void {
-                self.spec.counter.* += 1;
-                continuation.run();
-            }
-        };
-    }
-    pub fn connectInto(self: CleanupProbe, out: anytype, receiver: anytype) void {
-        out.* = .{ .spec = self, .receiver = receiver };
-    }
-};
-
-test "Pull cleans up every retire sender before reuse or terminal completion" {
-    const Producer = struct {
-        release: CleanupProbe,
-        next: u8 = 0,
-
-        pub fn pull(self: *@This()) ex.Just(.{?u8}) {
-            self.next += 1;
-            return ex.just(.{@as(?u8, if (self.next <= 3) self.next else null)});
-        }
-        pub fn retire(self: *@This()) ex.Sender(CleanupProbe) {
-            return ex.asSender(self.release);
-        }
-    };
-    const Check = struct {
-        counter: *usize,
-        pub fn call(self: @This(), item: u8) !ex.Just(.{}) {
-            try t.expectEqual(@as(usize, item - 1), self.counter.*);
-            return ex.just(.{});
-        }
-    };
-    var cleaned: usize = 0;
-    const sequence: ex.seq.Pull(Producer) = .{ .producer = .{ .release = .{ .counter = &cleaned } } };
-    _ = try ex.seq.forEach(sequence, Check{ .counter = &cleaned }).syncWait(.{});
-    try t.expectEqual(3, cleaned);
-
-    var failing = sequence;
-    cleaned = 0;
-    failing.producer.release.terminal = .err;
-    try t.expectError(error.ReleaseFailed, ex.seq.forEach(failing, Check{ .counter = &cleaned }).syncWait(.{}));
-    try t.expectEqual(1, cleaned);
-
-    cleaned = 0;
-    failing.producer.release.terminal = .stopped;
-    try t.expectEqual(null, try ex.seq.forEach(failing, Check{ .counter = &cleaned }).syncWait(.{}));
-    try t.expectEqual(1, cleaned);
-}
-
 test "syncWait copies the result and drives its start scheduler through asynchronous cleanup" {
     const Sender = struct {
         ran: *bool,
@@ -565,4 +500,27 @@ test "syncWait copies the result and drives its start scheduler through asynchro
     try t.expectEqual(42, result.?[0]);
     try t.expectEqual(null, failure);
     try t.expect(ran);
+}
+
+test "sequence adaptors compose on the item sender and subscribe to a plain sender once" {
+    const Double = struct {
+        pub fn call(_: @This(), n: i64) i64 {
+            return n * 2;
+        }
+    };
+    const Save = struct {
+        result: *i64,
+        pub fn call(self: @This(), n: i64) void {
+            self.result.* += n;
+        }
+    };
+    var result: i64 = 0;
+    const twice = ex.just(21).transformEach(ex.upstream().then(Double, .{}));
+    const save = twice.transformEach(ex.upstream().then(Save, .{&result}));
+    try t.expectEqual(0, result);
+    try t.expect(!@TypeOf(ex.seq.ignoreAllValues(save)).can_error);
+    try t.expect((try save.ignoreAllValues().syncWait(.{})) != null);
+    try t.expectEqual(42, result);
+    try t.expectError(error.Inner, ex.seq.ignoreAllValues(ex.justError(ex.Values(.{}), error.Inner)).syncWait(.{}));
+    try t.expectEqual(null, try ex.seq.ignoreAllValues(ex.justStopped(ex.Values(.{}))).syncWait(.{}));
 }

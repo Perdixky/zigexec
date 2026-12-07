@@ -22,8 +22,11 @@ const EchoChunk = struct {
 };
 
 const Echo = struct {
-    pub fn call(_: @This(), stream: Stream) ex.seq.ForEach(Stream.Chunks, EchoChunk) {
-        return ex.seq.forEach(stream.chunks(.{}), EchoChunk{ .stream = stream });
+    const Writes = Stream.Chunks.TransformEach(ex.Upstream.LetValue(EchoChunk));
+
+    pub fn call(_: @This(), stream: Stream) Writes.IgnoreAllValues {
+        const write = ex.upstream().letValue(EchoChunk, .{stream});
+        return stream.chunks(.{}).transformEach(write).ignoreAllValues();
     }
 };
 
@@ -41,6 +44,8 @@ pub fn main() !void {
 
 `max_connections` 限制服务接纳的活动连接。需要在会话失败时终止服务，可设置 `.session_errors = .fail_fast`。应用可给服务传入 stop token，并由 owner 请求停止。服务会停止接收新连接并等待现有会话收尾。同一个 context 还可以为其他服务继续处理 I/O。
 
+适配器接收每一项的 sender。该项完成并清理后，生产者才可回收借出的切片。`ignoreAllValues` 返回代表整个订阅的普通 sender。序列自身出错或停止时直接转发该信号；序列正常结束时才交付记录的首个 item 错误或停止。 [stdexec transform_each](https://github.com/NVIDIA/stdexec/blob/9c452a021bec0d8ddc66d40088b5d3843e2aa24c/include/exec/sequence/transform_each.hpp) · [stdexec ignore_all_values](https://github.com/NVIDIA/stdexec/blob/9c452a021bec0d8ddc66d40088b5d3843e2aa24c/include/exec/sequence/ignore_all_values.hpp)
+
 ## 选择传输方式
 
 | 需求 | 入口 | 结果 |
@@ -49,7 +54,7 @@ pub fn main() !void {
 | 读取定长帧 | `stream.recvExact(buffer)` | 完整字节数，或 `UnexpectedEof` |
 | 发送整个 payload | `stream.sendAll(bytes)` | 完整字节数。出错或停止时可能已发送前缀 |
 | 结束发送、继续接收 | `stream.shutdownWrite()` | 空成功元组 |
-| 连续处理字节流 | `seq.forEach(stream.chunks(options), handler)` | EOF、出错或停止后，等待当前项确认再完成 |
+| 连续处理字节流 | `stream.chunks(options).transformEach(adaptor).ignoreAllValues()` | EOF、出错或停止后，等待当前项确认再完成 |
 
 TCP chunk 的边界由接收操作决定。对于长度前缀协议，先用 `recvExact` 读取报头，校验长度后再读取正文。Chunk slice 在 handler sender 完成且清理之前有效。需要在之后访问数据时，先复制所需的字节。提供缓冲区模式下，handler 可以在其他调度器完成，缓冲区由 reactor 归还。
 

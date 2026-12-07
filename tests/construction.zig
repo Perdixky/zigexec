@@ -55,13 +55,10 @@ test "known children connect in final storage before start, including scheduling
     var connects: usize = 0;
     var starts: usize = 0;
     const probe = ex.asSender(Probe{ .connects = &connects, .starts = &starts });
-    const Ignore = struct {
-        pub fn call(_: @This(), _: anytype) void {}
-    };
     const task = ex.whenAll(.{
         probe.startsOn(ex.InlineScheduler{}).continuesOn(ex.InlineScheduler{}).withStopToken(.{}),
         ex.just(.{}).letValue(probe, .{}),
-        ex.whenAny(.{ probe, probe }).then(Ignore, .{}),
+        ex.whenAny(.{ probe, probe }),
     });
     var capture: Capture = .{};
     var op: ex.Connection(@TypeOf(task), *Capture) = undefined;

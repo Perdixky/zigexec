@@ -57,6 +57,39 @@ test "whenAny external cancellation drains all pending branches" {
     try t.expect((try ex.whenAny(.{ support.AwaitStop{}, support.AwaitStop{} }).syncWait(.{ .stop_token = stop.token() })) == null);
 }
 
+test "whenAny skips starts on prior stop and honours stop while draining a winner" {
+    const Mark = struct {
+        calls: *usize,
+        stop: *ex.StopSource,
+        pub fn call(self: @This()) void {
+            self.calls.* += 1;
+            _ = self.stop.requestStop();
+        }
+    };
+    inline for (.{ true, false }) |pre_stopped| {
+        var stop: ex.StopSource = .{};
+        defer stop.deinit();
+        if (pre_stopped) _ = stop.requestStop();
+        var calls: usize = 0;
+        const cancel = ex.just(.{}).then(Mark, .{ &calls, &stop });
+        const race = ex.whenAny(.{ ex.just(.{}), cancel });
+        try t.expectEqual(Empty, @TypeOf(race).Values);
+        try t.expectEqual(null, try race.syncWait(.{ .stop_token = stop.token() }));
+        try t.expectEqual(@as(usize, if (pre_stopped) 0 else 1), calls);
+    }
+}
+
+test "whenAny coalesces duplicate success signatures" {
+    const race = ex.whenAny(.{ .text = ex.just(true), .first = ex.just(41), .second = ex.just(42) });
+    const Result = @FieldType(@TypeOf(race).Values, "0");
+    try t.expectEqual(2, @typeInfo(Result).@"union".field_names.len);
+    try t.expect(!@hasField(Result, "second"));
+    try t.expect((try race.syncWait(.{})).?[0].text[0]);
+    const never = ex.asSender(support.AwaitStop{}).letValue(ex.just(0), .{});
+    const later = ex.whenAny(.{ .pending = support.AwaitStop{}, .first = never, .second = ex.just(42) });
+    try t.expectEqual(42, (try later.syncWait(.{})).?[0].first[0]);
+}
+
 test "whenAny observes loser cleanup performed before completion" {
     const Late = struct {
         exited: *bool,
@@ -221,5 +254,5 @@ test "nested whenAll concatenates values while whenAny and tagged union callback
     const values = (try task.syncWait(.{})).?;
     try t.expectEqual(20, values[0]);
     try t.expectEqual(22, values[1]);
-    try t.expectEqual(42, values[2].nested[0].number[0]);
+    try t.expectEqual(42, values[2]);
 }

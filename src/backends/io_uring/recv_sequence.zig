@@ -81,7 +81,6 @@ pub const Pool = struct {
 };
 
 const StartGuard = @import("../../detail/start_guard.zig").StartGuard;
-const canError = @import("../../detail/completion_traits.zig").canError;
 
 pub const RecvSequence = struct {
     pool: *Pool,
@@ -89,6 +88,12 @@ pub const RecvSequence = struct {
 
     /// The slice is valid through the next sender's completion and cleanup.
     pub const Item = ex.Just(.{[]const u8});
+
+    const SequenceMethods = @import("../../seq/methods.zig").Methods(@This());
+    pub const TransformEach = SequenceMethods.TransformEach;
+    pub const transformEach = SequenceMethods.transformEach;
+    pub const IgnoreAllValues = SequenceMethods.IgnoreAllValues;
+    pub const ignoreAllValues = SequenceMethods.ignoreAllValues;
 
     pub fn subscribeInto(self: RecvSequence, out: anytype, receiver: anytype) void {
         const checked: *Subscription(@TypeOf(receiver)) = out;
@@ -100,9 +105,7 @@ pub const RecvSequence = struct {
     }
 
     pub fn Subscription(comptime R: type) type {
-        const Next = if (@typeInfo(R) == .@"struct" and @hasDecl(R, "Next")) R.Next else @TypeOf(@as(R, undefined).setNext(@as(Item, undefined)));
-        if (Next.Values != ex.Values(.{}) or canError(Next))
-            @compileError("setNext must return a sender with empty success and no error channel");
+        const Next = @import("../../seq/protocol.zig").NextSender(R, Item);
         return struct {
             const Self = @This();
             source: RecvSequence,
@@ -269,7 +272,8 @@ pub const RecvSequence = struct {
                 const self: *Self = @fieldParentPtr("resume_task", task);
                 if (self.head) |id| self.pop(id) else self.private_length = 0;
                 self.ack_active = false;
-                if (self.end_after_ack and self.terminal == null) self.end(.{ .value = 0 });
+                if (self.end_after_ack and self.terminal == null)
+                    self.end(if (self.receiver.getEnv().stop_token.stopRequested()) .stopped else .{ .value = 0 });
                 if (self.end_after_ack or (if (self.terminal) |terminal| terminal == .stopped else false)) self.discard();
                 self.advance();
             }

@@ -397,42 +397,6 @@ test "counting scope survives synchronous cancellation dispatch until join retir
     try t.expect(capture.done);
 }
 
-test "runInScope producer errors cancel children drain and report original error" {
-    var scope: ex.CountingScope = .{};
-    defer scope.deinit();
-    try ex.spawn(awaitStop(), scope.getToken(), alloc_env);
-    try t.expectError(error.AcceptFailed, ex.runInScope(&scope, ex.justError(Empty, error.AcceptFailed)).syncWait(.{}));
-}
-
-test "runInScope outer cancellation cancels producer and children then drains" {
-    var scope: ex.CountingScope = .{};
-    defer scope.deinit();
-    var stop: ex.StopSource = .{};
-    defer stop.deinit();
-    try ex.spawn(awaitStop(), scope.getToken(), alloc_env);
-    var capture: Capture = .{ .token = stop.token() };
-    var run: ex.Connection(@TypeOf(ex.runInScope(&scope, support.AwaitStop{})), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&run, ex.runInScope(&scope, support.AwaitStop{}), &capture);
-    run.start();
-    _ = stop.requestStop();
-    try t.expect(capture.finished and capture.stopped);
-}
-
-test "runInScope successful producer drains without canceling children" {
-    var scope: ex.CountingScope = .{};
-    defer scope.deinit();
-    var gate: Gate = .{};
-    try ex.spawn(gate.sender(), scope.getToken(), alloc_env);
-    var capture: Capture = .{};
-    var run: ex.Connection(@TypeOf(ex.runInScope(&scope, ex.just(.{}))), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&run, ex.runInScope(&scope, ex.just(.{})), &capture);
-    run.start();
-    try t.expect(!capture.finished);
-    try t.expect(!gate.stopRequested());
-    gate.finish();
-    try t.expect(capture.finished and !capture.stopped);
-}
-
 test "concurrent spawn and completions while join is active" {
     const Child = struct {
         count: *std.atomic.Value(usize),
@@ -559,24 +523,6 @@ test "syncWait asynchronous join resumes on waiting thread by default" {
     defer scope.deinit();
     try ex.spawn(ex.schedule(pool.getScheduler()).then(Work, .{&entered}).uponError(NeverError, .{}), scope.getToken(), alloc_env);
     _ = try ex.asSender(BeginJoin{ .entered = &entered, .scope = &scope }).then(CheckThread, .{std.Thread.getCurrentId()}).syncWait(.{});
-}
-
-test "runInScope pre-cancellation and cancellation after producer retirement" {
-    var stop: ex.StopSource = .{};
-    defer stop.deinit();
-    var scope: ex.CountingScope = .{};
-    defer scope.deinit();
-    try ex.spawn(awaitStop(), scope.getToken(), alloc_env);
-    var capture: Capture = .{ .token = stop.token() };
-    var run: ex.Connection(@TypeOf(ex.runInScope(&scope, ex.just(.{}))), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&run, ex.runInScope(&scope, ex.just(.{})), &capture);
-    run.start();
-    try t.expect(!capture.finished);
-    _ = stop.requestStop();
-    try t.expect(capture.finished and capture.stopped);
-    var other: ex.CountingScope = .{};
-    defer other.deinit();
-    try t.expectEqual(null, try ex.runInScope(&other, support.AwaitStop{}).syncWait(.{ .stop_token = stop.token() }));
 }
 
 test "spawn deallocates operation before releasing the scope association" {

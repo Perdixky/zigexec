@@ -1,5 +1,6 @@
 const std = @import("std");
 const ex = @import("../root.zig");
+const lifetime = @import("service_lifetime.zig");
 const net = @import("root.zig");
 const core = @import("../execution/protocol.zig");
 const callable = @import("../detail/callable.zig");
@@ -227,7 +228,7 @@ fn Service(comptime C: type, comptime F: type) type {
 
         pub fn Operation(comptime R: type) type {
             const Producer = ex.Repeat(ex.Sender(Round));
-            const Running = ex.RunInScope(Producer);
+            const Running = lifetime.Running(Producer);
             return struct {
                 state: State,
                 receiver: ex.TypedReceiver(Empty, R),
@@ -280,7 +281,7 @@ fn Service(comptime C: type, comptime F: type) type {
 
                 fn run(self: *Op) void {
                     const producer = ex.asSender(Round{ .state = &self.state }).repeat();
-                    core.connectChild(&self.running, ex.runInScope(&self.state.scope, producer), self);
+                    core.connectChild(&self.running, lifetime.run(&self.state.scope, producer), self);
                     self.started = true;
                     self.running.start();
                 }

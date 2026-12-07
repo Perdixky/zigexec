@@ -1,5 +1,6 @@
 const std = @import("std");
 const ex = @import("../root.zig");
+const PullSequence = @import("../seq/pull.zig").Pull;
 const core = @import("../execution/protocol.zig");
 const raw = @import("../io/sender.zig");
 const linux = std.os.linux;
@@ -32,7 +33,12 @@ pub fn sleepUntil(context: anytype, deadline: Instant) SleepUntil(@TypeOf(contex
 const Limit = union(enum) { absolute: Instant, relative: u64 };
 
 pub fn Deadline(comptime Context: type, comptime Target: type) type {
-    const Branches = struct { target: Target, timer: SleepUntil(Context) };
+    const Expired = struct {
+        pub fn call(_: @This()) ex.JustError(@typeInfo(Target.Values).@"struct".field_types) {
+            return ex.justError(Target.Values, error.TimedOut);
+        }
+    };
+    const Branches = struct { target: Target, timer: SleepUntil(Context).LetValue(Expired) };
     const Race = ex.WhenAny(Branches);
     return struct {
         context: Context,
@@ -47,7 +53,6 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
                 child: ex.meta.OperationOf(Race, *Op) = undefined,
                 connected: bool = false,
                 receiver: ex.TypedReceiver(Values, R),
-                output: Values = undefined,
                 const Op = @This();
 
                 pub fn getEnv(self: *Op) ex.EnvOf(R) {
@@ -61,7 +66,7 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
                         .relative => |ns| now.add(ns),
                     };
                     if (deadline.nanoseconds <= now.nanoseconds) return self.receiver.setError(error.TimedOut);
-                    const race: Race = ex.whenAny(Branches{ .target = self.sender.target, .timer = sleepUntil(self.sender.context, deadline) });
+                    const race: Race = ex.whenAny(Branches{ .target = self.sender.target, .timer = sleepUntil(self.sender.context, deadline).letValue(Expired, .{}) });
                     core.connectChild(&self.child, race, self);
                     self.connected = true;
                     self.child.start();
@@ -70,13 +75,7 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
                     if (self.connected) ex.cleanupOperation(&self.child, continuation) else continuation.run();
                 }
                 pub fn setValue(self: *Op, value: *const Race.Values) void {
-                    switch (value[0]) {
-                        .target => |result| {
-                            self.output = result;
-                            self.receiver.setValue(&self.output);
-                        },
-                        .timer => self.receiver.setError(error.TimedOut),
-                    }
+                    self.receiver.setValue(value);
                 }
                 pub fn setError(self: *Op, err: anyerror) void {
                     self.receiver.setError(err);
@@ -136,7 +135,7 @@ fn Clock(comptime Context: type) type {
 }
 
 pub fn Ticks(comptime Context: type) type {
-    return ex.seq.Pull(Clock(Context));
+    return PullSequence(Clock(Context));
 }
 
 pub fn ticks(context: anytype, period: u64) !Ticks(@TypeOf(context)) {

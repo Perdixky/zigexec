@@ -18,7 +18,8 @@ Use lower camel case to construct a sender or sequence and upper camel case to n
 | `channel.receive()` | `Channel.Receive` |
 | `ex.io.readable(ctx, fd)` | `ex.io.Readable(Context)` |
 | `ex.net.serveOn(listener, options, handler)` | `ex.net.ServeOn(Context, Handler)` |
-| `ex.seq.forEach(sequence, handler)` | `ex.seq.ForEach(Sequence, Handler)` |
+| `sequence.transformEach(adaptor)` | `Sequence.TransformEach(Adaptor)` |
+| `sequence.ignoreAllValues()` | `Sequence.IgnoreAllValues` |
 | `ex.time.withTimeout(ctx, work, ns)` | `ex.time.WithTimeout(Context, Work)` |
 
 Here `Stream`, `Listener`, `File` and `Socket` are view types specialized for a context. A sender facade already exposes its implementation type through `.Implementation`. Synchronous helpers such as `pipe.open` and consumers such as `syncWait` return ordinary results.
@@ -35,7 +36,7 @@ Here `Stream`, `Listener`, `File` and `Socket` are view types specialized for a 
 | Schedule work | `schedule`, `startsOn`, `continuesOn`, `ThreadPool`, `RunLoop`, `InlineScheduler`, `TrampolineScheduler` | [Composition](combinators.md#scheduling-and-concurrency) · [Schedulers](../src/schedulers/) |
 | Wait or connect manually | `syncWait`, `connectInto`, `Connection`, `cleanupOperation` | [Operation storage](lifetimes.md#stable-operation-storage) · [Connection](../src/execution/connect.zig) |
 | Read the environment or cancel | `readEnv`, `readAllocator`, `Env`, `UnstoppableEnv`, `StopSource`, `StopCallback`, `withStopToken` | [Cancellation](lifetimes.md#environment-and-cancellation) · [Environment](../src/execution/environment.zig) |
-| Share a result or own tasks | `split`, `splitWithScheduler`, `CountingScope`, `SimpleCountingScope`, `spawn`, `associate`, `runInScope` | [Ownership](lifetimes.md#shared-work-and-scopes) · [Scopes](../src/scopes/) |
+| Share a result or own tasks | `split`, `splitWithScheduler`, `CountingScope`, `SimpleCountingScope`, `spawn`, `associate` | [Ownership](lifetimes.md#shared-work-and-scopes) · [Scopes](../src/scopes/) |
 
 `ex.Values(.{T, U})` constructs a tuple type from field types. `meta.ValuesOf(S)` returns the whole success tuple type and `meta.ValueOf(S)` returns its only field type when the sender has exactly one value. `meta.OperationOf(S, R)` gives a sender's concrete operation type for receiver `R`. Use `meta.WaitResult(S)` for the corresponding `syncWait` return type. [Type queries](../src/meta.zig)
 
@@ -47,7 +48,7 @@ Here `Stream`, `Listener`, `File` and `Socket` are view types specialized for a 
 | `ex.net` | `Endpoint`, `withListener`, `withConnection`, `listen`, `dial`, `serve`, `serveOn`, `bindDatagram`, `resolve`, `dialHost` | [Networking](networking.md) · [Network exports](../src/net/root.zig) |
 | `ex.fs` | `File`, `Dir`, `withFile`, `withDir`, `openFile` | [File I/O](files.md) · [Filesystem exports](../src/fs/root.zig) |
 | `ex.pipe` | `open`, `readable`, `writable`, `copy` | [Pipes](files.md#copy-and-poll) · [Pipe exports](../src/io/pipe.zig) |
-| `ex.seq` | `forEach`, `Pull` | [Stream processing](networking.md#choose-a-transfer-strategy) · [Sequence exports](../src/seq/root.zig) |
+| `ex.seq` | `subscribeInto`, `transformEach`, `ignoreAllValues` | [Stream processing](networking.md#choose-a-transfer-strategy) · [Sequence exports](../src/seq/root.zig) |
 | `ex.time` | `Instant`, `sleepFor`, `sleepUntil`, `withTimeout`, `withDeadline`, `ticks` | [Timers](coordination.md#deadlines) · [Time exports](../src/time/root.zig) |
 | `ex.sync` | `Channel(T)`, `Semaphore` | [Bounded queues and permits](coordination.md#bound-a-queue-or-a-shared-resource) · [Sync exports](../src/sync/root.zig) |
 | `ex.IoUring` | `init`, `getScheduler`, `shutdown`, `deinit`, `ProvidedBufferPool`, `RecvSequence` | [Backend](io_uring.md) · [Context](../src/backends/io_uring/context.zig) |

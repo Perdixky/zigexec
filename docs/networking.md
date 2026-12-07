@@ -22,8 +22,11 @@ const EchoChunk = struct {
 };
 
 const Echo = struct {
-    pub fn call(_: @This(), stream: Stream) ex.seq.ForEach(Stream.Chunks, EchoChunk) {
-        return ex.seq.forEach(stream.chunks(.{}), EchoChunk{ .stream = stream });
+    const Writes = Stream.Chunks.TransformEach(ex.Upstream.LetValue(EchoChunk));
+
+    pub fn call(_: @This(), stream: Stream) Writes.IgnoreAllValues {
+        const write = ex.upstream().letValue(EchoChunk, .{stream});
+        return stream.chunks(.{}).transformEach(write).ignoreAllValues();
     }
 };
 
@@ -41,6 +44,8 @@ The [repository example](../examples/async_echo.zig) adds a port argument and an
 
 `max_connections` bounds sessions admitted by the service. Set `.session_errors = .fail_fast` to stop the service on a session error. To stop a running service, supply a stop token and request stop from its owner. The service stops accepting and drains its sessions. A shared context keeps running for other services.
 
+The adaptor receives an item sender. Its completion acknowledges the borrowed slice after cleanup. `ignoreAllValues` returns an ordinary sender for the entire subscription. A sequence error or stopped completion takes precedence. On normal sequence completion the first item error or stop is forwarded. [stdexec transform_each](https://github.com/NVIDIA/stdexec/blob/9c452a021bec0d8ddc66d40088b5d3843e2aa24c/include/exec/sequence/transform_each.hpp) · [stdexec ignore_all_values](https://github.com/NVIDIA/stdexec/blob/9c452a021bec0d8ddc66d40088b5d3843e2aa24c/include/exec/sequence/ignore_all_values.hpp)
+
 ## Choose a transfer strategy
 
 | Goal | Entry point | Completion |
@@ -49,7 +54,7 @@ The [repository example](../examples/async_echo.zig) adds a port argument and an
 | Read a fixed-length frame | `stream.recvExact(buffer)` | Full byte count, or `UnexpectedEof` |
 | Send the entire payload | `stream.sendAll(bytes)` | Full byte count, or an error/stop after a possible partial send |
 | Send EOF while continuing to receive | `stream.shutdownWrite()` | Empty success tuple |
-| Process an ongoing byte stream | `seq.forEach(stream.chunks(options), handler)` | Completion after EOF, error, or stop and after outstanding acknowledgement |
+| Process an ongoing byte stream | `stream.chunks(options).transformEach(adaptor).ignoreAllValues()` | Completion after EOF, error, or stop and after outstanding acknowledgement |
 
 TCP chunk boundaries follow receive completions. For a length-prefixed protocol, read the header with `recvExact`, validate the length, and read the body separately. A chunk slice is valid until the handler sender completes and cleans up. Copy any bytes you need after that point. A handler may finish on a different scheduler. For provided buffers, the reactor performs the buffer return.
 

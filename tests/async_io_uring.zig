@@ -59,9 +59,9 @@ test "serve admits only a bounded number of sessions and cancellation leaves ano
                 return self.stream.sendAll(bytes);
             }
         };
-        pub fn call(self: @This(), stream: Stream) ex.seq.ForEach(Stream.Chunks, Consume) {
+        pub fn call(self: @This(), stream: Stream) ex.seq.IgnoreAllValues(ex.seq.TransformEach(Stream.Chunks, ex.Upstream.LetValue(Consume))) {
             _ = self.count.fetchAdd(1, .release);
-            return ex.seq.forEach(stream.chunks(.{}), Consume{ .stream = stream });
+            return stream.chunks(.{}).transformEach(ex.upstream().letValue(Consume, .{ .stream = stream })).ignoreAllValues();
         }
     };
     var first_count: std.atomic.Value(usize) = .init(0);
@@ -162,7 +162,7 @@ test "multishot acknowledges a borrowed item off reactor and close waits for ret
             return ex.startsOn(self.worker, ex.just(.{}).then(Work, .{ bytes, self.entered, self.gate }));
         }
     };
-    const sequence = ex.seq.forEach(owner.view().chunks(.{ .pool = &pool }), Handler{ .entered = &entered, .gate = &gate, .worker = pool_worker.getScheduler() });
+    const sequence = owner.view().chunks(.{ .pool = &pool }).transformEach(ex.upstream().letValue(Handler, .{ .entered = &entered, .gate = &gate, .worker = pool_worker.getScheduler() })).ignoreAllValues();
     var done: Terminal = .{};
     var op: ex.Connection(@TypeOf(sequence), *Terminal) = undefined;
     ex.connectInto(&op, sequence, &done);
@@ -320,7 +320,7 @@ test "connection sequence retires its accepted descriptor before publishing a ha
             return ex.justError(Empty, error.SessionFailed);
         }
     };
-    try t.expectError(error.SessionFailed, ex.seq.forEach(listener.view().connections(), Visit{ .fd = &accepted }).syncWait(.{}));
+    try t.expectError(error.SessionFailed, listener.view().connections().transformEach(ex.upstream().letValue(Visit, .{ .fd = &accepted })).ignoreAllValues().syncWait(.{}));
     try t.expect(accepted >= 0);
     try t.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(accepted, linux.F.GETFD, 0)));
 }

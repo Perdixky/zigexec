@@ -25,7 +25,7 @@ Use local inference for expressions. Sender types such as `ex.Just(.{i64}).Then(
 
 - `startsOn(scheduler)` schedules the start. `continuesOn(scheduler)` schedules delivery of the upstream completion. Use `schedule` for an explicit scheduler step.
 - `whenAll(.{ a, b })` returns a single tuple containing the children’s success values in argument order. Failure or stop requests cancellation of the siblings and waits for them to retire.
-- `whenAny` takes a tuple or named struct of senders. Successful completion yields one tagged union holding the winning branch’s tuple. If the winner errors or stops, that signal is forwarded instead. The race waits for the other branches to retire. Named fields make result switches easier to read.
+- `whenAny` takes a tuple or named struct of senders. Branches with a common success tuple forward it directly. For distinct success tuples Zig uses a tagged union with one variant per signature, named after its first branch. If the winner errors or stops, that signal is forwarded instead. A prior stop skips all starts. An external stop requested before the last arrival overrides the saved winner. Named fields make result switches easier to read.
 - `repeat()` restarts an empty-success sender until it errors or stops. `repeatUntil()` restarts a sender that returns `false` and completes with an empty tuple on `true`. Each round cleans up before its operation storage is reused. For synchronous loops, `setRepeatInlineRounds` tunes the work done per trampoline frame.
 
 For work shared by multiple subscribers, see [shared senders and scope ownership](lifetimes.md#shared-work-and-scopes). For timeouts, see [deadlines](coordination.md#deadlines).
@@ -89,4 +89,4 @@ The branches above complete synchronously. For parallel work, place `startsOn(po
 
 ## Recover on the intended channel
 
-Return an error from `then` or a factory to signal failure. For a failed operation, use `uponError` when a plain value completes recovery and `letError` when recovery requires another sender. Handle stopped explicitly with `uponStopped` or `letStopped` when it calls for distinct behavior. A timeout from [`time.withTimeout`](coordination.md#deadlines) uses the error channel. An external stop request uses stopped when it wins the race.
+Return an error from `then` or a factory to signal failure. For a failed operation, use `uponError` when a plain value completes recovery and `letError` when recovery requires another sender. Handle stopped explicitly with `uponStopped` or `letStopped` when it calls for distinct behavior. A timeout from [`time.withTimeout`](coordination.md#deadlines) uses the error channel. An external stop observed when the branches finish takes precedence over the saved result.

@@ -434,7 +434,8 @@ test "task scope drains real I/O children after successful producer" {
         }
     };
     for (0..32) |_| try ex.spawn(ex.io.sleepFor(context, std.time.ns_per_ms).uponError(Handle, .{}), scope.getToken(), .{ .allocator = t.allocator });
-    try t.expect((try ex.runInScope(&scope, ex.just(.{})).syncWait(.{})) != null);
+    scope.close();
+    try t.expect((try scope.join().syncWait(.{})) != null);
 }
 
 test "task scope producer failure cancels and retires pending kernel receives" {
@@ -459,7 +460,10 @@ test "task scope producer failure cancels and retires pending kernel receives" {
     // Pass through the same reactor before failing the producer, so reads have
     // reached the kernel. Cancellation must wait for both target and cancel CQEs.
     const producer = context.getScheduler().scheduleNop().letValue(ex.justError(ex.Values(.{}), error.AcceptFailed), .{});
-    try t.expectError(error.AcceptFailed, ex.runInScope(&scope, producer).syncWait(.{}));
+    try t.expectError(error.AcceptFailed, producer.syncWait(.{}));
+    scope.close();
+    _ = scope.requestStop();
+    _ = try scope.join().syncWait(.{});
 }
 
 test "counting join uses io_uring scheduler supplied by receiver environment" {

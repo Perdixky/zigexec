@@ -10,15 +10,25 @@ pub fn Guarded(comptime Source: type) type {
         pub const Item = Source.Item;
         const Self = @This();
 
+        const SequenceMethods = @import("methods.zig").Methods(@This());
+        pub const TransformEach = SequenceMethods.TransformEach;
+        pub const transformEach = SequenceMethods.transformEach;
+        pub const IgnoreAllValues = SequenceMethods.IgnoreAllValues;
+        pub const ignoreAllValues = SequenceMethods.ignoreAllValues;
+
         pub fn Subscription(comptime R: type) type {
             return struct {
                 child: ex.meta.OperationOf(ex.Sender(res.Guard(ex.Sender(Receive))), Finished) = undefined,
                 const Op = @This();
                 const Empty = ex.Values(.{});
-                const Ack = if (@typeInfo(R) == .@"struct" and @hasDecl(R, "Next")) R.Next else @TypeOf(@as(R, undefined).setNext(@as(Item, undefined)));
+                const Ack = @import("protocol.zig").NextSender(R, Item);
 
                 pub fn start(self: *Op) void {
                     self.child.start();
+                }
+
+                pub fn cleanup(self: *Op, continuation: anytype) void {
+                    ex.cleanupOperation(&self.child, continuation);
                 }
 
                 const Receive = struct {
@@ -30,6 +40,9 @@ pub fn Guarded(comptime Source: type) type {
                             sub: Source.Subscription(Forward) = undefined,
                             pub fn start(self: *@This()) void {
                                 self.sub.start();
+                            }
+                            pub fn cleanup(self: *@This(), continuation: anytype) void {
+                                ex.cleanupOperation(&self.sub, continuation);
                             }
                             const Forward = struct {
                                 items: R,

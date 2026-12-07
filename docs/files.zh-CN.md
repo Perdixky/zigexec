@@ -45,7 +45,7 @@ Handler 可以返回一条流水线。需要在完成前进行刷盘时，可以
 
 ## 以目录为基准操作
 
-用 `fs.withDir(ctx, parent, path, handler)` 借用 `DirView`，再调用 `statAt`、`renameAt` 或 `unlinkAt`。枚举时将 `dir.entries(.{ .worker = &worker, .scratch = &scratch })` 交给 `seq.forEach`，每个条目名称借用枚举缓冲区直到 handler 完成且清理。[目录测试](../tests/async_io.zig)展示了如何准备 worker 和缓冲区并扫描整个目录。
+用 `fs.withDir(ctx, parent, path, handler)` 借用 `DirView`，再调用 `statAt`、`renameAt` 或 `unlinkAt`。枚举时将 `dir.entries(.{ .worker = &worker, .scratch = &scratch })` 交给 `seq.transformEach` 并用 `seq.ignoreAllValues` 等待结束。每个条目名称借用枚举缓冲区直到该项的 sender 完成且清理。[目录测试](../tests/async_io.zig)展示了如何准备 worker 和缓冲区并扫描整个目录。
 
 需要在作用域结束后继续持有文件时，使用 `fs.openFile`。在后续操作中将交接槽取到 `fs.File(C)` owner。在 `withDir` 中独立打开的文件可以取到外部，目录视图仍由作用域管理。参见 [I/O 资源交接](lifetimes.zh-CN.md)。
 

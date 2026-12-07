@@ -45,7 +45,7 @@ A partial read is normal. Exact reads return `UnexpectedEof` if they reach EOF b
 
 ## Work relative to a directory
 
-Use `fs.withDir(ctx, parent, path, handler)` and borrow the resulting `DirView`. Call `statAt`, `renameAt`, or `unlinkAt` on the view. For enumeration, call `dir.entries(.{ .worker = &worker, .scratch = &scratch })` and pass the sequence to `seq.forEach`. Names borrow the enumeration buffer until each handler has completed and cleaned up. The [directory test](../tests/async_io.zig) shows a complete scan with a worker and scratch storage.
+Use `fs.withDir(ctx, parent, path, handler)` and borrow the resulting `DirView`. Call `statAt`, `renameAt`, or `unlinkAt` on the view. For enumeration, call `dir.entries(.{ .worker = &worker, .scratch = &scratch })` and pass the sequence and an item sender adaptor to `seq.transformEach`. Use `seq.ignoreAllValues` to await completion. Names borrow the enumeration buffer until each handler has completed and cleaned up. The [directory test](../tests/async_io.zig) shows a complete scan with a worker and scratch storage.
 
 `fs.openFile` is useful when the fd should outlive the current scope. Take its ticket into an `fs.File(C)` owner in a continuation. A separately opened file can be handed out of `withDir`. The directory view itself remains scoped. See [I/O handoffs](lifetimes.md#io-handoffs).
 

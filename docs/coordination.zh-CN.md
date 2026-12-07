@@ -28,7 +28,7 @@ std.debug.print("read {d} bytes\n", .{values[0]});
 
 ## 周期 tick
 
-`time.ticks(ctx, period_ns)` 返回 `time.Ticks(Context)` 序列，可以交给 `seq.forEach`。每个条目包含计划的 `Instant` 与错过的周期数。调度沿固定时间线推进，慢 handler 会收到错过的周期数，并从下一周期继续处理。
+`time.ticks(ctx, period_ns)` 返回 `time.Ticks(Context)` 序列，可用 `seq.transformEach` 为每一项组合 sender，再用 `seq.ignoreAllValues` 等待序列结束。每个条目包含计划的 `Instant` 与错过的周期数。调度沿固定时间线推进，慢 handler 会收到错过的周期数，并从下一周期继续处理。
 
 ## 限制队列与资源数量
 

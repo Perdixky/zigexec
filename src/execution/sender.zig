@@ -14,6 +14,12 @@ pub fn Sender(comptime Impl: type) type {
         }
         const Self = @This();
 
+        const SequenceMethods = @import("../seq/methods.zig").Methods(@This());
+        pub const TransformEach = SequenceMethods.TransformEach;
+        pub const transformEach = SequenceMethods.transformEach;
+        pub const IgnoreAllValues = SequenceMethods.IgnoreAllValues;
+        pub const ignoreAllValues = SequenceMethods.ignoreAllValues;
+
         // Type-level counterparts mirror fluent runtime composition.
         pub fn Then(comptime Callback: type) type {
             return ex.Then(Self, Callback);

@@ -11,18 +11,32 @@ fn validate(comptime Senders: type) void {
     if (fields.field_types.len == 0) @compileError("zigexec.whenAny: requires at least one sender");
     for (fields.field_types) |S| @import("../detail/diagnostics.zig").requireSender(S, S, "whenAny");
 }
-fn ResultUnion(comptime Senders: type) type {
+// Zig receivers have a single Values tuple. Use a union only when the
+// alternative success signatures differ, coalescing identical signatures.
+fn signatureIndex(comptime Senders: type, comptime i: usize) usize {
+    const senders = @typeInfo(Senders).@"struct".field_types;
+    for (senders[0..i], 0..) |S, j| if (S.Values == senders[i].Values) return j;
+    return i;
+}
+
+fn SuccessValues(comptime Senders: type) type {
     const fields = @typeInfo(Senders).@"struct";
     const n = fields.field_types.len;
     var types: [n]type = undefined;
-    const TagInt = std.math.IntFittingRange(0, n - 1);
-    var tags: [n]TagInt = undefined;
+    var names: [n][:0]const u8 = undefined;
+    var count: usize = 0;
     for (fields.field_types, 0..) |S, i| {
-        types[i] = S.Values;
-        tags[i] = @intCast(i);
+        if (signatureIndex(Senders, i) != i) continue;
+        types[count] = S.Values;
+        names[count] = fields.field_names[i];
+        count += 1;
     }
-    const Tag = @Enum(TagInt, .exhaustive, fields.field_names, &tags);
-    return @Union(.auto, Tag, fields.field_names, &types, &@splat(.{}));
+    if (count == 1) return types[0];
+    const TagInt = std.math.IntFittingRange(0, count - 1);
+    var tags: [count]TagInt = undefined;
+    for (0..count) |i| tags[i] = @intCast(i);
+    const Tag = @Enum(TagInt, .exhaustive, names[0..count], &tags);
+    return @Tuple(&.{@Union(.auto, Tag, names[0..count], types[0..count], &@splat(.{}))});
 }
 fn Operations(comptime Senders: type, comptime Parent: type) type {
     const fields = @typeInfo(Senders).@"struct".field_types;
@@ -35,14 +49,13 @@ pub fn WhenAny(comptime Senders: type) type {
     validate(Senders);
     const fields = @typeInfo(Senders).@"struct";
     const count = fields.field_types.len;
-    const Result = ResultUnion(Senders);
     const has_resources = blk: {
         for (fields.field_types) |S| if (hasBorrowedResult(S.Values)) break :blk true;
         break :blk false;
     };
     return struct {
         senders: Senders,
-        pub const Values = @Tuple(&.{Result});
+        pub const Values = SuccessValues(Senders);
         pub const can_error = blk: {
             for (fields.field_types) |S| if (@import("../detail/completion_traits.zig").canError(S)) {
                 break :blk true;
@@ -70,12 +83,17 @@ pub fn WhenAny(comptime Senders: type) type {
                 pub fn start(self: *Op) void {
                     self.started.begin();
                     self.parent_stop.init(self.receiver.getEnv().stop_token, self, cancel);
-                    inline for (&self.children) |*child| child.start();
+                    if (self.stop.token().stopRequested()) {
+                        // No child was started. Retire their reserved arrivals together.
+                        _ = self.remaining.fetchSub(count, .acq_rel);
+                    } else {
+                        inline for (&self.children) |*child| child.start();
+                    }
                     self.finishOne();
                 }
                 fn Child(comptime i: usize) type {
                     const S = fields.field_types[i];
-                    const name = fields.field_names[i];
+                    const name = fields.field_names[signatureIndex(Senders, i)];
                     return struct {
                         op: *Op,
                         pub fn getEnv(self: @This()) ex.Env {
@@ -83,7 +101,7 @@ pub fn WhenAny(comptime Senders: type) type {
                         }
                         pub fn setValue(self: @This(), values: *const S.Values) void {
                             if (self.op.claim(i)) {
-                                self.op.result = .{ .value = .{@unionInit(Result, name, values.*)} };
+                                self.op.result = .{ .value = if (Values == S.Values) values.* else .{@unionInit(@FieldType(Values, "0"), name, values.*)} };
                                 _ = self.op.stop.requestStop();
                             }
                             self.op.finishOne();
@@ -110,7 +128,6 @@ pub fn WhenAny(comptime Senders: type) type {
                 fn cancel(ctx: *anyopaque) void {
                     const self: *Op = @ptrCast(@alignCast(ctx));
                     if (!retainUnlessDone(&self.remaining)) return;
-                    if (self.claim(count + 1)) self.result = .stopped;
                     _ = self.stop.requestStop();
                     self.finishOne();
                 }
@@ -118,6 +135,10 @@ pub fn WhenAny(comptime Senders: type) type {
                     if (self.remaining.fetchSub(1, .acq_rel) != 1) return;
                     self.parent_stop.deinit();
                     self.stop.deinit();
+                    if (self.receiver.getEnv().stop_token.stopRequested()) {
+                        self.result = .stopped;
+                        self.winner.store(count, .monotonic);
+                    }
                     if (has_resources) {
                         return self.cleanupAt(0, true, Publish{ .op = self });
                     }
