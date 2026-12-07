@@ -86,6 +86,67 @@ test "stop callback cancels a pending socket receive and a long timer" {
     try t.expectEqual(null, try work.syncWait(.{ .allocator = std.testing.allocator }));
 }
 
+test "queued stop completion can cancel in-flight work before the reactor sleeps" {
+    const Fixture = struct {
+        context: *ex.IoUring,
+        timer: ex.IoUring.Request = undefined,
+        queued: ex.IoUring.Request = undefined,
+        trigger: ex.IoUring.Request = undefined,
+        result: ex.io.Result = undefined,
+        remaining: usize = 2,
+        done: Event = .{},
+
+        fn onTrigger(ptr: *anyopaque, result: ex.io.Result) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (result != .value) @panic("trigger did not expire");
+            self.context.submit(&self.queued);
+        }
+        fn onQueued(ptr: *anyopaque, result: ex.io.Result) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (result != .stopped) @panic("queued request was not stopped");
+            self.context.cancel(&self.timer);
+            self.finishOne();
+        }
+        fn onTimer(ptr: *anyopaque, result: ex.io.Result) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.result = result;
+            self.finishOne();
+        }
+        fn finishOne(self: *@This()) void {
+            self.remaining -= 1;
+            if (self.remaining == 0) self.done.set();
+        }
+    };
+    for ([_]bool{ true, false }) |defer_taskrun| {
+        const context = try ex.IoUring.init(t.allocator, .{ .defer_taskrun = defer_taskrun });
+        defer context.deinit();
+        var fixture: Fixture = .{ .context = context };
+        fixture.timer = .{
+            .description = .{ .sleep = 500 * std.time.ns_per_ms },
+            .context = &fixture,
+            .complete = Fixture.onTimer,
+            .cancellable = true,
+        };
+        fixture.queued = .{
+            .description = .nop,
+            .context = &fixture,
+            .complete = Fixture.onQueued,
+            .cancel_requested = .init(true),
+        };
+        // Trigger from a CQE after the inbox wake has drained. The pre-cancelled
+        // NOP completes during queue cleanup, after the active cancel scan.
+        fixture.trigger = .{
+            .description = .{ .sleep = 20 * std.time.ns_per_ms },
+            .context = &fixture,
+            .complete = Fixture.onTrigger,
+        };
+        context.submit(&fixture.timer);
+        context.submit(&fixture.trigger);
+        fixture.done.wait();
+        try t.expectEqual(.stopped, std.meta.activeTag(fixture.result));
+    }
+}
+
 test "shutdown cancels outstanding work and rejects new submissions" {
     const context = try ex.IoUring.init(t.allocator, .{});
     defer context.deinit();
@@ -224,7 +285,7 @@ test "repeated in-flight cancellation safely reuses operation addresses" {
         var operation: ex.Connection(@TypeOf(ex.io.sleepFor(context, 60 * std.time.ns_per_s).withStopToken(source.token())), @TypeOf(&receiver)) = undefined;
         ex.connectInto(&operation, ex.io.sleepFor(context, 60 * std.time.ns_per_s).withStopToken(source.token()), &receiver);
         operation.start();
-        _ = try context.getScheduler().schedule().syncWait(.{ .allocator = std.testing.allocator });
+        _ = try context.getScheduler().scheduleNop().syncWait(.{ .allocator = std.testing.allocator });
         _ = source.requestStop();
         receiver.done.wait();
         source.deinit();
@@ -397,7 +458,7 @@ test "task scope producer failure cancels and retires pending kernel receives" {
     for (&buffers) |*buffer| try ex.spawn(ex.io.recv(context, sockets[0], buffer, 0).then(Discard, .{}).uponError(Handle, .{}), scope.getToken(), .{ .allocator = t.allocator });
     // Pass through the same reactor before failing the producer, so reads have
     // reached the kernel. Cancellation must wait for both target and cancel CQEs.
-    const producer = ex.schedule(context.getScheduler()).letValue(ex.justError(ex.Values(.{}), error.AcceptFailed), .{});
+    const producer = context.getScheduler().scheduleNop().letValue(ex.justError(ex.Values(.{}), error.AcceptFailed), .{});
     try t.expectError(error.AcceptFailed, ex.runInScope(&scope, producer).syncWait(.{}));
 }
 
@@ -456,7 +517,7 @@ test "io_uring erased start scheduler schedules and rejects after shutdown" {
     try t.expectError(error.ContextClosed, ex.schedule(erased).syncWait(.{}));
 }
 
-test "shutdown drains erased scheduler jobs already accepted behind a busy reactor" {
+test "shutdown drains typed and erased scheduler jobs accepted behind a busy reactor" {
     const context = try ex.IoUring.init(t.allocator, .{});
     defer context.deinit();
     const scheduler = context.getScheduler();
@@ -496,12 +557,13 @@ test "shutdown drains erased scheduler jobs already accepted behind a busy react
     ex.connectInto(&blocker, ex.schedule(erased).then(Block, .{ &entered, &release }), &first);
     blocker.start();
     entered.wait();
-    var captures: [32]Capture = @splat(.{});
-    var ops: [32]ex.Connection(ex.Schedule(ex.StartScheduler), *Capture) = undefined;
-    for (&ops, &captures) |*op, *capture| {
-        ex.connectInto(op, ex.schedule(erased), capture);
-        op.start();
-    }
+    var captures: [2]Capture = @splat(.{});
+    var typed_job: ex.Connection(ex.Schedule(ex.IoUring.Scheduler), *Capture) = undefined;
+    var erased_job: ex.Connection(ex.Schedule(ex.StartScheduler), *Capture) = undefined;
+    ex.connectInto(&typed_job, scheduler.schedule(), &captures[0]);
+    ex.connectInto(&erased_job, ex.schedule(erased), &captures[1]);
+    typed_job.start();
+    erased_job.start();
     context.shutdown();
     release.set();
     first.done.wait();
@@ -582,7 +644,7 @@ test "event-triggered cancellation retries a full SQ and drains local submission
         ex.connectInto(op, sender, &capture);
         op.start();
     }
-    _ = try context.getScheduler().schedule().syncWait(.{});
+    _ = try context.getScheduler().scheduleNop().syncWait(.{});
     _ = source.requestStop();
     capture.done.wait();
 }
@@ -666,9 +728,33 @@ test "both ring modes perform I/O, cancel in flight, and drain non-cancellable w
         ex.connectInto(&operation, pending, &receiver);
         operation.start();
         // Submitted in the same reactor batch as, and before, this nop.
-        _ = try context.getScheduler().schedule().syncWait(.{});
+        _ = try context.getScheduler().scheduleNop().syncWait(.{});
         context.shutdown();
         receiver.done.wait();
         try t.expect(receiver.stopped);
     }
+}
+
+test "file exact transfers preserve position and stream exact receive reports premature EOF" {
+    const context = try ex.IoUring.init(t.allocator, .{});
+    defer context.deinit();
+    const file = try fd(linux.memfd_create("zigexec-transfer", linux.MFD.CLOEXEC));
+    defer _ = linux.close(file);
+    const Io = ex.io.For(*ex.IoUring);
+    try t.expectEqual(3, (try Io.writeAll(context, file, "abc", 2).syncWait(.{})).?[0]);
+    var buf: [5]u8 = undefined;
+    try t.expectEqual(5, (try Io.readExact(context, file, &buf, 0).syncWait(.{})).?[0]);
+    try t.expectEqualStrings("\x00\x00abc", &buf);
+    try t.expectError(error.UnexpectedEof, Io.readExact(context, file, &buf, 2).syncWait(.{}));
+
+    var sockets: [2]i32 = undefined;
+    try checked(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sockets));
+    defer _ = linux.close(sockets[0]);
+    defer _ = linux.close(sockets[1]);
+    _ = try ex.io.sendAll(context, sockets[0], "hello!", 0).syncWait(.{});
+    try checked(linux.shutdown(sockets[0], 1));
+    try t.expectEqual(5, (try Io.recvExact(context, sockets[1], &buf).syncWait(.{})).?[0]);
+    try t.expectEqualStrings("hello", &buf);
+    try t.expectError(error.UnexpectedEof, Io.recvExact(context, sockets[1], &buf).syncWait(.{}));
+    try t.expectEqual(@as(u8, '!'), buf[0]);
 }

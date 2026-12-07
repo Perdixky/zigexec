@@ -4,14 +4,24 @@ const std = @import("std");
 const linux = std.os.linux;
 const sync = @import("../../detail/sync.zig");
 const submitter = @import("submission.zig");
+const Description = @import("../../io/request.zig").Description;
 const decode = @import("completion.zig").decode;
-const schedule_sender = @import("../../io/operations/nop.zig").schedule;
+const nop = @import("../../io/operations/nop.zig").schedule;
+const fluent = @import("../../execution/sender.zig");
+const Scheduled = @import("../../detail/scheduled.zig").Scheduled;
 const Context = @This();
 threadlocal var reactor_context: ?*Context = null;
 const Task = @import("../../detail/task.zig").Task;
 pub const Request = @import("request.zig");
+pub const ProvidedBufferPool = @import("recv_sequence.zig").Pool;
+pub const RecvSequence = @import("recv_sequence.zig").RecvSequence;
+pub fn isReactorThread(self: *Context) bool {
+    return reactor_context == self;
+}
+
 pub const Options = struct {
     entries: u16 = 64,
+    completion_entries: ?u32 = null,
     /// Create the ring with SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN so the
     /// kernel batches completion task work until the reactor asks for events,
     /// instead of interrupting it. Falls back to no flags if the kernel refuses.
@@ -24,6 +34,10 @@ wake_fd: linux.fd_t,
 worker: std.Thread = undefined,
 mutex: sync.Mutex = .{},
 closing: std.atomic.Value(bool) = .init(false),
+retirement_pins: std.atomic.Value(usize) = .init(0),
+opcode_probe: ?linux.io_uring_probe = null,
+provided_buffer_ring: enum { unknown, supported, unavailable } = .unknown,
+multishot_recv: enum { unknown, supported, unavailable } = .unknown,
 inbox_pending: std.atomic.Value(bool) = .init(false),
 cancel_dirty: std.atomic.Value(bool) = .init(false),
 queue_head: ?*Request = null,
@@ -48,6 +62,9 @@ const cancel_all_data: u64 = 2; // Never a Request address: those are aligned.
 pub fn init(allocator: std.mem.Allocator, options: Options) !*Context {
     if (@import("builtin").os.tag != .linux) @compileError("io_uring requires Linux");
     if (options.entries < 2 or !std.math.isPowerOfTwo(options.entries)) return error.InvalidRingSize;
+    if (options.completion_entries) |count| {
+        if (count < options.entries or !std.math.isPowerOfTwo(count)) return error.InvalidCompletionQueueSize;
+    }
     const self = try allocator.create(Context);
     errdefer allocator.destroy(self);
     const fd_result = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
@@ -89,6 +106,7 @@ const Boot = struct {
 
 fn bootAndRun(self: *Context, boot: *Boot) void {
     self.ring = setupRing(boot.options) catch |err| return boot.finish(err);
+    self.opcode_probe = self.ring.get_probe() catch null;
     boot.finish(null); // boot lives on the init caller's stack; never touch it again.
     self.run();
 }
@@ -98,14 +116,24 @@ fn setupRing(options: Options) !linux.IoUring {
         linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN | linux.IORING_SETUP_COOP_TASKRUN
     else
         0;
-    var ring = linux.IoUring.init(options.entries, preferred) catch |err| switch (err) {
-        error.ArgumentsInvalid => if (preferred != 0) try linux.IoUring.init(options.entries, 0) else return err,
+    var ring = initRing(options, preferred) catch |err| switch (err) {
+        error.ArgumentsInvalid => if (preferred != 0) try initRing(options, 0) else return err,
         else => return err,
     };
     errdefer ring.deinit();
     if (ring.features & linux.IORING_FEAT_NODROP == 0) return error.SystemOutdated;
     try probeCancelAny(&ring);
     return ring;
+}
+
+fn initRing(options: Options, flags: u32) !linux.IoUring {
+    const count = options.completion_entries orelse return linux.IoUring.init(options.entries, flags);
+    var params = std.mem.zeroInit(linux.io_uring_params, .{
+        .flags = flags | linux.IORING_SETUP_CQSIZE,
+        .cq_entries = count,
+        .sq_thread_idle = 1000,
+    });
+    return linux.IoUring.init_params(options.entries, &params);
 }
 
 /// Shutdown cancels every in-flight request with one ASYNC_CANCEL_ANY (5.19+).
@@ -144,15 +172,41 @@ pub const Scheduler = struct {
     pub fn submit(self: Scheduler, task: *Task) error{ContextClosed}!void {
         return self.context.submitTask(task);
     }
-    pub fn schedule(self: Scheduler) @TypeOf(schedule_sender(self.context)) {
-        return schedule_sender(self.context);
+    /// Enqueue a reactor task. Tasks accepted before shutdown are drained.
+    pub fn schedule(self: Scheduler) fluent.Sender(Scheduled(Scheduler)) {
+        return fluent.asSender(Scheduled(Scheduler){ .scheduler = self });
+    }
+    /// Submit a kernel IORING_OP_NOP and wait for its completion.
+    pub fn scheduleNop(self: Scheduler) @TypeOf(nop(self.context)) {
+        return nop(self.context);
     }
 };
 pub fn getScheduler(self: *Context) Scheduler {
     return .{ .context = self };
 }
 
+fn supports(self: *Context, description: Description) bool {
+    const opcode: linux.IORING_OP = switch (description) {
+        .accept_peer => .ACCEPT,
+        .recvmsg => .RECVMSG,
+        .sendmsg => .SENDMSG,
+        .shutdown => .SHUTDOWN,
+        .poll => .POLL_ADD,
+        .statx => .STATX,
+        .rename_at => .RENAMEAT,
+        .unlink_at => .UNLINKAT,
+        .sleep_until => .TIMEOUT,
+        else => return true,
+    };
+    if (self.opcode_probe) |*probe| {
+        const i = @backingInt(opcode);
+        return i < probe.ops_len and probe.ops[i].is_supported();
+    }
+    return true;
+}
+
 pub fn submit(self: *Context, request: *Request) void {
+    if (!self.supports(request.description)) return request.finish(.{ .err = error.OperationNotSupported });
     submitter.validate(request) catch |err| return request.finish(.{ .err = err });
     if (reactor_context == self) {
         if (self.closing.load(.acquire)) return request.finish(.{ .err = error.ContextClosed });
@@ -183,16 +237,38 @@ pub fn submit(self: *Context, request: *Request) void {
     self.wake();
 }
 
+/// Keep the reactor available to dispatch acknowledgements whose work may
+/// complete on a different scheduler, including during context shutdown.
+pub fn pinRetirement(self: *Context) error{ContextClosed}!void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    if (self.closing.load(.monotonic)) return error.ContextClosed;
+    _ = self.retirement_pins.fetchAdd(1, .release);
+}
+
+pub fn unpinRetirement(self: *Context) void {
+    std.debug.assert(self.isReactorThread());
+    _ = self.retirement_pins.fetchSub(1, .release);
+}
+
+pub fn postRetirement(self: *Context, task: *Task) void {
+    self.enqueueTask(task, true) catch unreachable;
+}
+
 fn submitTask(self: *Context, task: *Task) error{ContextClosed}!void {
+    return self.enqueueTask(task, false);
+}
+
+fn enqueueTask(self: *Context, task: *Task, retirement: bool) error{ContextClosed}!void {
     if (reactor_context == self) {
-        if (self.closing.load(.acquire)) return error.ContextClosed;
+        if (!retirement and self.closing.load(.acquire)) return error.ContextClosed;
         task.next = null;
         if (self.local_task_tail) |tail| tail.next = task else self.local_task_head = task;
         self.local_task_tail = task;
         return;
     }
     self.mutex.lock();
-    if (self.closing.load(.monotonic)) {
+    if (!retirement and self.closing.load(.monotonic)) {
         self.mutex.unlock();
         return error.ContextClosed;
     }
@@ -336,7 +412,8 @@ fn run(self: *Context) void {
         self.runTasks();
         // Reserve/rearm the wake poll BEFORE filling the SQ. Never block in
         // io_uring_enter without a wake poll, even if submission was partial.
-        if (!self.wake_armed and !closing) {
+        const pinned = self.retirement_pins.load(.acquire) != 0;
+        if (!self.wake_armed and (!closing or pinned)) {
             const sqe = self.ring.get_sqe() catch {
                 self.enter(0);
                 continue;
@@ -382,10 +459,13 @@ fn run(self: *Context) void {
             };
             self.issue(sqe, request);
         }
-        if (closing and self.active_count == 0 and !self.hasQueued()) break;
+        if (closing and self.active_count == 0 and !pinned and !self.hasQueued()) break;
         // SQ capacity limits each batch, not the number of in-flight operations.
         // Flush pending batches without waiting for blocking reads to complete.
-        self.enter(if (pending_cancels or self.hasQueued()) 0 else 1);
+        // A queued request's completion can cancel in-flight work on this
+        // thread after the scan. Local cancellation does not signal eventfd.
+        const needs_cancel_scan = !closing and self.cancel_dirty.load(.acquire);
+        self.enter(if (pending_cancels or needs_cancel_scan or self.hasQueued()) 0 else 1);
         const count = self.ring.copy_cqes(&cqes, 0) catch |err| switch (err) {
             error.SignalInterrupt, error.SystemResources, error.CompletionQueueOvercommitted => continue,
             else => std.debug.panic("zigexec: io_uring CQ failure: {s}", .{@errorName(err)}),
@@ -408,13 +488,30 @@ fn run(self: *Context) void {
             // late cancellation from hitting a newly allocated operation (ABA).
             if (cqe.user_data & 1 != 0) {
                 request.cancel_pending = false;
-                if (request.parked) self.finish(request, decode(request.description, request.scratch.res));
-            } else if (request.cancel_pending) {
+                if (request.parked) self.finish(request, decodeResult(request, request.scratch.res));
+                continue;
+            }
+            if (request.selection) |selection| {
+                if (cqe.flags & linux.IORING_CQE_F_BUFFER != 0) {
+                    const id: u16 = @truncate(cqe.flags >> linux.IORING_CQE_BUFFER_SHIFT);
+                    selection.on_buffer(request.context, id, @intCast(@max(cqe.res, 0)));
+                }
+                // The same address remains live until the CQE without MORE,
+                // even if an individual cancellation has already completed.
+                if (cqe.flags & linux.IORING_CQE_F_MORE != 0) continue;
+            }
+            if (request.cancel_pending) {
                 request.scratch = .{ .res = cqe.res };
                 request.parked = true;
             } else {
-                self.finish(request, decode(request.description, cqe.res));
+                self.finish(request, decodeResult(request, cqe.res));
             }
         }
     }
+}
+
+fn decodeResult(request: *Request, res: i32) @import("../../io/request.zig").Result {
+    if (request.selection != null and res == -@as(i32, @backingInt(linux.E.NOBUFS)))
+        return .{ .err = error.NoBuffers };
+    return decode(request.description, res);
 }

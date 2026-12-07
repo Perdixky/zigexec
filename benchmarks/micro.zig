@@ -120,7 +120,12 @@ fn poolFanOut(pool: *ex.ThreadPool, n: usize) !void {
 }
 
 /// One nop at a time: framework cost plus one io_uring_enter per operation.
-fn uringSerial(context: *ex.IoUring, n: usize) !void {
+fn uringNopSerial(context: *ex.IoUring, n: usize) !void {
+    var remaining = n;
+    _ = try context.getScheduler().scheduleNop().then(Countdown, .{&remaining}).repeatUntil().syncWait(.{});
+}
+
+fn uringScheduleSerial(context: *ex.IoUring, n: usize) !void {
     var remaining = n;
     _ = try context.getScheduler().schedule().then(Countdown, .{&remaining}).repeatUntil().syncWait(.{});
 }
@@ -160,7 +165,7 @@ fn Lanes(comptime stoppable: bool) type {
             fn launch(task: *ex.ScheduleTask) void {
                 const self: *Group = @fieldParentPtr("launch_task", task);
                 for (&self.lanes) |*lane| {
-                    const base = Io.Schedule{ .inner = .{ .context = self.context, .description = .nop } };
+                    const base = self.context.getScheduler().scheduleNop();
                     const loop = base.then(Countdown, .{&lane.remaining}).repeatUntil();
                     if (stoppable)
                         ex.connectInto(&lane.operation, loop.withStopToken(self.stop.token()), lane)
@@ -212,13 +217,12 @@ fn rawUringLanes(n: usize) !void {
     }
 }
 
-const Benchmark = struct {
-    name: []const u8,
-    ops: usize,
-};
+fn matches(name: []const u8, filter: ?[]const u8) bool {
+    return if (filter) |f| std.mem.indexOf(u8, name, f) != null else true;
+}
 
 fn measure(name: []const u8, filter: ?[]const u8, ops: usize, runs: usize, function: anytype, args: anytype) !void {
-    if (filter) |f| if (std.mem.indexOf(u8, name, f) == null) return;
+    if (!matches(name, filter)) return;
     // Warm up allocator paths, page faults, and worker threads.
     try @call(.auto, function, args ++ .{@max(ops / 10, 1)});
     var samples: [16]f64 = undefined;
@@ -243,19 +247,35 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try measure("when_all/3xjust", filter, 1_000_000, runs, whenAll3, .{});
     try measure("run_loop/schedule", filter, 5_000_000, runs, runLoopSchedule, .{});
 
-    const pool = try ex.ThreadPool.init(std.heap.page_allocator, 4);
-    defer pool.deinit();
-    try measure("thread_pool/round_trip", filter, 100_000, runs, poolRoundTrip, .{pool});
-    try measure("thread_pool/fan_out_8", filter, 800_000, runs, poolFanOut, .{pool});
-    const single = try ex.ThreadPool.init(std.heap.page_allocator, 1);
-    defer single.deinit();
-    try measure("thread_pool/fan_out_8_1worker", filter, 800_000, runs, poolFanOut, .{single});
+    const round_trip = "thread_pool/round_trip";
+    const fan_out = "thread_pool/fan_out_8";
+    const fan_out_single = "thread_pool/fan_out_8_1worker";
+    if (matches(round_trip, filter) or matches(fan_out, filter)) {
+        const pool = try ex.ThreadPool.init(std.heap.page_allocator, 4);
+        defer pool.deinit();
+        try measure(round_trip, filter, 100_000, runs, poolRoundTrip, .{pool});
+        try measure(fan_out, filter, 800_000, runs, poolFanOut, .{pool});
+    }
+    if (matches(fan_out_single, filter)) {
+        const single = try ex.ThreadPool.init(std.heap.page_allocator, 1);
+        defer single.deinit();
+        try measure(fan_out_single, filter, 800_000, runs, poolFanOut, .{single});
+    }
 
-    const context = try ex.IoUring.init(std.heap.page_allocator, .{});
-    defer context.deinit();
-    try measure("io_uring/nop_serial", filter, 1_000_000, runs, uringSerial, .{context});
-    try measure("io_uring/nop_256_lanes", filter, 5_120_000, runs, Lanes(false).run, .{context});
-    try measure("io_uring/nop_256_stoppable", filter, 5_120_000, runs, Lanes(true).run, .{context});
+    const schedule_serial = "io_uring/schedule_serial";
+    const nop_serial = "io_uring/nop_serial";
+    const nop_lanes = "io_uring/nop_256_lanes";
+    const nop_stoppable = "io_uring/nop_256_stoppable";
+    if (matches(schedule_serial, filter) or matches(nop_serial, filter) or
+        matches(nop_lanes, filter) or matches(nop_stoppable, filter))
+    {
+        const context = try ex.IoUring.init(std.heap.page_allocator, .{});
+        defer context.deinit();
+        try measure(schedule_serial, filter, 1_000_000, runs, uringScheduleSerial, .{context});
+        try measure(nop_serial, filter, 1_000_000, runs, uringNopSerial, .{context});
+        try measure(nop_lanes, filter, 5_120_000, runs, Lanes(false).run, .{context});
+        try measure(nop_stoppable, filter, 5_120_000, runs, Lanes(true).run, .{context});
+    }
     try measure("raw_uring/nop_256_lanes", filter, 5_120_000, runs, rawUringLanes, .{});
     std.mem.doNotOptimizeAway(sink);
 }

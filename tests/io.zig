@@ -102,3 +102,79 @@ test "sendAll handles empty buffers zero progress failure and stop between write
     try t.expectEqual(1, backend.calls);
     try t.expectEqual(3, backend.total);
 }
+
+const FragmentBackend = struct {
+    pub const Request = Backend.Request;
+    first_offset: u64,
+    source: []const u8,
+    written: [16]u8 = undefined,
+    processed: usize = 0,
+    calls: usize = 0,
+    stop: ?*ex.StopSource = null,
+
+    pub fn cancel(_: *@This(), request: *Request) void {
+        request.canceled = true;
+    }
+    pub fn submit(self: *@This(), request: *Request) void {
+        self.calls += 1;
+        if (request.canceled) return request.complete(request.context, .stopped);
+        const expected_offset = if (self.first_offset == ex.io.current_offset) self.first_offset else self.first_offset + self.processed;
+        const count = switch (request.description) {
+            .write => |a| value: {
+                std.debug.assert(a.offset == expected_offset);
+                const n = @min(2, a.buffer.len);
+                @memcpy(self.written[self.processed..][0..n], a.buffer[0..n]);
+                break :value n;
+            },
+            .read, .recv => value: {
+                const buf = switch (request.description) {
+                    .read => |a| blk: {
+                        std.debug.assert(a.offset == expected_offset);
+                        break :blk a.buffer;
+                    },
+                    .recv => |a| a.buffer,
+                    else => unreachable,
+                };
+                const n = @min(2, buf.len, self.source.len - self.processed);
+                @memcpy(buf[0..n], self.source[self.processed..][0..n]);
+                break :value n;
+            },
+            else => unreachable,
+        };
+        self.processed += count;
+        if (self.stop) |source| _ = source.requestStop();
+        request.complete(request.context, .{ .value = count });
+    }
+};
+
+test "exact transfers advance explicit positions and preserve current_offset across short completions" {
+    const Io = ex.io.For(*FragmentBackend);
+    for ([_]u64{ 7, ex.io.current_offset }) |position| {
+        var backend: FragmentBackend = .{ .first_offset = position, .source = "hello" };
+        var buf: [5]u8 = undefined;
+        const read: Io.ReadExact = Io.readExact(&backend, 0, &buf, position);
+        try t.expectEqual(5, (try read.syncWait(.{})).?[0]);
+        try t.expectEqualStrings("hello", &buf);
+        backend.processed = 0;
+        const write: Io.WriteAll = Io.writeAll(&backend, 0, &buf, position);
+        try t.expectEqual(5, (try write.syncWait(.{})).?[0]);
+        try t.expectEqualStrings("hello", backend.written[0..5]);
+        try t.expectEqual(6, backend.calls);
+    }
+}
+
+test "recvExact observes EOF and stop after a partial read; zero length and invalid positions do no I/O" {
+    var backend: FragmentBackend = .{ .first_offset = 0, .source = "abc" };
+    var buf: [4]u8 = @splat(0);
+    try t.expectEqual(0, (try ex.io.recvExact(&backend, 0, buf[0..0]).syncWait(.{})).?[0]);
+    try t.expectError(error.InvalidOffset, ex.io.writeAll(&backend, 0, "xy", std.math.maxInt(i64)).syncWait(.{}));
+    try t.expectEqual(0, backend.calls);
+    try t.expectError(error.UnexpectedEof, ex.io.recvExact(&backend, 0, &buf).syncWait(.{}));
+    try t.expectEqualStrings("abc", buf[0..3]);
+    var stop: ex.StopSource = .{};
+    defer stop.deinit();
+    backend = .{ .first_offset = 0, .source = "1234", .stop = &stop };
+    try t.expectEqual(null, try ex.io.recvExact(&backend, 0, &buf).withStopToken(stop.token()).syncWait(.{}));
+    try t.expectEqual(1, backend.calls);
+    try t.expectEqualStrings("12", buf[0..2]);
+}

@@ -19,6 +19,18 @@ pub fn For(comptime Context: type) type {
         pub fn send(context: Context, fd: i32, buffer: []const u8, flags: u32) Send {
             return io.send(context, fd, buffer, flags);
         }
+        pub const ReadExact = io.ReadExact(Context);
+        pub fn readExact(context: Context, fd: i32, buffer: []u8, offset: u64) ReadExact {
+            return io.readExact(context, fd, buffer, offset);
+        }
+        pub const WriteAll = io.WriteAll(Context);
+        pub fn writeAll(context: Context, fd: i32, buffer: []const u8, offset: u64) WriteAll {
+            return io.writeAll(context, fd, buffer, offset);
+        }
+        pub const RecvExact = io.RecvExact(Context);
+        pub fn recvExact(context: Context, fd: i32, buffer: []u8) RecvExact {
+            return io.recvExact(context, fd, buffer);
+        }
         pub const SendAll = io.SendAll(Context);
         pub fn sendAll(context: Context, fd: i32, buffer: []const u8, flags: u32) SendAll {
             return io.sendAll(context, fd, buffer, flags);

@@ -44,8 +44,8 @@ pub fn Sender(comptime ContextPointer: type, comptime kind: request.Kind) type {
                     switch (result) {
                         .value => |value| {
                             self.output = switch (kind) {
-                                .read, .write, .recv, .send => .{value},
-                                .open_at, .accept => .{@as(request.Handle, @intCast(value))},
+                                .read, .write, .recv, .send, .recvmsg, .sendmsg, .poll => .{value},
+                                .open_at, .accept, .accept_peer => .{@as(request.Handle, @intCast(value))},
                                 else => .{},
                             };
                             receiver.setValue(&self.output);

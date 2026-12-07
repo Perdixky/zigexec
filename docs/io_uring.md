@@ -17,6 +17,10 @@ liburing and uses Zig's low-level `std.os.linux.IoUring` directly.
 `close`, `fsync`, `accept`, `connect`, and `sleepFor`. These senders
 depend on the context protocol rather than io_uring itself.
 
+`context.getScheduler().schedule()` queues a reactor task. Use
+`context.getScheduler().scheduleNop()` to submit an explicit kernel NOP and
+wait for its completion.
+
 The entry count must be a power of two of at least 2 and is subject to kernel
 limits. Initialization requires `IORING_FEAT_SINGLE_MMAP` (required by Zig's
 wrapper), `IORING_FEAT_NODROP`, and `IORING_ASYNC_CANCEL_ANY` (Linux 5.19+),
@@ -123,6 +127,8 @@ completion, but does not join the worker. Queued requests complete as stopped;
 in-flight requests, cancellable or not, are cancelled by one
 `ASYNC_CANCEL_ANY | ASYNC_CANCEL_ALL` submission. Nothing is submitted after
 shutdown is observed, so that single cancellation reaches every request.
+Scheduler tasks accepted before shutdown still run on the reactor and honor
+their receiver's stop token.
 
 `deinit()` calls shutdown, joins the worker, destroys the ring, and closes
 eventfd. It must not run on the reactor thread. The context must outlive every
@@ -130,7 +136,7 @@ concurrent submit, cancel, or shutdown call. Kernel work that cannot be
 interrupted may extend shutdown indefinitely; no fixed cancellation latency is
 promised.
 
-New requests after shutdown receive `error.ContextClosed`. Ordinary operation
+New requests and scheduler tasks after shutdown receive `error.ContextClosed`. Ordinary operation
 failures use the sender error channel. Interrupted `io_uring_enter` calls and
 temporary resource pressure are retried. Irrecoverable ring infrastructure
 damage panics rather than pretending completion and releasing memory the kernel
@@ -162,3 +168,25 @@ or per-client stop source. The completion protocol permits immediate operation r
 generic execution counts. `--once` drains its one client. Accept failure shuts down
 the context and drains actual I/O completions. Tests include allocation-failure
 fd cleanup, accept-failure drain, and 32 simultaneous clients plus an idle client.
+
+## Receiving a TCP byte stream as a sequence sender
+
+`IoUring.RecvSequence{ .pool = pool, .fd = socket }` offers items of type
+`Just(.{[]const u8})`. Call `subscribeInto(&subscription, receiver)` and start
+the subscription once. The backend moves it to the reactor. Keep its address stable and keep the
+socket and registered `ProvidedBufferPool` alive through terminal completion.
+Each slice contains the bytes from one receive and can cross application message boundaries.
+
+The receiver implements `setNext(item)` and returns a sender. Its empty value
+completion permits the next item. Its stopped completion requests early termination.
+The echo receiver composes the item with `sendAll`. On a write error it saves
+the error, ends iteration with stopped, and reports the error to its caller.
+The subscription returns a buffer only after the next sender completes and its
+cleanup finishes. The kernel can continue receiving during that time. The
+subscription queues those buffers in order and drains pending items after EOF.
+
+Subscriptions accept stop tokens. When a next sender completes or cleans up
+on another scheduler, the backend hands buffer retirement back to the reactor.
+Run `zig build test-echo-multishot` or
+start the [echo example](../examples/provided_echo.zig) with
+`zig build run-echo -Doptimize=ReleaseFast -- 9000 --multishot --entries 256`.

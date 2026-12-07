@@ -3,6 +3,9 @@ const linux = std.os.linux;
 const Request = @import("request.zig");
 
 pub fn validate(request: *const Request) !void {
+    if (request.selection != null and
+        (request.description != .recv or request.description.recv.buffer.len != 0))
+        return error.InvalidBufferSelection;
     const length = switch (request.description) {
         .read => |args| args.buffer.len,
         .write => |args| args.buffer.len,
@@ -18,17 +21,33 @@ pub fn prepare(sqe: *linux.io_uring_sqe, request: *Request) void {
         .nop => sqe.prep_nop(),
         .read => |args| sqe.prep_read(args.fd, args.buffer, args.offset),
         .write => |args| sqe.prep_write(args.fd, args.buffer, args.offset),
-        .recv => |args| sqe.prep_recv(args.fd, args.buffer, args.flags),
+        .recv => |args| {
+            if (request.selection) |selection| {
+                sqe.prep_rw(.RECV, args.fd, 0, 0, 0);
+                sqe.rw_flags = args.flags;
+                sqe.flags |= linux.IOSQE_BUFFER_SELECT;
+                sqe.buf_index = selection.group;
+                if (selection.multishot) sqe.ioprio |= linux.IORING_RECV_MULTISHOT;
+            } else sqe.prep_recv(args.fd, args.buffer, args.flags);
+        },
         // MSG_NOSIGNAL makes broken peers report errors without killing the process.
         .send => |args| sqe.prep_send(args.fd, args.buffer, args.flags | linux.MSG.NOSIGNAL),
         .open_at => |args| sqe.prep_openat(args.dir, args.path.ptr, @bitCast(args.flags), args.mode),
         .close => |fd| sqe.prep_close(fd),
         .fsync => |fd| sqe.prep_fsync(fd, 0),
         .accept => |args| sqe.prep_accept(args.fd, null, null, args.flags),
+        .accept_peer => |a| sqe.prep_accept(a.fd, a.address, a.length, a.flags),
+        .recvmsg => |a| sqe.prep_recvmsg(a.fd, a.msg, 0),
+        .sendmsg => |a| sqe.prep_sendmsg(a.fd, a.msg, linux.MSG.NOSIGNAL),
+        .shutdown => |a| sqe.prep_shutdown(a.fd, a.how),
+        .poll => |a| sqe.prep_poll_add(a.fd, a.events),
+        .statx => |a| sqe.prep_statx(a.dir, a.path.ptr, a.flags, @bitCast(a.mask), a.output),
+        .rename_at => |a| sqe.prep_renameat(a.from_dir, a.from.ptr, a.to_dir, a.to.ptr, a.flags),
+        .unlink_at => |a| sqe.prep_unlinkat(a.dir, a.path.ptr, a.flags),
         .connect => |args| sqe.prep_connect(args.fd, args.address, args.length),
-        .sleep => |ns| {
+        .sleep, .sleep_until => |ns| {
             request.scratch = .{ .timeout = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) } };
-            sqe.prep_timeout(&request.scratch.timeout, 0, 0);
+            sqe.prep_timeout(&request.scratch.timeout, 0, if (request.description == .sleep_until) linux.IORING_TIMEOUT_ABS else 0);
         },
     }
     // Low bit is reserved for the cancellation CQE referring to the same request.

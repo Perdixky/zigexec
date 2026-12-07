@@ -8,6 +8,8 @@
 
 `ex.io` 提供 `readSome/writeSome/recv/send/openAt/close/fsync/accept/connect/sleepFor`；这些 sender 依赖 context 协议，不直接依赖 io_uring。
 
+`context.getScheduler().schedule()` 将任务排入 reactor 队列。需要提交内核 NOP 并等待完成时，调用 `context.getScheduler().scheduleNop()`。
+
 context 大小必须为 2 或更大的 2 的幂，受内核 ring 大小限制。初始化要求 `IORING_FEAT_SINGLE_MMAP`（Zig wrapper 要求）、`IORING_FEAT_NODROP` 与 `IORING_ASYNC_CANCEL_ANY`（Linux 5.19+，启动时探测），缺失时返回 `error.SystemOutdated`；应使用支持所需 opcode 的现代 Linux。
 
 默认以 `SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN`（Linux 6.1+）创建 ring：内核把完成相关的 task work 攒到 reactor 带 `GETEVENTS` 进入 ring 时再执行，而不是打断它；每次 `io_uring_enter` 都带 `GETEVENTS`。内核拒绝这些 flag 时回退为不带 flag 的 ring；`.defer_taskrun = false` 可显式关闭。部署时还须允许 io_uring 系统调用；权限/内核不支持会作为初始化错误返回，不隐式切换到阻塞 I/O。
@@ -59,6 +61,8 @@ eventfd 的 poll 始终优先保留/重建，避免 ring 满时失去跨线程�
 
 `shutdown()` 可从任意线程调用，包含 reactor 回调：关闭新提交，取消队列中和在途请求，并等待实际完成。此方法自身不 join。队列中的请求以 stopped 完成；在途请求（无论是否 cancellable）由一次 `ASYNC_CANCEL_ANY | ASYNC_CANCEL_ALL` 提交取消。观察到 shutdown 后不再提交新请求，因此这一次取消即可覆盖全部请求。
 
+关闭前已接受的调度任务仍由 reactor 执行，并检查各自 receiver 的 stop token。关闭后提交的请求或调度任务返回 `error.ContextClosed`。
+
 `deinit()` 调用 shutdown、join worker、销毁 ring 并关闭 eventfd。不可从 reactor 自身调用；context 必须活到其他线程上的 submit/cancel/shutdown 调用返回。内核不可中断的工作可能延长关闭时间，不能承诺固定的取消延迟。
 
 关闭后的新请求为 `error.ContextClosed`。无效 fd 等常规操作失败走 sender 的 error 通道。`io_uring_enter` 的中断/暂时资源压力会重试；无法恢复的 ring 基础设施损坏会 panic，而不是虚构完成后释放仍被内核使用的 buffer。
@@ -81,3 +85,22 @@ completion 摘链并关闭 fd、释放内存。此单线程示例不用 spawn、
 每连接 stop source；完成通知允许回收 operation，不再维护通用执行计数。
 `--once` 接入一条后等待它退出。accept 失败通过 context shutdown 取消在途 I/O，
 收齐真实完成后退出。测试包含分配失败 fd 清理、accept 失败排空，以及 32 并发加空闲连接。
+
+## 通过 sequence sender 接收 TCP 字节流
+
+`IoUring.RecvSequence{ .pool = pool, .fd = socket }` 发布类型为
+`Just(.{[]const u8})` 的 item。调用 `subscribeInto(&subscription, receiver)`
+后，启动一次 `subscription.start()`。后端会将订阅调度到 reactor。subscription 的地址须稳定到
+最终完成，socket 和已注册的 `ProvidedBufferPool` 也须存活到该时刻。每次交付的
+slice 对应一次 recv 的字节，可以跨应用层消息边界。
+
+receiver 的 `setNext(item)` 构造并返回一个 sender。它以空值成功完成时准许交付
+下一项，以 stopped 完成时请求提前结束订阅。echo 将 `item` 接到 `sendAll`，
+先保存写错误，再用 stopped 结束迭代，最终向 echo 的调用者报告该错误。
+订阅等当前项的 sender 完成且清理结束才归还缓冲区。内核可在此期间继续产生 CQE，
+后续缓冲区按 FIFO 排队。收到 EOF 后仍会交付已排队的数据。
+
+订阅支持 stop token。next sender 可在其他调度器完成和清理，后端将缓冲归还
+动作送回所属 reactor。测试命令为 `zig build test-echo-multishot`。可使用
+`zig build run-echo -Doptimize=ReleaseFast -- 9000 --multishot --entries 256`
+运行示例。[echo 的订阅者](../examples/provided_echo.zig)

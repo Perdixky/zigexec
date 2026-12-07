@@ -29,3 +29,9 @@ pub const Schedule = types.Schedule;
 
 pub const sendAll = @import("operations/send_all.zig").sendAll;
 pub const SendAll = types.SendAll;
+pub const readExact = @import("operations/transfer.zig").readExact;
+pub const ReadExact = types.ReadExact;
+pub const writeAll = @import("operations/transfer.zig").writeAll;
+pub const WriteAll = types.WriteAll;
+pub const recvExact = @import("operations/transfer.zig").recvExact;
+pub const RecvExact = types.RecvExact;

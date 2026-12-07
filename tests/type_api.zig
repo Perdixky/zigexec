@@ -176,7 +176,7 @@ test "I/O named types match every constructor without running I/O" {
     try t.expectEqual(Io.SleepFor, M.ReturnOf(ex.io.sleepFor, .{ *ex.IoUring, u64 }));
     try t.expectEqual(Io.Accept, M.ReturnOf(ex.io.accept, .{ *ex.IoUring, i32, u32 }));
     try t.expectEqual(Io.Connect, M.ReturnOf(ex.io.connect, .{ *ex.IoUring, i32, *const std.posix.sockaddr, std.posix.socklen_t }));
-    try t.expectEqual(Io.Schedule, ex.Schedule(ex.IoUring.Scheduler));
+    try t.expectEqual(Io.Schedule, M.ReturnOf(ex.IoUring.Scheduler.scheduleNop, .{ex.IoUring.Scheduler}));
 }
 
 test "meta helpers describe operations and do not execute factories" {

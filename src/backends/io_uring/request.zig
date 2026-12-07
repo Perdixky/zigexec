@@ -3,6 +3,8 @@ const io = @import("../../io/request.zig");
 const Request = @This();
 
 description: io.Description,
+/// Optional Linux buffer selection for a recv with an empty caller buffer.
+selection: ?*const BufferSelection = null,
 context: *anyopaque,
 complete: *const fn (*anyopaque, io.Result) void,
 /// Set by the submitter when a stop callback may call cancel(). Only such
@@ -32,3 +34,14 @@ pub fn finish(self: *Request, result: io.Result) void {
     const context = self.context;
     complete(context, result);
 }
+
+/// The group must outlive the receive. Each selected ID is transferred once,
+/// including a zero-length selection. on_buffer runs on the reactor before
+/// the terminal completion, and may submit work or request cancellation.
+/// Use a non-incremental group without bundling: each CQE transfers one whole buffer.
+/// Only finish releases the Request. The consumer returns IDs to its group.
+pub const BufferSelection = struct {
+    group: u16,
+    multishot: bool,
+    on_buffer: *const fn (*anyopaque, u16, usize) void,
+};

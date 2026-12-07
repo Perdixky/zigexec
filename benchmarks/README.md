@@ -12,11 +12,14 @@
 
 TCP echo 的服务端 CPU 未饱和，主要成本在内核 loopback 与客户端，难以区分库的差异。
 `benchmarks/micro.zig` 不经过网络协议栈，直接测量 sync_wait、repeat、whenAll、
-RunLoop/ThreadPool 调度以及 io_uring nop 循环（附手写 io_uring 精简实现对照）：
+RunLoop/ThreadPool 调度、io_uring reactor 队列调度（`io_uring/schedule_serial`）以及
+内核 NOP 循环（含 `io_uring/nop_serial` 和手写 io_uring 对照实现）。
+按名称筛选 CPU 项时无需创建 io_uring：
 
 ```sh
 zig build bench -Doptimize=ReleaseFast -Dcpu=native            # 全部
 zig build bench -Doptimize=ReleaseFast -Dcpu=native -- io_uring # 按名称过滤
+zig build bench -Doptimize=ReleaseFast -Dcpu=native -- repeat_until/inline
 ```
 
 每行为 7 次运行的中位数（ns/op）；[本机完整结果](results/2026-09-23-micro.md)

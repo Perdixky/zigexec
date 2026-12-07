@@ -110,7 +110,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(echo_example);
     const run_echo = b.addRunArtifact(echo_example);
     run_echo.addPassthruArgs();
-    b.step("run-echo", "Run the io_uring TCP echo server ([port] [--once])").dependOn(&run_echo.step);
+    b.step("run-echo", "Run the io_uring TCP echo server (pass --help for options)").dependOn(&run_echo.step);
     const micro = b.addExecutable(.{
         .name = "zigexec-micro",
         .root_module = b.createModule(.{
@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
     const install_micro = b.addInstallArtifact(micro, .{});
     const run_micro = b.addRunArtifact(micro);
     run_micro.addPassthruArgs();
-    const bench = b.step("bench", "Run CPU-bound microbenchmarks (use -Doptimize=ReleaseFast)");
+    const bench = b.step("bench", "Run CPU and io_uring microbenchmarks (use -Doptimize=ReleaseFast)");
     bench.dependOn(&install_micro.step);
     bench.dependOn(&run_micro.step);
     const echo_test = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
@@ -140,6 +140,23 @@ pub fn build(b: *std.Build) void {
     const test_echo = b.step("test-echo", "Test the TCP echo example on loopback (requires Python 3)");
     test_echo.dependOn(&echo_test.step);
     test_echo.dependOn(&run_echo_unit.step);
+    const test_provided = b.step("test-echo-multishot", "Test provided-buffer echo and buffer exhaustion on Linux 6.0+");
+    const sequence_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/recv_sequence.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zigexec", .module = mod }},
+        }),
+    });
+    enableNewElfLinker(sequence_tests);
+    test_provided.dependOn(&b.addRunArtifact(sequence_tests).step);
+    for ([_][]const u8{ "--provided-single", "--multishot" }) |mode| {
+        const run_provided = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
+        run_provided.addArtifactArg(echo_example);
+        run_provided.addArg(mode);
+        test_provided.dependOn(&run_provided.step);
+    }
 
     for ([_]*std.Build.Step.Compile{ tests, io_tests, example, io_example, echo_example, micro, echo_unit }) |artifact| {
         enableNewElfLinker(artifact);

@@ -37,3 +37,15 @@ pub fn Schedule(comptime Context: type) type {
 pub fn SendAll(comptime Context: type) type {
     return @import("../root.zig").Sender(@import("operations/send_all.zig").SendAll(Context));
 }
+
+pub fn ReadExact(comptime Context: type) type {
+    return fluent.Sender(@import("operations/transfer.zig").Transfer(Context, .read));
+}
+
+pub fn WriteAll(comptime Context: type) type {
+    return fluent.Sender(@import("operations/transfer.zig").Transfer(Context, .write));
+}
+
+pub fn RecvExact(comptime Context: type) type {
+    return fluent.Sender(@import("operations/transfer.zig").Transfer(Context, .recv));
+}
