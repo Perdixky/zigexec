@@ -99,6 +99,10 @@ pub fn Sender(comptime Impl: type) type {
         pub fn split(self: Self, allocator: @import("std").mem.Allocator) !ex.Shared(Self) {
             return ex.split(allocator, self);
         }
+
+        pub fn splitWithScheduler(self: Self, allocator: @import("std").mem.Allocator, scheduler: ex.StartScheduler) !ex.Shared(Self) {
+            return ex.splitWithScheduler(allocator, self, scheduler);
+        }
         pub fn associate(self: Self, token: anytype) ex.Associated(Self, @TypeOf(token)) {
             return ex.associate(self, token);
         }

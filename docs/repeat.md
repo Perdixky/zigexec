@@ -73,8 +73,10 @@ including queued iterations. Terminal results forward directly after cleanup.
 
 A round that completes before its `start()` returns is consumed by the
 `execute` call that started it, so an inline chain pays no per-round hop.
-`ex.repeatInlineRounds` (default 16) bounds how many such rounds share one
-frame before the loop resubmits; the trampoline's own limits still cap nesting.
+`ex.setRepeatInlineRounds(n)` adjusts the process-wide budget (default 16),
+and `ex.getRepeatInlineRounds()` reads it. Each trampoline frame reads the
+budget once and runs at least one round. The trampoline's own limits still
+cap nesting.
 A round that suspends completes later and owns its own cleanup and submission.
 
 There is no iteration `Scope`, resource registry, or execution reference count

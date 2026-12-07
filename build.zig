@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
     b.step("test", "Run the sender/receiver tests").dependOn(&run_tests.step);
 
     const error_tests = b.step("test-errors", "Verify compile-time API diagnostics");
+    const let_value_operand_error = "zigexec.letValue: expected a sender factory type, a sender value, or an upstream() subchain (sender values require Values, Operation(R), and connectInto)";
     const diagnostic_cases = .{
         .{ "when_any_empty", "zigexec.whenAny: requires at least one sender" },
         .{ "when_any_container", "zigexec.whenAny: expected a tuple or named struct of senders" },
@@ -38,7 +39,8 @@ pub fn build(b: *std.Build) void {
         .{ "capture_unknown", "has no field typo" },
         .{ "capture_count", "positional state must supply every field; use a named initializer for defaults" },
         .{ "not_sender", "must return a sender or !sender (Values, Operation(R), connectInto); got i64" },
-        .{ "not_body", "zigexec.letValue: expected a sender factory type, a sender value, or an upstream() subchain" },
+        .{ "not_body", let_value_operand_error },
+        .{ "legacy_sender_operand", let_value_operand_error },
         .{ "sender_captures", "zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks" },
         .{ "expression_captures", "zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks" },
         .{ "sender_invalid_args", "zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks" },

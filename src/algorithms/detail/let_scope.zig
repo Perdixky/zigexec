@@ -5,20 +5,12 @@ const traits = @import("../../detail/completion_traits.zig");
 const std = @import("std");
 const c = @import("../../execution/protocol.zig");
 
-fn isExpression(comptime Body: type) bool {
+pub fn isExpression(comptime Body: type) bool {
     return @typeInfo(Body) == .@"struct" and @hasDecl(Body, "__zigexec_expression");
-}
-fn NextSender(comptime Body: type, comptime Input: type) type {
-    if (isExpression(Body)) return Body.Bound(Input);
-    if (@typeInfo(Body) == .@"struct" and @hasDecl(Body, "Values") and @hasDecl(Body, "Operation") and @hasDecl(Body, "connectInto")) {
-        @import("../../detail/diagnostics.zig").requireSender(Body, Body, "letValue");
-        return Body;
-    }
-    @compileError("zigexec.letValue: expected a sender or upstream() subchain");
 }
 
 pub fn Scope(comptime S: type, comptime Body: type) type {
-    const Next = NextSender(Body, S.Values);
+    const Next = if (isExpression(Body)) Body.Bound(S.Values) else Body;
     return struct {
         sender: S,
         body: Body,

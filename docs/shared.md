@@ -15,6 +15,12 @@ defer another_owner.deinit();
 const view = shared.sender();
 ```
 
+For an upstream such as `SimpleCountingScope.join()` that reads its start
+scheduler during connection, call
+`work.splitWithScheduler(allocator, ex.StartScheduler.init(&scheduler))`.
+Keep the scheduler and its backing resources alive through final upstream
+cleanup. Subscribers have their own environments.
+
 ## Owners and views
 
 An owner is an explicitly owning reference. Ordinary Zig assignment has no copy
@@ -48,13 +54,13 @@ directly. Active subscribers are normally notified on the upstream completion
 thread; late ones may complete on their starting thread. Use `continuesOn` to
 choose an explicit downstream location.
 
-The shared upstream owns a root `Connection` and releases its ownership
-reference after notifying all subscribers, as its final completion action. Its result is cached, then
-copied into each subscription operation. Downstream nodes borrow that
-subscription-local result and do not depend on the owner remaining alive.
-Pointers and slices are still shallow copies; external resources remain
-caller-managed. This is an intentional Zig API choice rather than stdexec's
-common const-reference shared-completion form.
+The shared upstream owns a root connection. The last reference runs upstream
+cleanup before freeing the shared state. Ordinary values are copied into each
+subscription. For I/O transfer slots, a successful subscription holds a
+reference to the upstream until subscription cleanup. When managing such an
+operation directly, call `cleanupOperation` after consuming the result. The
+shared resource can be taken once. Ordinary pointers and slices still refer
+to their original storage, whose lifetime remains with the caller.
 
 ## Cancellation policy
 

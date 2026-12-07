@@ -1,23 +1,23 @@
 //! Uniform continuation dispatch. Factory identity is a comptime type; sender
 //! and expression operands retain their runtime captures without type erasure.
 const Let = @import("detail/let.zig").Let;
-const Scope = @import("detail/let_scope.zig").Scope;
+const scope = @import("detail/let_scope.zig");
 const initCallback = @import("../callbacks/init.zig").init;
+const isSender = @import("../detail/diagnostics.zig").isSender;
 
 pub const Kind = enum { factory, body };
 pub fn kind(comptime T: type) Kind {
+    if (scope.isExpression(T) or isSender(T)) return .body;
     if (@typeInfo(T) == .@"struct") {
-        if (@hasDecl(T, "__zigexec_expression") or
-            (@hasDecl(T, "Values") and @hasDecl(T, "Operation") and (@hasDecl(T, "connectInto") or @hasDecl(T, "connect")))) return .body;
         if (@hasDecl(T, "call") or @hasDecl(T, "callTuple")) return .factory;
     }
-    @compileError("zigexec.letValue: expected a sender factory type, a sender value, or an upstream() subchain");
+    @compileError("zigexec.letValue: expected a sender factory type, a sender value, or an upstream() subchain (sender values require Values, Operation(R), and connectInto)");
 }
 
 pub fn LetValue(comptime S: type, comptime Target: type) type {
     return switch (kind(Target)) {
         .factory => Let(S, Target, .value),
-        .body => Scope(S, Target),
+        .body => scope.Scope(S, Target),
     };
 }
 

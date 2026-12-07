@@ -12,13 +12,18 @@ defer another_owner.deinit();
 const view = shared.sender();
 ```
 
+如果上游在连接时读取 start scheduler（例如 `SimpleCountingScope.join()`），使用
+`work.splitWithScheduler(allocator, ex.StartScheduler.init(&scheduler))`。
+scheduler 及其底层资源须保持有效，直到共享上游的最终 cleanup 完成。
+各订阅方仍使用自己的环境。
+
 ## Owner 与 view
 
 owner 是一个显式拥有引用的句柄。Zig 普通赋值没有复制构造/析构，不能把浅复制的两个 owner 分别 `deinit`；额外所有权必须使用 `clone()`。不同有效 owner 可在不同线程释放，但同一个 owner 的使用与销毁由调用方同步。
 
 `.sender()` 只生成不拥有资源的 view，适合多次放入组合图。至少一个 owner 必须活到该 view 的 operation 开始启动；每个开始的订阅随后取得自己的引用。不启动的 operation 不持有引用，因此无需额外析构 API。
 
-首次启动还取得单独的上游引用，保证上游操作与通知循环存在期间共享状态不被销毁。这允许：
+首次启动还取得单独的上游引用。上游发布结果后把状态的生命周期交给已开始的订阅和仍存活的 owner。这允许：
 
 - 订阅启动后，提前释放所有显式 owner。
 - 一个根 receiver 在 completion 时销毁自身 connection。
@@ -33,7 +38,7 @@ owner 是一个显式拥有引用的句柄。Zig 普通赋值没有复制构造/
 
 上游完成后，锁内发布唯一缓存，锁外通知所有订阅；后来启动的订阅直接读取缓存。value、error、stopped 都会缓存。活动订阅通常在上游完成线程收到通知，后来的订阅可以在其启动线程收到缓存；使用 `continuesOn` 显式指定下游位置。
 
-共享上游持有自己的根 Connection，通知所有订阅后，作为完成接收函数的最后一步释放上游引用。结果保存到共享缓存，再复制到每个订阅 operation；后续节点借用订阅的结果，不依赖 shared owner 继续存活。指针/slice 仍引用原对象，不会深拷贝，也没有自动调用 `deinit` 的 RAII 行为。外部资源的生命周期仍由调用方管理。与 C++ stdexec 常用的 const-reference 共享完成形式相比，这是明确的 Zig API 取舍。
+共享上游持有自己的根 Connection。最后一个引用释放时先运行上游 cleanup，再释放共享状态。普通结果按值复制到各订阅。I/O 交接槽仍由上游 operation 持有，成功订阅会保留引用，直到该订阅的 cleanup 完成。手动管理此类订阅时，须在消费结果后调用 `cleanupOperation`。从同一个共享结果只能取走一次资源。普通指针和 slice 仍指向原对象，由调用方管理生命周期。
 
 ## 取消策略
 

@@ -47,6 +47,42 @@ test "split allocation failure is reported" {
     try testing.expectError(error.OutOfMemory, ex.just(.{}).split(testing.failing_allocator));
 }
 
+test "split supplies its own start scheduler to an upstream scope join" {
+    const pool = try ex.ThreadPool.init(testing.allocator, 1);
+    defer pool.deinit();
+    const scheduler = pool.getScheduler();
+    const start_scheduler = ex.StartScheduler.init(&scheduler);
+
+    var empty: ex.SimpleCountingScope = .{};
+    defer empty.deinit();
+    var empty_join = try ex.splitWithScheduler(testing.allocator, empty.join(), start_scheduler);
+    defer empty_join.deinit();
+    try testing.expect((try empty_join.sender().syncWait(.{})) != null);
+
+    var scope: ex.SimpleCountingScope = .{};
+    defer scope.deinit();
+    var association = scope.getToken().tryAssociate();
+    const Current = struct {
+        pub fn call(_: @This()) std.Thread.Id {
+            return std.Thread.getCurrentId();
+        }
+    };
+    const Release = struct {
+        association: *@TypeOf(association),
+        pub fn call(self: @This()) void {
+            self.association.deinit();
+        }
+    };
+    const worker = (try ex.schedule(scheduler).then(Current, .{}).syncWait(.{})).?[0];
+    var shared = try scope.join().then(Current, .{}).splitWithScheduler(testing.allocator, start_scheduler);
+    defer shared.deinit();
+
+    // The first branch starts the join while the association is active.
+    const joined = ex.whenAll(.{ shared.sender(), ex.just(.{}).then(Release, .{&association}) });
+    try testing.expectEqual(worker, (try joined.syncWait(.{})).?[0]);
+    try testing.expectEqual(worker, (try shared.sender().syncWait(.{})).?[0]);
+}
+
 test "concurrent subscribers share exactly one asynchronous upstream" {
     const pool = try ex.ThreadPool.init(testing.allocator, 4);
     defer pool.deinit();

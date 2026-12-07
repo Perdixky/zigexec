@@ -10,7 +10,15 @@ const Trampoline = @import("../schedulers/trampoline.zig").TrampolineScheduler;
 /// always entered through the trampoline; this only bounds how many may nest
 /// inside a single `execute` call, so the C stack stays flat however many
 /// iterations a chain performs. Tunable for workloads that prefer fewer hops.
-pub var inline_rounds: usize = 16;
+var inline_rounds: std.atomic.Value(usize) = .init(16);
+
+pub fn getInlineRounds() usize {
+    return inline_rounds.load(.monotonic);
+}
+
+pub fn setInlineRounds(rounds: usize) void {
+    inline_rounds.store(rounds, .monotonic);
+}
 
 /// Like stdexec repeat_until: start each round, clean the child up on
 /// completion, then reconnect/start another round or forward the terminal
@@ -81,7 +89,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                     // How many rounds this frame may run before resubmitting.
                     // Clamped to at least one so a zero budget still makes
                     // progress rather than spinning through the trampoline.
-                    var budget = @max(inline_rounds, 1);
+                    var budget = @max(getInlineRounds(), 1);
                     while (true) {
                         // Stop is observed before every round, including the
                         // first, whose child was connected eagerly and still

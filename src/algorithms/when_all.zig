@@ -66,16 +66,7 @@ pub fn WhenAll(comptime Senders: type) type {
                 started: StartGuard = .{},
                 const Op = @This();
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    var children: ChildPointers() = undefined;
-                    inline for (&self.children, 0..) |*child, i| children[i] = child;
-                    c.cleanupOperations(children, continuation);
-                }
-                fn ChildPointers() type {
-                    const Children = @FieldType(Op, "children");
-                    const child_types = @typeInfo(Children).@"struct".field_types;
-                    var pointers: [child_types.len]type = undefined;
-                    for (child_types, 0..) |ChildOp, i| pointers[i] = *ChildOp;
-                    return @Tuple(&pointers);
+                    @import("../execution/cleanup.zig").cleanupOperationTuple(&self.children, continuation);
                 }
                 pub fn start(self: *Op) void {
                     self.started.begin();

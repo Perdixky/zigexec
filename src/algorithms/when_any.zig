@@ -2,6 +2,7 @@
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const std = @import("std");
 const ex = @import("../root.zig");
+const hasBorrowedResult = @import("../execution/borrowed_io_result.zig").contains;
 const retainUnlessDone = @import("../detail/lifetime.zig").retainUnlessDone;
 
 fn validate(comptime Senders: type) void {
@@ -35,6 +36,10 @@ pub fn WhenAny(comptime Senders: type) type {
     const fields = @typeInfo(Senders).@"struct";
     const count = fields.field_types.len;
     const Result = ResultUnion(Senders);
+    const has_resources = blk: {
+        for (fields.field_types) |S| if (hasBorrowedResult(S.Values)) break :blk true;
+        break :blk false;
+    };
     return struct {
         senders: Senders,
         pub const Values = @Tuple(&.{Result});
@@ -54,18 +59,13 @@ pub fn WhenAny(comptime Senders: type) type {
                 winner: std.atomic.Value(usize) = .init(count),
                 result: ex.Completion(Values) = undefined,
                 started: StartGuard = .{},
+                cleaned: if (has_resources) [count]bool else void = if (has_resources) @splat(false) else {},
                 const Op = @This();
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    var children: ChildPointers() = undefined;
-                    inline for (&self.children, 0..) |*child, i| children[i] = child;
-                    ex.cleanupOperations(children, continuation);
-                }
-                fn ChildPointers() type {
-                    const Children = @FieldType(Op, "children");
-                    const child_types = @typeInfo(Children).@"struct".field_types;
-                    var pointers: [child_types.len]type = undefined;
-                    for (child_types, 0..) |ChildOp, i| pointers[i] = *ChildOp;
-                    return @Tuple(&pointers);
+                    if (has_resources)
+                        self.cleanupAt(0, false, continuation)
+                    else
+                        @import("../execution/cleanup.zig").cleanupOperationTuple(&self.children, continuation);
                 }
                 pub fn start(self: *Op) void {
                     self.started.begin();
@@ -110,6 +110,7 @@ pub fn WhenAny(comptime Senders: type) type {
                 fn cancel(ctx: *anyopaque) void {
                     const self: *Op = @ptrCast(@alignCast(ctx));
                     if (!retainUnlessDone(&self.remaining)) return;
+                    if (self.claim(count + 1)) self.result = .stopped;
                     _ = self.stop.requestStop();
                     self.finishOne();
                 }
@@ -117,8 +118,32 @@ pub fn WhenAny(comptime Senders: type) type {
                     if (self.remaining.fetchSub(1, .acq_rel) != 1) return;
                     self.parent_stop.deinit();
                     self.stop.deinit();
-                    const receiver = self.receiver;
-                    receiver.complete(&self.result);
+                    if (has_resources) {
+                        return self.cleanupAt(0, true, Publish{ .op = self });
+                    }
+                    self.receiver.complete(&self.result);
+                }
+
+                const Publish = struct {
+                    op: *Op,
+                    pub fn run(self: @This()) void {
+                        self.op.receiver.complete(&self.op.result);
+                    }
+                };
+
+                fn cleanupAt(self: *Op, comptime i: usize, comptime losing_only: bool, continuation: anytype) void {
+                    if (i == count) return continuation.run();
+                    const eligible = !losing_only or (hasBorrowedResult(fields.field_types[i].Values) and self.winner.load(.acquire) != i);
+                    if (!eligible or self.cleaned[i]) return self.cleanupAt(i + 1, losing_only, continuation);
+                    self.cleaned[i] = true;
+                    const Continue = struct {
+                        op: *Op,
+                        after: @TypeOf(continuation),
+                        pub fn run(next: @This()) void {
+                            next.op.cleanupAt(i + 1, losing_only, next.after);
+                        }
+                    };
+                    ex.cleanupOperation(&self.children[i], Continue{ .op = self, .after = continuation });
                 }
             };
         }

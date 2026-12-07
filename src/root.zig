@@ -129,11 +129,13 @@ pub const syncWait = wait.syncWait;
 
 pub const Shared = @import("algorithms/split.zig").Shared;
 pub const split = @import("algorithms/split.zig").split;
+pub const splitWithScheduler = @import("algorithms/split.zig").splitWithScheduler;
 
-/// Repeat tuning: how many synchronously-completing rounds may run on one
-/// trampoline frame before the loop resubmits. Raise it to trade fewer hops for
-/// deeper nesting; the trampoline's own max_depth still caps the stack.
-pub const repeatInlineRounds: *usize = &@import("algorithms/repeat.zig").inline_rounds;
+/// Read the process-wide repeat budget (default 16).
+pub const getRepeatInlineRounds = @import("algorithms/repeat.zig").getInlineRounds;
+/// Set the process-wide repeat budget. Each trampoline frame snapshots it
+/// once and runs at least one round, even when the budget is zero.
+pub const setRepeatInlineRounds = @import("algorithms/repeat.zig").setInlineRounds;
 
 pub const io = @import("io/root.zig");
 pub const IoUring = @import("backends/io_uring/context.zig");

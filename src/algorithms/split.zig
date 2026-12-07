@@ -3,11 +3,13 @@ const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const c = @import("../execution/protocol.zig");
 const sync = @import("../detail/sync.zig");
 const fluent = @import("../execution/sender.zig");
+const StartScheduler = @import("../schedulers/start_scheduler.zig");
 
 /// Explicitly owned shared computation. Use clone() for an additional owner,
 /// deinit() exactly once per owner, and sender() for a borrowed sender view.
 /// Any subscriber's stop request requests stop of the shared upstream operation.
 pub fn Shared(comptime S: type) type {
+    const retains_result = @import("../execution/borrowed_io_result.zig").contains(S.Values);
     return struct {
         state: *State,
         const Self = @This();
@@ -22,6 +24,7 @@ pub fn Shared(comptime S: type) type {
         };
         const State = struct {
             allocator: std.mem.Allocator,
+            start_scheduler: ?StartScheduler,
             references: std.atomic.Value(usize) = .init(1),
             mutex: sync.Mutex = .{},
             operation: @import("../execution/connect.zig").Connection(S, *State) = undefined,
@@ -34,14 +37,31 @@ pub fn Shared(comptime S: type) type {
                 _ = self.references.fetchAdd(1, .monotonic);
             }
             fn release(self: *State) void {
-                if (self.references.fetchSub(1, .acq_rel) != 1) return;
-                self.stop.deinit();
-                self.allocator.destroy(self);
+                self.releaseWith(Noop{});
+            }
+            const Noop = struct {
+                pub fn run(_: @This()) void {}
+            };
+            fn releaseWith(self: *State, continuation: anytype) void {
+                if (self.references.fetchSub(1, .acq_rel) != 1) return continuation.run();
+                const Destroy = struct {
+                    state: *State,
+                    after: @TypeOf(continuation),
+                    pub fn run(action: @This()) void {
+                        const state = action.state;
+                        state.stop.deinit();
+                        state.allocator.destroy(state);
+                        action.after.run();
+                    }
+                };
+                c.cleanupOperation(&self.operation, Destroy{ .state = self, .after = continuation });
             }
             pub fn getEnv(self: *State) c.Env {
-                // Shared work can outlive every individual subscriber. Its owner
-                // provides the allocator rather than borrowing a subscriber arena.
-                return .{ .allocator = self.allocator, .stop_token = self.stop.token() };
+                return .{
+                    .allocator = self.allocator,
+                    .stop_token = self.stop.token(),
+                    .start_scheduler = self.start_scheduler,
+                };
             }
             fn complete(self: *State, result: Result) void {
                 self.mutex.lock();
@@ -50,13 +70,14 @@ pub fn Shared(comptime S: type) type {
                 var waiters = self.waiters;
                 self.waiters = null;
                 self.mutex.unlock();
+                // Detached waiters each retain State. Release the upstream
+                // reference before notification so completed subscribers can
+                // deterministically retire the shared operation.
+                self.release();
                 while (waiters) |waiter| {
                     waiters = waiter.next;
-                    waiter.notify(waiter, &self.result.?);
+                    waiter.notify(waiter, &result);
                 }
-                // The upstream reference protects this notification loop, including
-                // reentrant subscriptions and owner destruction. Release last.
-                self.release();
             }
             pub fn setValue(self: *State, values: *const Values) void {
                 self.complete(.{ .value = values.* });
@@ -79,6 +100,7 @@ pub fn Shared(comptime S: type) type {
                     receiver: c.TypedReceiver(S.Values, R),
                     waiter: Waiter = .{ .notify = notify },
                     result: Result = undefined,
+                    retains_state: if (retains_result) bool else void = if (retains_result) false else {},
                     stop_callback: c.StopCallbackFor(R) = .{},
                     started: StartGuard = .{},
                     const Op = @This();
@@ -121,8 +143,20 @@ pub fn Shared(comptime S: type) type {
                         const state = self.state;
                         self.result = result.*;
                         self.stop_callback.deinit();
-                        state.release();
+                        if (retains_result and self.result == .value) {
+                            // Downstream may forward the ticket asynchronously.
+                            self.retains_state = true;
+                            return receiver.complete(&self.result);
+                        }
+                        defer state.release();
                         receiver.complete(&self.result);
+                    }
+                    pub fn cleanup(self: *Op, continuation: anytype) void {
+                        if (retains_result and self.retains_state) {
+                            self.retains_state = false;
+                            return self.state.releaseWith(continuation);
+                        }
+                        continuation.run();
                     }
                 };
             }
@@ -155,9 +189,20 @@ pub fn Shared(comptime S: type) type {
 }
 
 pub fn split(allocator: std.mem.Allocator, sender: anytype) !Shared(@TypeOf(sender)) {
+    return create(allocator, sender, null);
+}
+
+/// Supply the shared upstream's start scheduler at connect time. Keep the
+/// scheduler and its backing resources alive through final upstream cleanup,
+/// which starts when the final owner and interested subscriptions release it.
+pub fn splitWithScheduler(allocator: std.mem.Allocator, sender: anytype, scheduler: StartScheduler) !Shared(@TypeOf(sender)) {
+    return create(allocator, sender, scheduler);
+}
+
+fn create(allocator: std.mem.Allocator, sender: anytype, scheduler: ?StartScheduler) !Shared(@TypeOf(sender)) {
     const T = Shared(@TypeOf(sender));
     const state = try allocator.create(T.State);
-    state.* = .{ .allocator = allocator };
+    state.* = .{ .allocator = allocator, .start_scheduler = scheduler };
     c.connectInto(&state.operation, sender, state);
     return .{ .state = state };
 }

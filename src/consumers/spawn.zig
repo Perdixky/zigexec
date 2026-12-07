@@ -33,10 +33,18 @@ pub fn spawn(sender: anytype, token: anytype, env: anytype) !void {
             std.debug.panic("zigexec.spawn: sender violated can_error=false: {s}", .{@errorName(err)});
         }
         fn completeOwnership(self: *@This()) void {
-            var association = self.association.take();
-            self.allocator.destroy(self);
-            association.deinit(); // Only after ALL uses of the allocator end.
+            ex.cleanupOperation(&self.operation, Retire{ .node = self });
         }
+        const Self = @This();
+        const Retire = struct {
+            node: *Self,
+            pub fn run(self: @This()) void {
+                const node = self.node;
+                var association = node.association.take();
+                node.allocator.destroy(node);
+                association.deinit(); // Only after ALL uses of the allocator end.
+            }
+        };
     };
     // Reserve first, so the allocator can itself be a scope-protected resource.
     var association = token.tryAssociate();
