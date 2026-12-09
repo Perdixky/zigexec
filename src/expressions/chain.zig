@@ -13,12 +13,11 @@ pub fn Expression(comptime Impl: type) type {
         pub fn Bound(comptime Input: type) type {
             return Impl.Bound(Input);
         }
-        pub const BindInput = Bound;
         /// Apply this pipeline as a sender adaptor closure, e.g. to a sequence item.
         pub fn call(self: Self, sender: anytype) Impl.Applied(@TypeOf(sender)) {
             return self.inner.apply(sender);
         }
-        pub fn bindInput(self: Self, input: anytype) BindInput(@typeInfo(@TypeOf(input)).pointer.child) {
+        pub fn bindInput(self: Self, input: anytype) Bound(@typeInfo(@TypeOf(input)).pointer.child) {
             return self.inner.bindInput(input);
         }
 
@@ -58,8 +57,6 @@ pub fn Expression(comptime Impl: type) type {
         pub fn RepeatUntil() type {
             return Step(Self, void, .repeat_until);
         }
-        pub const RepeatEffect = Repeat;
-        pub const RepeatEffectUntil = RepeatUntil;
 
         pub fn then(self: Self, comptime Callback: type, args: anytype) Then(Callback) {
             return step(self, init(Callback, args), .then);
@@ -79,9 +76,6 @@ pub fn Expression(comptime Impl: type) type {
         pub fn letStopped(self: Self, comptime Callback: type, args: anytype) LetStopped(Callback) {
             return step(self, init(Callback, args), .let_stopped);
         }
-        /// Compatibility aliases; prefer repeat / repeatUntil.
-        pub const repeatEffect = repeat;
-        pub const repeatEffectUntil = repeatUntil;
         pub fn repeat(self: Self) Repeat() {
             return step(self, {}, .repeat);
         }

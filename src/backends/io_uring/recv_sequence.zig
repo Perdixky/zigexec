@@ -1,86 +1,13 @@
-//! A reactor-owned sequence of borrowed TCP receive buffers. Register and retire
-//! the pool on the reactor. Acknowledgements from other threads are queued back
-//! to the reactor before the selected buffer is returned.
+//! A reactor-owned sequence of borrowed TCP receive buffers. Acknowledgements from
+//! other threads are queued back to the reactor before the selected buffer is returned.
 const std = @import("std");
 const ex = @import("../../root.zig");
-const linux = std.os.linux;
-const Ring = linux.IoUring;
-const Allocator = std.mem.Allocator;
-const chunk_size = 16 * 1024;
-const Slot = struct {
-    next: ?u16 = null,
-    length: usize,
-};
-
-pub const Pool = struct {
-    br: *align(std.heap.page_size_min) linux.io_uring_buf_ring,
-    data: []u8,
-    slots: []Slot,
-    context: *ex.IoUring,
-    group: u16,
-    multishot: bool,
-    allocator: Allocator,
-    no_buffers: usize = 0,
-    private_buffer_limit: usize = std.math.maxInt(usize),
-    private_buffers: usize = 0,
-
-    pub fn init(allocator: Allocator, context: *ex.IoUring, group: u16, count: u16, multi: bool) !Pool {
-        if (count == 0 or count > 32768 or !std.math.isPowerOfTwo(count)) return error.InvalidBufferCount;
-        std.debug.assert(context.isReactorThread());
-        if (context.provided_buffer_ring == .unavailable) return error.OperationNotSupported;
-        const slots = try allocator.alloc(Slot, count);
-        errdefer allocator.free(slots);
-        const data = try allocator.alloc(u8, @as(usize, count) * chunk_size);
-        errdefer allocator.free(data);
-        // Each FIFO entry owns a whole ID until its last send. BufferGroup.init
-        // requests incremental consumption, which can return that ID again sooner.
-        const bytes = try std.posix.mmap(null, @as(usize, count) * @sizeOf(linux.io_uring_buf), .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-        errdefer std.posix.munmap(bytes);
-        const br: *align(std.heap.page_size_min) linux.io_uring_buf_ring = @ptrCast(bytes.ptr);
-        const reg = std.mem.zeroInit(linux.io_uring_buf_reg, .{
-            .ring_addr = @intFromPtr(br),
-            .ring_entries = count,
-            .bgid = group,
-        });
-        const rc = linux.io_uring_register(context.ring.fd, .REGISTER_PBUF_RING, &reg, 1);
-        switch (linux.errno(rc)) {
-            .SUCCESS => context.provided_buffer_ring = .supported,
-            .INVAL, .OPNOTSUPP, .NOSYS => {
-                if (context.provided_buffer_ring == .unknown) {
-                    context.provided_buffer_ring = .unavailable;
-                    return error.OperationNotSupported;
-                }
-                return @import("../../io/linux.zig").failure(linux.errno(rc));
-            },
-            else => |err| return @import("../../io/linux.zig").failure(err),
-        }
-        Ring.buf_ring_init(br);
-        for (0..count) |i| {
-            const id: u16 = @intCast(i);
-            Ring.buf_ring_add(br, data[i * chunk_size ..][0..chunk_size], id, count - 1, id);
-        }
-        Ring.buf_ring_advance(br, count);
-        return .{ .br = br, .slots = slots, .data = data, .allocator = allocator, .context = context, .group = group, .multishot = multi };
-    }
-
-    pub fn deinit(self: *Pool) void {
-        std.debug.assert(self.private_buffers == 0);
-        Ring.free_buf_ring(self.context.ring.fd, self.br, @intCast(self.slots.len), self.group);
-        self.allocator.free(self.data);
-        self.allocator.free(self.slots);
-    }
-
-    fn buffer(self: *Pool, id: u16) []u8 {
-        return self.data[@as(usize, id) * chunk_size ..][0..chunk_size];
-    }
-
-    fn release(self: *Pool, id: u16) void {
-        Ring.buf_ring_add(self.br, self.buffer(id), id, @intCast(self.slots.len - 1), 0);
-        Ring.buf_ring_advance(self.br, 1);
-    }
-};
-
 const StartGuard = @import("../../detail/start_guard.zig").StartGuard;
+const buffer_pool = @import("buffer_pool.zig");
+const Request = @import("request.zig");
+
+pub const Pool = buffer_pool.Pool;
+const chunk_size = buffer_pool.chunk_size;
 
 pub const RecvSequence = struct {
     pool: *Pool,
@@ -105,16 +32,24 @@ pub const RecvSequence = struct {
     }
 
     pub fn Subscription(comptime R: type) type {
+        const Receiver = if (@typeInfo(R) == .pointer) @typeInfo(R).pointer.child else R;
+        const preserves_bytes = @hasDecl(Receiver, "preserveBytes");
         const Next = @import("../../seq/protocol.zig").NextSender(R, Item);
         return struct {
             const Self = @This();
             source: RecvSequence,
             receiver: R,
-            selection: ex.IoUring.Request.BufferSelection,
-            rx: ex.IoUring.Request = undefined,
+            selection: Request.BufferSelection,
+            rx: Request = undefined,
             receiving: bool = false,
             head: ?u16 = null,
             tail: ?u16 = null,
+            queued_slots: usize = 0,
+            paused_backpressure: bool = false,
+            overflow: std.ArrayList(u8) = .empty,
+            overflow_offset: usize = 0,
+            offering: enum(u8) { none, slot, overflow, private } = .none,
+            offered_overflow_len: usize = 0,
             ack: ex.Connection(Next, AckReceiver) = undefined,
             ack_active: bool = false,
             terminal: ?ex.io.Result = null,
@@ -127,7 +62,12 @@ pub const RecvSequence = struct {
             stop_callback: ex.StopCallbackFor(R) = .{},
             stop_queued: std.atomic.Value(bool) = .init(false),
             end_after_ack: bool = false,
+            preserve: bool = false,
             started: StartGuard = .{},
+
+            fn isStopped(self: *const Self) bool {
+                return if (self.terminal) |terminal| terminal == .stopped else false;
+            }
 
             pub fn start(self: *Self) void {
                 self.started.begin();
@@ -154,6 +94,7 @@ pub const RecvSequence = struct {
             fn stopOnReactor(task: *ex.ScheduleTask) void {
                 const self: *Self = @fieldParentPtr("stop_task", task);
                 self.stop_queued.store(false, .release);
+                self.preserve = true;
                 self.end(.stopped);
                 self.advance();
             }
@@ -166,7 +107,18 @@ pub const RecvSequence = struct {
             }
 
             fn discard(self: *Self) void {
-                while (self.head) |id| self.pop(id);
+                const pool = self.source.pool;
+                while (self.head) |id| {
+                    if (self.preserve and preserves_bytes) self.receiver.preserveBytes(pool.buffer(id)[0..pool.slots[id].length]);
+                    self.pop(id);
+                }
+                if (self.overflow.items.len > self.overflow_offset) {
+                    if (self.preserve and preserves_bytes)
+                        self.receiver.preserveBytes(self.overflow.items[self.overflow_offset..]);
+                    self.overflow.items.len = 0;
+                    self.overflow_offset = 0;
+                }
+                if (self.private_length != 0 and self.preserve and preserves_bytes) self.receiver.preserveBytes(self.private.?[0..self.private_length]);
                 self.private_length = 0;
             }
 
@@ -193,16 +145,52 @@ pub const RecvSequence = struct {
                 const self: *Self = @ptrCast(@alignCast(ptr));
                 const pool = self.source.pool;
                 if (self.selection.multishot) pool.context.multishot_recv = .supported;
-                if (count == 0 or self.terminal != null) return pool.release(id);
+                pool.borrowed_slots += 1;
+                pool.peak_borrowed_slots = @max(pool.peak_borrowed_slots, pool.borrowed_slots);
+                if (count == 0) return pool.release(id);
+                if (self.terminal != null) {
+                    if (self.preserve and preserves_bytes and !self.ack_active) {
+                        self.receiver.preserveBytes(pool.buffer(id)[0..count]);
+                        return pool.release(id);
+                    }
+                    if (!self.preserve or !preserves_bytes) return pool.release(id);
+                }
+                const limit = pool.perConnectionLimit();
+                const has_overflow = self.overflow.items.len > self.overflow_offset;
+                if (self.selection.multishot and (has_overflow or self.queued_slots >= limit)) {
+                    if (self.receiving and !self.paused_backpressure and self.terminal == null) {
+                        self.paused_backpressure = true;
+                        pool.context.cancel(&self.rx);
+                    }
+                    // Spill in-flight multishot overshoot CQEs out of the shared
+                    // pool immediately so a slow connection cannot hoard slots
+                    // beyond perConnectionLimit while cancellation is in flight.
+                    // On OOM, fall through and retain the slot directly so no bytes are lost.
+                    if (self.overflow.appendSlice(pool.allocator, pool.buffer(id)[0..count])) |_| {
+                        pool.release(id);
+                        if (!self.ack_active) self.offer();
+                        return;
+                    } else |_| {}
+                }
                 pool.slots[id] = .{ .length = count };
                 if (self.tail) |old| pool.slots[old].next = id else self.head = id;
                 self.tail = id;
+                self.queued_slots += 1;
+                if (self.selection.multishot and self.receiving and !self.paused_backpressure and self.terminal == null and self.queued_slots >= limit) {
+                    self.paused_backpressure = true;
+                    pool.context.cancel(&self.rx);
+                }
                 if (!self.ack_active) self.offer();
             }
 
             fn received(ptr: *anyopaque, result: ex.io.Result) void {
                 const self: *Self = @ptrCast(@alignCast(ptr));
                 self.receiving = false;
+                const was_paused = self.paused_backpressure;
+                self.paused_backpressure = false;
+                if (self.terminal != null and self.preserve and preserves_bytes and self.rx.selection == null and result == .value and result.value != 0) {
+                    self.private_length = result.value;
+                }
                 if (self.terminal == null) switch (result) {
                     .value => |n| {
                         if (self.rx.selection != null and self.selection.multishot)
@@ -222,14 +210,28 @@ pub const RecvSequence = struct {
                             self.need_private = true;
                         } else self.terminal = result;
                     },
-                    .stopped => self.terminal = result,
+                    .stopped => if (!was_paused) {
+                        self.terminal = result;
+                    },
                 };
                 self.advance();
             }
 
             fn offer(self: *Self) void {
                 const pool = self.source.pool;
-                const bytes: []const u8 = if (self.head) |id| pool.buffer(id)[0..pool.slots[id].length] else self.private.?[0..self.private_length];
+                const bytes: []const u8 = if (self.head) |id| blk: {
+                    self.offering = .slot;
+                    break :blk pool.buffer(id)[0..pool.slots[id].length];
+                } else if (self.overflow.items.len > self.overflow_offset) blk: {
+                    self.offering = .overflow;
+                    const remaining = self.overflow.items[self.overflow_offset..];
+                    const n = @min(remaining.len, chunk_size);
+                    self.offered_overflow_len = n;
+                    break :blk remaining[0..n];
+                } else blk: {
+                    self.offering = .private;
+                    break :blk self.private.?[0..self.private_length];
+                };
                 self.ack_active = true;
                 const next = self.receiver.setNext(ex.just(.{bytes}));
                 ex.connectInto(&self.ack, next, AckReceiver{ .op = self });
@@ -237,6 +239,7 @@ pub const RecvSequence = struct {
             }
 
             const AckReceiver = struct {
+                pub const defers_cleanup = true;
                 op: *Self,
                 pub fn getEnv(self: @This()) ex.EnvOf(R) {
                     return self.op.receiver.getEnv();
@@ -263,31 +266,47 @@ pub const RecvSequence = struct {
                     op.end_after_ack = self.end;
                     const context = op.source.pool.context;
                     if (context.isReactorThread()) {
-                        (ex.TrampolineScheduler{}).submit(&op.resume_task) catch |err| switch (err) {};
+                        (ex.TrampolineScheduler{}).submit(&op.resume_task);
                     } else context.postRetirement(&op.resume_task);
                 }
             };
 
             fn resumeAfterAck(task: *ex.ScheduleTask) void {
                 const self: *Self = @fieldParentPtr("resume_task", task);
-                if (self.head) |id| self.pop(id) else self.private_length = 0;
+                switch (self.offering) {
+                    .slot => self.pop(self.head.?),
+                    .overflow => {
+                        self.overflow_offset += self.offered_overflow_len;
+                        self.offered_overflow_len = 0;
+                        if (self.overflow_offset == self.overflow.items.len) {
+                            self.overflow.items.len = 0;
+                            self.overflow_offset = 0;
+                        }
+                    },
+                    .private => self.private_length = 0,
+                    .none => unreachable,
+                }
+                self.offering = .none;
                 self.ack_active = false;
-                if (self.end_after_ack and self.terminal == null)
-                    self.end(if (self.receiver.getEnv().stop_token.stopRequested()) .stopped else .{ .value = 0 });
-                if (self.end_after_ack or (if (self.terminal) |terminal| terminal == .stopped else false)) self.discard();
+                if (self.end_after_ack) {
+                    self.preserve = true;
+                    if (self.terminal == null) self.end(if (self.receiver.getEnv().stop_token.stopRequested()) .stopped else .{ .value = 0 });
+                }
+                if (self.end_after_ack or self.isStopped()) self.discard();
                 self.advance();
             }
 
             fn pop(self: *Self, id: u16) void {
                 self.head = self.source.pool.slots[id].next;
                 if (self.head == null) self.tail = null;
+                self.queued_slots -= 1;
                 self.source.pool.release(id);
             }
 
             fn advance(self: *Self) void {
                 if (self.ack_active) return;
-                if ((if (self.terminal) |terminal| terminal == .stopped else false)) self.discard();
-                if (self.head != null or self.private_length != 0) return self.offer();
+                if (self.isStopped()) self.discard();
+                if (self.head != null or self.overflow.items.len > self.overflow_offset or self.private_length != 0) return self.offer();
                 if (self.receiving) return;
                 if (self.terminal) |result| return self.finish(result);
                 const private = self.need_private or (self.source.pool.multishot and self.source.pool.context.multishot_recv == .unavailable);
@@ -300,6 +319,7 @@ pub const RecvSequence = struct {
                 self.stop_callback.deinit();
                 if (self.stop_queued.load(.acquire)) return;
                 const pool = self.source.pool;
+                self.overflow.deinit(pool.allocator);
                 if (self.private) |buf| {
                     pool.allocator.free(buf);
                     pool.private_buffers -= 1;

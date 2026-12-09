@@ -1,7 +1,7 @@
 //! Explicitly owned association with a lazy, composable borrowed sender view.
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const std = @import("std");
-const ex = @import("../root.zig");
+const c = @import("../execution/protocol.zig");
+const fluent = @import("../execution/sender.zig");
 
 pub fn Associated(comptime S: type, comptime Token: type) type {
     const Wrapped = @TypeOf(@as(Token, undefined).wrap(@as(S, undefined)));
@@ -11,7 +11,7 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
         association: Association,
         const Self = @This();
         pub const Values = S.Values;
-        pub const View = ex.Sender(ViewImpl);
+        pub const View = fluent.Sender(ViewImpl);
         pub const Sender = View;
         pub const TakeSender = View;
 
@@ -30,13 +30,13 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
             return .{ .wrapped = self.wrapped, .association = self.association.tryAssociate() };
         }
         /// Borrow until start; start acquires a distinct operation association.
-        pub fn sender(self: *Self) Sender {
-            return ex.asSender(ViewImpl{ .owner = self, .transfer = false });
+        pub fn sender(self: *Self) View {
+            return fluent.asSender(ViewImpl{ .owner = self, .transfer = false });
         }
         /// Borrow until start; transfer the existing association on first start.
         /// This permits previously associated work to start after scope.close().
-        pub fn takeSender(self: *Self) TakeSender {
-            return ex.asSender(ViewImpl{ .owner = self, .transfer = true });
+        pub fn takeSender(self: *Self) View {
+            return fluent.asSender(ViewImpl{ .owner = self, .transfer = true });
         }
 
         const ViewImpl = struct {
@@ -48,10 +48,10 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
                 return struct {
                     owner: *Self,
                     transfer: bool,
-                    receiver: ex.TypedReceiver(S.Values, R),
+                    receiver: c.TypedReceiver(S.Values, R),
                     association: Association = .{},
-                    child: ex.meta.OperationOf(Wrapped, ex.TypedReceiver(S.Values, R)) = undefined,
-                    retirement: ex.Scope.Retirement = .{ .prepare = prepare },
+                    child: c.OperationOf(Wrapped, c.TypedReceiver(S.Values, R)) = undefined,
+                    retirement: c.Scope.Retirement = .{ .prepare = prepare },
                     started: StartGuard = .{},
                     pub fn cleanup(self: *@This(), continuation: anytype) void {
                         // Preserve downstream borrows while allowing repeat to
@@ -59,9 +59,16 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
                         if (self.association.isEngaged()) {
                             self.receiver.getEnv().scope.?.remove(&self.retirement);
                             const action = self.association.takeReleaseAction();
-                            ex.cleanupOperation(&self.child, continuation);
-                            action.run(); // No operation access after continuation.
-                        } else ex.cleanupOperation(&self.child, continuation);
+                            const ReleaseAfter = struct {
+                                after: @TypeOf(continuation),
+                                action: c.Scope.ReleaseAction,
+                                pub fn run(next: @This()) void {
+                                    next.action.run();
+                                    next.after.run();
+                                }
+                            };
+                            c.cleanupOperation(&self.child, ReleaseAfter{ .after = continuation, .action = action });
+                        } else c.cleanupOperation(&self.child, continuation);
                     }
                     pub fn start(self: *@This()) void {
                         self.started.begin();
@@ -77,7 +84,7 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
                         lifetime.onRetired(&self.retirement);
                         self.child.start();
                     }
-                    fn prepare(record: *ex.Scope.Retirement) ex.Scope.ReleaseAction {
+                    fn prepare(record: *c.Scope.Retirement) c.Scope.ReleaseAction {
                         const self: *@This() = @fieldParentPtr("retirement", record);
                         return self.association.takeReleaseAction();
                     }
@@ -85,7 +92,7 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
             }
             pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
                 out.* = .{ .owner = self.owner, .transfer = self.transfer, .receiver = .init(receiver) };
-                @import("../execution/protocol.zig").connectChild(&out.child, self.owner.wrapped, out.receiver);
+                c.connectChild(&out.child, self.owner.wrapped, out.receiver);
             }
         };
     };

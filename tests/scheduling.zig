@@ -213,3 +213,55 @@ test "finish drains jobs queued before run and closes further submissions" {
     try testing.expectEqual(1, left.completions);
     try testing.expectEqual(1, right.completions);
 }
+
+test "startsOn propagates start_scheduler into child environment" {
+    const CheckStartScheduler = struct {
+        pub fn call(_: @This(), env: anytype) bool {
+            return env.start_scheduler != null;
+        }
+    };
+    const pool = try ex.ThreadPool.init(std.testing.allocator, 1);
+    defer pool.deinit();
+    const Receiver = struct {
+        done: @import("support.zig").Event = .{},
+        saw: bool = false,
+        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+            return .{};
+        }
+        pub fn setValue(self: *@This(), values: *const ex.Values(.{bool})) void {
+            self.saw = values[0];
+            self.done.set();
+        }
+        pub fn setError(_: *@This(), err: anyerror) void {
+            std.debug.panic("unexpected error {s}", .{@errorName(err)});
+        }
+        pub fn setStopped(_: *@This()) void {
+            @panic("unexpected stopped");
+        }
+    };
+    var receiver: Receiver = .{};
+    const sender = ex.readEnv().then(CheckStartScheduler, .{}).startsOn(pool.getScheduler());
+    var op: ex.Connection(@TypeOf(sender), *Receiver) = undefined;
+    ex.connectInto(&op, sender, &receiver);
+    op.start();
+    receiver.done.wait();
+    try testing.expect(receiver.saw);
+
+    // Pointer schedulers (with and without submit) must also work with startsOn.
+    var sched = pool.getScheduler();
+    const ptr_sender = ex.readEnv().then(CheckStartScheduler, .{}).startsOn(&sched);
+    var ptr_receiver: Receiver = .{};
+    var ptr_op: ex.Connection(@TypeOf(ptr_sender), *Receiver) = undefined;
+    ex.connectInto(&ptr_op, ptr_sender, &ptr_receiver);
+    ptr_op.start();
+    ptr_receiver.done.wait();
+    try testing.expect(ptr_receiver.saw);
+
+    const ScheduleOnly = struct {
+        pub fn schedule(_: *@This()) ex.Just(.{}) {
+            return ex.just(.{});
+        }
+    };
+    var custom_ptr: ScheduleOnly = .{};
+    try testing.expectEqual(@as(i64, 42), (try ex.just(.{@as(i64, 21)}).then(ex.Fn(double), .{}).startsOn(&custom_ptr).syncWait(.{})).?[0]);
+}

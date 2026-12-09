@@ -1,14 +1,12 @@
-const std = @import("std");
-const c = @import("../execution/protocol.zig");
-const fluent = @import("../execution/sender.zig");
 const Task = @import("../detail/task.zig").Task;
-const Scheduled = @import("../detail/scheduled.zig").Scheduled;
+const scheduled = @import("../detail/scheduled.zig");
+
 pub const InlineScheduler = struct {
-    pub const Schedule = fluent.Sender(Scheduled(InlineScheduler));
+    pub const Schedule = scheduled.Schedule(InlineScheduler);
     pub fn schedule(self: InlineScheduler) Schedule {
-        return fluent.asSender(Scheduled(InlineScheduler){ .scheduler = self });
+        return scheduled.schedule(self);
     }
-    pub fn submit(_: InlineScheduler, task: *Task) error{}!void {
+    pub fn submit(_: InlineScheduler, task: *Task) void {
         task.run(task);
     }
 };

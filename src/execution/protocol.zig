@@ -1,10 +1,11 @@
-pub const CompletionRef = @import("completion_ref.zig").CompletionRef;
+pub const CompletionRef = @import("completion.zig").CompletionRef;
 pub const Scope = @import("scope.zig").Scope;
 pub const Env = @import("environment.zig").Env;
 pub const Completion = @import("completion.zig").Completion;
-pub const StopSource = @import("../cancellation/source.zig");
-pub const StopToken = @import("../cancellation/token.zig");
-pub const StopCallback = @import("../cancellation/callback.zig");
+const stop = @import("../cancellation/stop.zig");
+pub const StopSource = stop.StopSource;
+pub const StopToken = stop.StopToken;
+pub const StopCallback = stop.StopCallback;
 pub const start = @import("connect.zig").start;
 const callable = @import("../detail/callable.zig");
 pub const Stored = callable.Stored;
@@ -14,7 +15,6 @@ pub const invokeStored = callable.invokeStored;
 pub const Payload = callable.Payload;
 pub const ReturnedValues = callable.ReturnedValues;
 pub const resultValues = callable.resultValues;
-pub const RuntimeTuple = @import("../detail/tuple.zig").RuntimeTuple;
 
 pub const TypedReceiver = @import("receiver.zig").TypedReceiver;
 pub const OperationOf = @import("receiver.zig").OperationOf;
@@ -22,6 +22,7 @@ pub const connectChild = @import("receiver.zig").connectChild;
 pub const connectInto = @import("connect.zig").connectInto;
 pub const cleanupOperation = @import("cleanup.zig").cleanupOperation;
 pub const cleanupOperations = @import("cleanup.zig").cleanupOperations;
+pub const cleanupOperationTuple = @import("cleanup.zig").cleanupOperationTuple;
 
 pub const EnvOf = @import("receiver.zig").EnvOf;
 pub const StopCallbackFor = @import("receiver.zig").StopCallbackFor;

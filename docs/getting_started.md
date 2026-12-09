@@ -4,7 +4,9 @@
 
 ## Build this checkout
 
-The examples in this guide were verified on Linux with Zig 0.17.1. CPU-only pipelines use the Linux synchronization backend. File and network examples also require io_uring to be permitted.
+The examples in this guide were verified on Linux with Zig 0.17.1. Internal blocking synchronization uses Zig’s standard library. File and network examples also require io_uring to be permitted.
+
+TLS builds use OpenSSL development headers and the Zig 0.17 branch of `ziglang/translate-c`. Use `-Dtls=false` for a plaintext-only build. `zig build test-tls` also needs the OpenSSL CLI and Python 3.
 
 ```sh
 git clone https://github.com/Perdixky/zigexec.git
@@ -59,6 +61,6 @@ pub fn main() !void {
 | `zig build run-async-echo -- 9000` | Echo TCP bytes over loopback using scoped connections. |
 | `zig build run-async-echo -- 9000 --multishot` | Run the same service with provided receive buffers. |
 
-To use the echo server from another terminal, run `nc 127.0.0.1 9000` and type a line. Press Ctrl+C in the server terminal to exit the example. For cooperative shutdown inside an application, see [service cancellation](networking.md#serving-connections).
+To use the echo server from another terminal, run `nc 127.0.0.1 9000` and type a line. Press Ctrl+C in the server terminal to exit the example. For cooperative shutdown inside an application, see [service cancellation](networking.md#configure-and-serve).
 
 Next, [compose senders](combinators.md) or follow the [networking guide](networking.md).

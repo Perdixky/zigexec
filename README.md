@@ -8,6 +8,8 @@ Composable sender/receiver execution and async I/O for Zig on Linux. Use the sam
 
 Use Zig 0.17.1, the version verified by this repository.
 
+TLS builds use OpenSSL development headers and the Zig 0.17 branch of `ziglang/translate-c`. Use `-Dtls=false` for a plaintext-only build. `zig build test-tls` also needs the OpenSSL CLI and Python 3.
+
 ```sh
 zig build run                     # Run the parallel pipeline example
 zig build test                    # Run unit tests

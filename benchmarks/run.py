@@ -51,9 +51,9 @@ def stop(process):
 
 
 @contextlib.contextmanager
-def server(library, cpu):
+def server(library, cpu, server_args=()):
     process = subprocess.Popen(
-        ["taskset", "-c", str(cpu), str(CACHE / f"{library}-echo"), "0"],
+        ["taskset", "-c", str(cpu), str(CACHE / f"{library}-echo"), "0", *server_args],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     try:
@@ -155,13 +155,17 @@ def percentile(histogram, quantile):
 
 def trial(library, size, connections, args):
     clients = []
-    with server(library, args.server_cpu) as (process, port):
+    framed = getattr(args, "framed", False)
+    options = list(getattr(args, "server_arg", ()))
+    if framed and library == "zigexec":
+        options.append("--length-prefixed")
+    with server(library, args.server_cpu, options) as (process, port):
         try:
             workers = min(connections, len(args.client_cpus))
             for i in range(workers):
                 count = connections // workers + (i < connections % workers)
                 client = subprocess.Popen(
-                    ["taskset", "-c", str(args.client_cpus[i]), str(CACHE / "echo-load"), str(port), str(count), str(size)],
+                    ["taskset", "-c", str(args.client_cpus[i]), str(CACHE / "echo-load"), str(port), str(count), str(size), *(["--framed"] if framed else [])],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
                 clients.append(client)
@@ -239,6 +243,8 @@ def main():
     parser.add_argument("--seed", type=int, default=20260919)
     parser.add_argument("--libraries", default=",".join(LIBRARIES))
     parser.add_argument("--scenarios", help="Comma-separated bytes:connections; default includes six cases")
+    parser.add_argument("--server-arg", action="append", default=[], help="Pass an argument to each server, for example --server-arg=--tcp-nodelay")
+    parser.add_argument("--framed", action="store_true", help="Send identical u32 big-endian length-prefixed traffic to each server")
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--output", type=Path, default=ROOT / "benchmarks/results/latest.json")
     args = parser.parse_args()
@@ -266,7 +272,17 @@ def main():
     for library in libraries:
         if f"{library}-echo" not in manifest["binary_sha256"]:
             parser.error(f"{library} was not built; use build.py --baseline-ref for a baseline")
-        verify(library, args.server_cpu)
+        if args.framed:
+            options = [*args.server_arg, *(["--length-prefixed"] if library == "zigexec" else [])]
+            with server(library, args.server_cpu, options) as (_, port):
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+                    message = bytes(range(256)) * 65
+                    wire = struct.pack("!I", len(message)) + message + struct.pack("!I", 0)
+                    client.sendall(wire)
+                    client.shutdown(socket.SHUT_WR)
+                    assert receive_exact(client, len(wire)) == wire and client.recv(1) == b""
+        else:
+            verify(library, args.server_cpu)
     if args.verify_only:
         return
     data = {

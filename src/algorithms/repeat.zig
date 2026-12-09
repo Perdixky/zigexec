@@ -81,7 +81,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                     c.cleanupOperation(&self.child, continuation);
                 }
                 fn schedule(self: *Op) void {
-                    (Trampoline{}).submit(&self.task) catch |err| switch (err) {};
+                    (Trampoline{}).submit(&self.task);
                 }
 
                 fn execute(task: *Task) void {
@@ -134,7 +134,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                         pub fn run(action: @This()) void {
                             const receiver = action.op.receiver;
                             switch (action.outcome) {
-                                .none => action.op.schedule(),
+                                .none => unreachable,
                                 .value => receiver.setValue(&.{}),
                                 .err => |err| receiver.setError(err),
                                 .stopped => receiver.setStopped(),
@@ -161,7 +161,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                             // starting thread owns delivery once it does.
                             if (op.phase.swap(.completed, .acq_rel) == .starting) return;
                             switch (action.outcome) {
-                                .none => continue_round(op),
+                                .none => op.schedule(),
                                 .value => op.receiver.setValue(&.{}),
                                 .err => |err| op.receiver.setError(err),
                                 .stopped => op.receiver.setStopped(),
@@ -169,10 +169,6 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                         }
                     };
                     self.cleanup(Forward{ .op = self, .outcome = outcome });
-                }
-
-                fn continue_round(self: *Op) void {
-                    self.schedule();
                 }
 
                 pub fn setValue(self: *Op, values: *const S.Values) void {

@@ -7,19 +7,23 @@ description: io.Description,
 selection: ?*const BufferSelection = null,
 context: *anyopaque,
 complete: *const fn (*anyopaque, io.Result) void,
-/// Set by the submitter when a stop callback may call cancel(). Only such
-/// requests join the reactor's active list; shutdown uses one cancel-all SQE.
+/// Set by the submitter when a stop callback may call cancel().
 cancellable: bool = false,
-cancel_requested: std.atomic.Value(bool) = .init(false),
-queue_next: ?*Request = null,
-previous: ?*Request = null,
-next: ?*Request = null,
+cancel_state: std.atomic.Value(u8) = .init(@intFromEnum(CancelState.idle)),
+queue_link: std.SinglyLinkedList.Node = .{},
+cancel_link: std.DoublyLinkedList.Node = .{},
+// Protected by Context.mutex (only touched when canceled from another thread).
+cancel_queued: bool = false,
 // Reactor-owned state; never accessed by submitting or canceling threads.
+in_flight: bool = false,
+local_cancel_queued: bool = false,
 cancel_sent: bool = false,
 cancel_pending: bool = false,
 /// The target CQE arrived while its cancellation CQE is still outstanding.
 parked: bool = false,
 scratch: Scratch = undefined,
+
+pub const CancelState = enum(u8) { idle = 0, canceling = 1, done = 2 };
 
 /// Storage with disjoint lifetimes. The kernel copies a sleep's timespec while
 /// preparing the SQE inside io_uring_enter, before any CQE for it can exist; a

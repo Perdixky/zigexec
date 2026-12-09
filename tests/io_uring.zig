@@ -1,3 +1,6 @@
+test {
+    _ = @import("network_api.zig");
+}
 const std = @import("std");
 const ex = @import("zigexec");
 const linux = std.os.linux;
@@ -131,7 +134,7 @@ test "queued stop completion can cancel in-flight work before the reactor sleeps
             .description = .nop,
             .context = &fixture,
             .complete = Fixture.onQueued,
-            .cancel_requested = .init(true),
+            .cancel_state = .init(@intFromEnum(ex.IoUring.Request.CancelState.canceling)),
         };
         // Trigger from a CQE after the inbox wake has drained. The pre-cancelled
         // NOP completes during queue cleanup, after the active cancel scan.
@@ -761,6 +764,51 @@ test "file exact transfers preserve position and stream exact receive reports pr
     try t.expectEqualStrings("hello", &buf);
     try t.expectError(error.UnexpectedEof, Io.recvExact(context, sockets[1], &buf).syncWait(.{}));
     try t.expectEqual(@as(u8, '!'), buf[0]);
+}
+
+test "concurrent cross-thread cancellation completes every active request without loss" {
+    const context = try ex.IoUring.init(t.allocator, .{ .entries = 32 });
+    defer context.deinit();
+    const count = 48;
+    const SleepSender = @TypeOf(ex.io.sleepFor(context, 0));
+    const State = struct {
+        stop: ex.StopSource = .{},
+        done: Event = .{},
+        stopped: bool = false,
+        op: ex.Connection(SleepSender, *@This()) = undefined,
+        pub fn getEnv(self: *@This()) ex.Env {
+            return .{ .stop_token = self.stop.token() };
+        }
+        pub fn setValue(_: *@This(), _: *const @Tuple(&.{})) void {
+            @panic("timer should have been canceled");
+        }
+        pub fn setError(_: *@This(), err: anyerror) void {
+            std.debug.panic("unexpected timer error {s}", .{@errorName(err)});
+        }
+        pub fn setStopped(self: *@This()) void {
+            self.stopped = true;
+            self.done.set();
+        }
+    };
+    var items: [count]State = @splat(.{});
+    for (&items) |*item| {
+        ex.connectInto(&item.op, ex.io.sleepFor(context, 10 * std.time.ns_per_s), item);
+        item.op.start();
+    }
+    const Canceler = struct {
+        fn run(slice: []State) void {
+            for (slice) |*item| _ = item.stop.requestStop();
+        }
+    };
+    const t1 = try std.Thread.spawn(.{}, Canceler.run, .{items[0 .. count / 2]});
+    const t2 = try std.Thread.spawn(.{}, Canceler.run, .{items[count / 2 ..]});
+    t1.join();
+    t2.join();
+    for (&items) |*item| {
+        item.done.wait();
+        item.stop.deinit();
+        try t.expect(item.stopped);
+    }
 }
 
 test {

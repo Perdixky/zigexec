@@ -1,7 +1,7 @@
 //! Uniform continuation dispatch. Factory identity is a comptime type; sender
 //! and expression operands retain their runtime captures without type erasure.
-const Let = @import("detail/let.zig").Let;
-const scope = @import("detail/let_scope.zig");
+const Let = @import("let.zig").Let;
+const scope = @import("let_scope.zig");
 const initCallback = @import("../callbacks/init.zig").init;
 const isSender = @import("../detail/diagnostics.zig").isSender;
 

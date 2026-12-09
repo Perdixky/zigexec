@@ -1,7 +1,7 @@
 /// Materialize tuple literals so e.g. just(.{42}) can cross a runtime boundary.
 pub fn RuntimeTuple(comptime T: type) type {
     if (@typeInfo(T) != .@"struct" or !@typeInfo(T).@"struct".is_tuple)
-        @compileError("just expects a tuple: just(.{value}) or just(.{})");
+        @compileError("zigexec: expected a tuple literal such as .{value} or .{}");
     const fields = @typeInfo(T).@"struct".field_types;
     var types: [fields.len]type = undefined;
     for (fields, 0..) |field, i| {

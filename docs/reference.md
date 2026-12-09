@@ -13,11 +13,13 @@ Use lower camel case to construct a sender or sequence and upper camel case to n
 | `stream.sendAll(bytes)` | `Stream.SendAll` |
 | `listener.accept()` | `Listener.Accept` |
 | `file.readAt(buffer, offset)` | `File.ReadAt` |
-| `socket.recvFrom(buffer)` | `Socket.RecvFrom` |
 | `scheduler.schedule()` | `Scheduler.Schedule` |
 | `channel.receive()` | `Channel.Receive` |
 | `ex.io.readable(ctx, fd)` | `ex.io.Readable(Context)` |
-| `ex.net.serveOn(listener, options, handler)` | `ex.net.ServeOn(Context, Handler)` |
+| `pc.initiate(ctx, &owner, options)` | `Preconnection.Initiate` |
+| `connection.send(message, context)` | `Connection.View.Send` |
+| `connection.messages(options)` | `Connection.View.Messages` |
+| `ex.net.serve(listener, options, handler)` | `ex.net.Serve(ListenerView, Handler)` |
 | `sequence.transformEach(adaptor)` | `Sequence.TransformEach(Adaptor)` |
 | `sequence.ignoreAllValues()` | `Sequence.IgnoreAllValues` |
 | `ex.time.withTimeout(ctx, work, ns)` | `ex.time.WithTimeout(Context, Work)` |
@@ -45,10 +47,10 @@ Here `Stream`, `Listener`, `File` and `Socket` are view types specialized for a 
 | Namespace | Entry points | Guide and source |
 |---|---|---|
 | `ex.io` | Raw fd operations, `For`, `copy`, `readable`, `writable`, `Worker` | [Files and pipes](files.md) · [I/O exports](../src/io/root.zig) |
-| `ex.net` | `Endpoint`, `withListener`, `withConnection`, `listen`, `dial`, `serve`, `serveOn`, `bindDatagram`, `resolve`, `dialHost` | [Networking](networking.md) · [Network exports](../src/net/root.zig) |
+| `ex.net` | `Endpoint`, `Address`, `preconnection`, `framing`, `serve`, `MessageContext` | [Networking](networking.md) · [Network exports](../src/net/root.zig) |
 | `ex.fs` | `File`, `Dir`, `withFile`, `withDir`, `openFile` | [File I/O](files.md) · [Filesystem exports](../src/fs/root.zig) |
 | `ex.pipe` | `open`, `readable`, `writable`, `copy` | [Pipes](files.md#copy-and-poll) · [Pipe exports](../src/io/pipe.zig) |
-| `ex.seq` | `subscribeInto`, `transformEach`, `ignoreAllValues` | [Stream processing](networking.md#choose-a-transfer-strategy) · [Sequence exports](../src/seq/root.zig) |
+| `ex.seq` | `subscribeInto`, `transformEach`, `ignoreAllValues` | [Stream processing](networking.md#send-and-receive) · [Sequence exports](../src/seq/root.zig) |
 | `ex.time` | `Instant`, `sleepFor`, `sleepUntil`, `withTimeout`, `withDeadline`, `ticks` | [Timers](coordination.md#deadlines) · [Time exports](../src/time/root.zig) |
 | `ex.sync` | `Channel(T)`, `Semaphore` | [Bounded queues and permits](coordination.md#bound-a-queue-or-a-shared-resource) · [Sync exports](../src/sync/root.zig) |
 | `ex.IoUring` | `init`, `getScheduler`, `shutdown`, `deinit`, `ProvidedBufferPool`, `RecvSequence` | [Backend](io_uring.md) · [Context](../src/backends/io_uring/context.zig) |

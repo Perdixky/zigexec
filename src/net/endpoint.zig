@@ -1,13 +1,17 @@
 const std = @import("std");
 const linux = std.os.linux;
+const blocking = @import("../detail/blocking.zig");
 
-pub const Endpoint = union(enum) {
+const max_unix_path = @typeInfo(@FieldType(linux.sockaddr.un, "path")).array.len;
+
+/// A concrete, resolved network address (IPv4, IPv6, or Unix domain socket).
+pub const Address = union(enum) {
     ipv4: struct { address: [4]u8, port: u16 },
     ipv6: struct { address: [16]u8, port: u16, scope_id: u32 = 0 },
     unix: Unix,
 
     pub const Unix = struct {
-        bytes: [108]u8 = @splat(0),
+        bytes: [max_unix_path]u8 = @splat(0),
         len: u8 = 0,
 
         pub fn path(self: *const Unix) []const u8 {
@@ -15,44 +19,52 @@ pub const Endpoint = union(enum) {
         }
     };
 
-    pub fn parse(host: []const u8, port: u16) !Endpoint {
-        if (std.Io.net.Ip4Address.parse(host, port)) |ip| {
-            return .{ .ipv4 = .{ .address = ip.bytes, .port = port } };
+    pub const SockAddr = struct {
+        storage: linux.sockaddr.storage = .{ .family = 0 },
+        len: linux.socklen_t = @sizeOf(linux.sockaddr.storage),
+
+        pub fn ptr(self: *@This()) *linux.sockaddr {
+            return @ptrCast(&self.storage);
+        }
+    };
+
+    pub fn parse(host: []const u8, port: u16) !Address {
+        const net = std.Io.net;
+        if (net.Ip4Address.parse(host, port)) |ip| {
+            return .{ .ipv4 = .{ .address = ip.bytes, .port = ip.port } };
         } else |_| {}
-        const sep = std.mem.indexOfScalar(u8, host, '%');
-        const ip = std.Io.net.Ip6Address.parse(if (sep) |i| host[0..i] else host, port) catch
-            return error.InvalidAddress;
-        const scope = if (sep) |i| std.fmt.parseInt(u32, host[i + 1 ..], 10) catch
-            return error.InvalidAddress else 0;
-        return .{ .ipv6 = .{ .address = ip.bytes, .port = port, .scope_id = scope } };
+        const split = std.mem.cutScalar(u8, host, '%');
+        const literal = if (split) |parts| parts[0] else host;
+        const ip = net.Ip6Address.parse(literal, port) catch return error.InvalidAddress;
+        const scope_id = if (split) |parts| try resolveScope(parts[1]) else 0;
+        return .{ .ipv6 = .{ .address = ip.bytes, .port = ip.port, .scope_id = scope_id } };
     }
 
-    pub fn unixPath(path: []const u8) !Endpoint {
-        if (path.len == 0 or path.len >= 108 or std.mem.indexOfScalar(u8, path, 0) != null)
+    fn resolveScope(text: []const u8) !u32 {
+        if (std.fmt.parseInt(u32, text, 10)) |index| return index else |_| {}
+        if (text.len == 0 or std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidAddress;
+        const name = std.Io.net.Interface.Name.fromSlice(text) catch return error.InvalidAddress;
+        const interface = name.resolve(blocking.io) catch return error.InvalidAddress;
+        return interface.index;
+    }
+
+    pub fn unixPath(path: []const u8) !Address {
+        if (path.len == 0 or path.len >= max_unix_path or std.mem.indexOfScalar(u8, path, 0) != null)
             return error.InvalidAddress;
         var value: Unix = .{ .len = @intCast(path.len) };
         @memcpy(value.bytes[0..path.len], path);
         return .{ .unix = value };
     }
 
-    pub fn unixAbstract(name: []const u8) !Endpoint {
-        if (name.len == 0 or name.len >= 108) return error.InvalidAddress;
+    pub fn unixAbstract(name: []const u8) !Address {
+        if (name.len == 0 or name.len >= max_unix_path) return error.InvalidAddress;
         var value: Unix = .{ .len = @intCast(name.len + 1) };
         @memcpy(value.bytes[1..][0..name.len], name);
         return .{ .unix = value };
     }
 
-    pub const Address = struct {
-        storage: linux.sockaddr.storage = .{ .family = 0 },
-        len: linux.socklen_t = @sizeOf(linux.sockaddr.storage),
-
-        pub fn ptr(self: *Address) *linux.sockaddr {
-            return @ptrCast(&self.storage);
-        }
-    };
-
-    pub fn encode(self: Endpoint) !Address {
-        var result: Address = .{};
+    pub fn encode(self: Address) !SockAddr {
+        var result: SockAddr = .{};
         switch (self) {
             .ipv4 => |ip| {
                 const addr: *linux.sockaddr.in = @ptrCast(&result.storage);
@@ -78,7 +90,7 @@ pub const Endpoint = union(enum) {
         return result;
     }
 
-    pub fn decode(raw: *const Address) !Endpoint {
+    pub fn decode(raw: *const SockAddr) !Address {
         switch (raw.storage.family) {
             linux.AF.INET => {
                 if (raw.len < @sizeOf(linux.sockaddr.in)) return error.InvalidAddress;
@@ -104,5 +116,51 @@ pub const Endpoint = union(enum) {
             },
             else => return error.AddressFamilyNotSupported,
         }
+    }
+};
+
+/// A hostname or a concrete address. Names are stored by value so a lazy request
+/// retains its original service identity after resolution.
+pub const Endpoint = union(enum) {
+    address: Address,
+    name: Host,
+
+    pub const Host = struct {
+        bytes: [253]u8 = @splat(0),
+        len: u8,
+        port: u16,
+
+        pub fn hostname(self: *const Host) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+
+    pub fn host(name: []const u8, port: u16) !Endpoint {
+        if (Address.parse(name, port)) |address| return .{ .address = address } else |_| {}
+        _ = try std.Io.net.HostName.init(name);
+        if (name.len > @sizeOf(@FieldType(Host, "bytes"))) return error.InvalidAddress;
+        var value: Host = .{ .len = @intCast(name.len), .port = port };
+        @memcpy(value.bytes[0..name.len], name);
+        return .{ .name = value };
+    }
+
+    pub fn ip4(address: [4]u8, port: u16) Endpoint {
+        return .{ .address = .{ .ipv4 = .{ .address = address, .port = port } } };
+    }
+
+    pub fn ip6(address: [16]u8, port: u16, scope_id: u32) Endpoint {
+        return .{ .address = .{ .ipv6 = .{ .address = address, .port = port, .scope_id = scope_id } } };
+    }
+
+    pub fn parse(address: []const u8, port: u16) !Endpoint {
+        return .{ .address = try Address.parse(address, port) };
+    }
+
+    pub fn unixPath(path: []const u8) !Endpoint {
+        return .{ .address = try Address.unixPath(path) };
+    }
+
+    pub fn unixAbstract(name: []const u8) !Endpoint {
+        return .{ .address = try Address.unixAbstract(name) };
     }
 };

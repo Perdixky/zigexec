@@ -58,10 +58,9 @@ pub fn Sender(comptime Impl: type) type {
             return ex.WithStopToken(Self);
         }
 
-        pub const Split = ex.Split(Self);
-        pub const SplitWithScheduler = ex.SplitWithScheduler(Self);
-        pub fn Associate(comptime Token: type) type {
-            return ex.Associate(Self, Token);
+        pub const Shared = ex.Shared(Self);
+        pub fn Associated(comptime Token: type) type {
+            return ex.Associated(Self, Token);
         }
 
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
@@ -88,11 +87,6 @@ pub fn Sender(comptime Impl: type) type {
         pub fn bulk(self: Self, count: usize, comptime Callback: type, args: anytype) Bulk(Callback) {
             return ex.bulk(self, count, Callback, args);
         }
-        /// Compatibility aliases; prefer repeat / repeatUntil.
-        pub const repeatEffect = repeat;
-        pub const repeatEffectUntil = repeatUntil;
-        pub const RepeatEffect = Repeat;
-        pub const RepeatEffectUntil = RepeatUntil;
         pub fn repeat(self: Self) Repeat() {
             return ex.repeat(self);
         }
@@ -108,14 +102,13 @@ pub fn Sender(comptime Impl: type) type {
         pub fn withStopToken(self: Self, token: ex.StopToken) WithStopToken() {
             return ex.withStopToken(self, token);
         }
-        pub fn split(self: Self, allocator: @import("std").mem.Allocator) !Split {
+        pub fn split(self: Self, allocator: @import("std").mem.Allocator) !Shared {
             return ex.split(allocator, self);
         }
-
-        pub fn splitWithScheduler(self: Self, allocator: @import("std").mem.Allocator, scheduler: ex.StartScheduler) !SplitWithScheduler {
+        pub fn splitWithScheduler(self: Self, allocator: @import("std").mem.Allocator, scheduler: ex.StartScheduler) !Shared {
             return ex.splitWithScheduler(allocator, self, scheduler);
         }
-        pub fn associate(self: Self, token: anytype) Associate(@TypeOf(token)) {
+        pub fn associate(self: Self, token: anytype) Associated(@TypeOf(token)) {
             return ex.associate(self, token);
         }
         pub fn syncWait(self: Self, env: anytype) anyerror!?Values {

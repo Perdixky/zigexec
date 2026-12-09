@@ -27,10 +27,10 @@ test "trampoline bounds reentrant heterogeneous work and preserves queued FIFO" 
             defer self.depth -= 1;
             self.max_depth = @max(self.depth, self.max_depth);
             self.visits += 1;
-            if (self.visits < 100_000) (ex.TrampolineScheduler{}).submit(next) catch unreachable;
+            if (self.visits < 100_000) (ex.TrampolineScheduler{}).submit(next);
         }
         fn run(self: *@This()) void {
-            (ex.TrampolineScheduler{ .max_depth = 1 }).submit(&self.a) catch unreachable;
+            (ex.TrampolineScheduler{ .max_depth = 1 }).submit(&self.a);
         }
     };
     var states: [4]State = @splat(.{});
@@ -60,8 +60,8 @@ test "trampoline detaches queued nodes before callbacks destroy them" {
         second: *Node,
         fn run(task: *ex.ScheduleTask) void {
             const self: *@This() = @fieldParentPtr("task", task);
-            (ex.TrampolineScheduler{}).submit(&self.first.task) catch unreachable;
-            (ex.TrampolineScheduler{}).submit(&self.second.task) catch unreachable;
+            (ex.TrampolineScheduler{}).submit(&self.first.task);
+            (ex.TrampolineScheduler{}).submit(&self.second.task);
             std.debug.assert(self.first.result.* == 0);
         }
     };
@@ -72,8 +72,23 @@ test "trampoline detaches queued nodes before callbacks destroy them" {
     second.* = .{ .result = &result, .value = 2 };
     var root: Root = .{ .first = first, .second = second };
     // A zero stack budget also forces nested schedulers into the outer FIFO.
-    try (ex.TrampolineScheduler{ .max_stack_bytes = 0 }).submit(&root.task);
+    (ex.TrampolineScheduler{ .max_stack_bytes = 0 }).submit(&root.task);
     try t.expectEqual(12, result);
+}
+
+test "nested syncWait inside trampoline frame does not deadlock" {
+    const Inner = struct {
+        task: ex.ScheduleTask = .{ .run = run },
+        ran: bool = false,
+        fn run(task: *ex.ScheduleTask) void {
+            const self: *@This() = @fieldParentPtr("task", task);
+            const value = (ex.TrampolineScheduler{}).schedule().syncWait(.{}) catch unreachable;
+            self.ran = value != null;
+        }
+    };
+    var inner: Inner = .{};
+    (ex.TrampolineScheduler{ .max_depth = 1 }).submit(&inner.task);
+    try t.expect(inner.ran);
 }
 
 test "trampoline schedule checks cancellation when executed" {

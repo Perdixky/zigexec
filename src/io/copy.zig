@@ -71,7 +71,7 @@ fn CopyImpl(comptime Source: type, comptime Destination: type) type {
                     self.child.read.start();
                 }
                 fn queue(self: *Op) void {
-                    (ex.TrampolineScheduler{}).submit(&self.task) catch |err| switch (err) {};
+                    (ex.TrampolineScheduler{}).submit(&self.task);
                 }
                 fn resumeCopy(task: *ex.ScheduleTask) void {
                     const self: *Op = @fieldParentPtr("task", task);

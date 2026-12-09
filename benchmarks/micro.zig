@@ -135,7 +135,7 @@ fn uringScheduleSerial(context: *ex.IoUring, n: usize) !void {
 fn Lanes(comptime stoppable: bool) type {
     return struct {
         const lane_count = 256;
-        const Base = ex.RepeatUntil(ex.Then(Io.Schedule, Countdown));
+        const Base = ex.RepeatUntil(ex.Then(Io.ScheduleNop, Countdown));
         const Loop = if (stoppable) ex.WithStopToken(Base) else Base;
         const Lane = struct {
             group: *Group,

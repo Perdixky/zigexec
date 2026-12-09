@@ -547,3 +547,237 @@ test "spawn deallocates operation before releasing the scope association" {
     gate.finish();
     try t.expect(capture.finished);
 }
+
+test "associate and syncWait keep scope join pending until deferred child cleanup finishes" {
+    const DeferredCleanup = struct {
+        const DeferredGate = struct {
+            resume_fn: ?*const fn (*@This()) void = null,
+            context: ?*anyopaque = null,
+            cleaned: bool = false,
+            fn finish(self: *@This()) void {
+                const f = self.resume_fn.?;
+                self.resume_fn = null;
+                self.cleaned = true;
+                f(self);
+            }
+        };
+        gate: *DeferredGate,
+        pub const Values = Empty;
+        pub const can_error = false;
+        pub fn Operation(comptime R: type) type {
+            return struct {
+                gate: *DeferredGate,
+                receiver: ex.TypedReceiver(Empty, R),
+                pub fn start(self: *@This()) void {
+                    self.receiver.setValue(&.{});
+                }
+                pub fn cleanup(self: *@This(), continuation: anytype) void {
+                    const Box = struct {
+                        after: @TypeOf(continuation),
+                        fn run(gate: *DeferredGate) void {
+                            const box: *@This() = @ptrCast(@alignCast(gate.context.?));
+                            const after = box.after;
+                            t.allocator.destroy(box);
+                            after.run();
+                        }
+                    };
+                    const box = t.allocator.create(Box) catch unreachable;
+                    box.* = .{ .after = continuation };
+                    self.gate.context = box;
+                    self.gate.resume_fn = Box.run;
+                }
+            };
+        }
+        pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
+            out.* = .{ .gate = self.gate, .receiver = .init(receiver) };
+        }
+    };
+
+    // 1. Associated.cleanup with deferred child cleanup must hold association until continuation runs.
+    {
+        var scope: ex.SimpleCountingScope = .{};
+        defer scope.deinit();
+        var gate: DeferredCleanup.DeferredGate = .{};
+        var associated = ex.asSender(DeferredCleanup{ .gate = &gate }).associate(scope.getToken());
+        defer associated.deinit();
+        var join_capture: Capture = .{};
+        var join_op: ex.Connection(@TypeOf(scope.join()), @TypeOf(&join_capture)) = undefined;
+        ex.connectInto(&join_op, scope.join(), &join_capture);
+        join_op.start();
+
+        var op_capture: Capture = .{};
+        const sender = associated.takeSender();
+        var op: ex.Connection(@TypeOf(sender), @TypeOf(&op_capture)) = undefined;
+        ex.connectInto(&op, sender, &op_capture);
+        // Manually test Associated.cleanup directly before op completion removes the retirement.
+        var direct_scope: ex.Scope = .{};
+        const DirectReceiver = struct {
+            scope: *ex.Scope,
+            pub fn getEnv(self: @This()) ex.Env {
+                return .{ .scope = self.scope };
+            }
+            pub fn setValue(_: @This(), _: *const Empty) void {}
+            pub fn setError(_: @This(), _: anyerror) void {}
+            pub fn setStopped(_: @This()) void {}
+        };
+        var assoc2 = ex.asSender(DeferredCleanup{ .gate = &gate }).associate(scope.getToken());
+        defer assoc2.deinit();
+        const s2 = assoc2.takeSender();
+        var raw_op: ex.meta.OperationOf(@TypeOf(s2), DirectReceiver) = undefined;
+        s2.connectInto(&raw_op, DirectReceiver{ .scope = &direct_scope });
+        raw_op.start();
+        // Release the first association so raw_op holds the last association on scope.
+        op.start();
+        try t.expect(!join_capture.finished);
+
+        const After = struct {
+            ran: *bool,
+            pub fn run(self: @This()) void {
+                self.ran.* = true;
+            }
+        };
+        var cleanup_ran = false;
+        ex.cleanupOperation(&raw_op, After{ .ran = &cleanup_ran });
+        // Deferred cleanup has NOT finished yet: join must remain pending!
+        try t.expect(!cleanup_ran);
+        try t.expect(!join_capture.finished);
+        gate.finish();
+        try t.expect(cleanup_ran);
+        try t.expect(join_capture.finished);
+    }
+
+    // 2. syncWait runs deferred child cleanup BEFORE releasing CountingScope associations.
+    {
+        const CleanupTracker = struct {
+            cleaned: *std.atomic.Value(bool),
+            pub const Values = Empty;
+            pub const can_error = false;
+            pub fn Operation(comptime R: type) type {
+                return struct {
+                    cleaned: *std.atomic.Value(bool),
+                    receiver: ex.TypedReceiver(Empty, R),
+                    pub fn start(self: *@This()) void {
+                        self.receiver.setValue(&.{});
+                    }
+                    pub fn cleanup(self: *@This(), continuation: anytype) void {
+                        const Job = struct {
+                            task: ex.ScheduleTask = .{ .run = finish },
+                            cleaned: *std.atomic.Value(bool),
+                            after: @TypeOf(continuation),
+                            fn finish(task: *ex.ScheduleTask) void {
+                                const job: *@This() = @fieldParentPtr("task", task);
+                                job.cleaned.store(true, .release);
+                                const after = job.after;
+                                t.allocator.destroy(job);
+                                after.run();
+                            }
+                        };
+                        const job = t.allocator.create(Job) catch unreachable;
+                        job.* = .{ .cleaned = self.cleaned, .after = continuation };
+                        const scheduler = self.receiver.getEnv().getStartScheduler() catch unreachable;
+                        scheduler.submit(&job.task) catch unreachable;
+                    }
+                };
+            }
+            pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
+                out.* = .{ .cleaned = self.cleaned, .receiver = .init(receiver) };
+            }
+        };
+        const CheckCleaned = struct {
+            cleaned: *std.atomic.Value(bool),
+            saw_cleaned: *bool,
+            pub fn call(self: @This()) void {
+                self.saw_cleaned.* = self.cleaned.load(.acquire);
+            }
+        };
+        const JoinDone = struct {
+            done: support.Event = .{},
+            pub fn getEnv(_: *@This()) ex.Env {
+                return .{ .start_scheduler = ex.StartScheduler.init(&inline_scheduler) };
+            }
+            pub fn setValue(self: *@This(), _: *const Empty) void {
+                self.done.set();
+            }
+            pub fn setError(_: *@This(), err: anyerror) void {
+                std.debug.panic("unexpected join error {s}", .{@errorName(err)});
+            }
+            pub fn setStopped(_: *@This()) void {
+                @panic("unexpected join stop");
+            }
+        };
+        const pool = try ex.ThreadPool.init(t.allocator, 1);
+        defer pool.deinit();
+        var scope: ex.SimpleCountingScope = .{};
+        defer scope.deinit();
+        var cleaned = std.atomic.Value(bool).init(false);
+        var saw_cleaned = false;
+        var associated = ex.asSender(CleanupTracker{ .cleaned = &cleaned }).startsOn(pool.getScheduler()).associate(scope.getToken());
+        defer associated.deinit();
+        var join_done: JoinDone = .{};
+        var join: ex.Connection(@TypeOf(scope.join().then(CheckCleaned, .{ &cleaned, &saw_cleaned })), @TypeOf(&join_done)) = undefined;
+        ex.connectInto(&join, scope.join().then(CheckCleaned, .{ &cleaned, &saw_cleaned }), &join_done);
+        join.start();
+        _ = try associated.takeSender().syncWait(.{});
+        join_done.done.wait();
+        try t.expect(saw_cleaned);
+    }
+
+    // 3. spawn keeps an associated child's scope association until deferred child cleanup finishes.
+    {
+        var outer_scope: ex.SimpleCountingScope = .{};
+        defer outer_scope.deinit();
+        var inner_scope: ex.SimpleCountingScope = .{};
+        defer inner_scope.deinit();
+        var gate: DeferredCleanup.DeferredGate = .{};
+        var associated = ex.asSender(DeferredCleanup{ .gate = &gate }).associate(inner_scope.getToken());
+        defer associated.deinit();
+        var inner_join_capture: Capture = .{};
+        var inner_join: ex.Connection(@TypeOf(inner_scope.join()), @TypeOf(&inner_join_capture)) = undefined;
+        ex.connectInto(&inner_join, inner_scope.join(), &inner_join_capture);
+        inner_join.start();
+        try ex.spawn(associated.takeSender().uponError(NeverError, .{}), outer_scope.getToken(), alloc_env);
+        // Child completed and spawn entered DeferredCleanup.cleanup, which has not resumed yet.
+        try t.expect(!inner_join_capture.finished);
+        gate.finish();
+        try t.expect(inner_join_capture.finished);
+        _ = try outer_scope.join().syncWait(.{});
+    }
+}
+
+test "Semaphore.acquire and Channel.receive are directly spawnable, trampoline deep chains, and allow nested syncWait" {
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    var sem = try ex.sync.Semaphore.init(0, 1);
+    var ch = try ex.sync.Channel(u32).init(t.allocator, 1);
+    defer ch.deinit();
+    const Discard = struct {
+        pub fn call(_: @This(), _: ?u32) void {}
+    };
+    try ex.spawn(sem.acquire(), scope.getToken(), alloc_env);
+    try ex.spawn(ch.receive().then(Discard, .{}), scope.getToken(), alloc_env);
+    try sem.release();
+    ch.close();
+    _ = try scope.join().syncWait(.{});
+
+    // Deep synchronous re-entrant release chain exercises Batch.run() trampoline,
+    // including a nested syncWait on another semaphore inside the callback.
+    var chain_sem = try ex.sync.Semaphore.init(1, 1);
+    var nested_sem = try ex.sync.Semaphore.init(1, 1);
+    const Step = struct {
+        sem: *ex.sync.Semaphore,
+        nested: *ex.sync.Semaphore,
+        remaining: *usize,
+        pub fn call(self: @This()) !bool {
+            if (self.remaining.* % 500 == 0) {
+                _ = try self.nested.acquire().syncWait(.{});
+                try self.nested.release();
+            }
+            self.remaining.* -= 1;
+            try self.sem.release();
+            return self.remaining.* == 0;
+        }
+    };
+    var remaining: usize = 2000;
+    _ = try chain_sem.acquire().then(Step, .{ &chain_sem, &nested_sem, &remaining }).repeatUntil().syncWait(.{});
+    try t.expectEqual(@as(usize, 0), remaining);
+}

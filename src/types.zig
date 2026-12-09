@@ -1,10 +1,9 @@
 //! Public, exact concrete sender types. Constructors use type arguments only;
 //! their instances retain static operation layouts without allocation or erasure.
 const fluent = @import("execution/sender.zig");
-const c = @import("detail/callable.zig");
 const meta = @import("meta.zig");
-const Transform = @import("algorithms/detail/transform.zig").Transform;
-const Let = @import("algorithms/detail/let.zig").Let;
+const Transform = @import("algorithms/transform.zig").Transform;
+const Let = @import("algorithms/let.zig").Let;
 
 pub const Sender = fluent.Sender;
 pub fn Immediate(comptime Values: type) type {
@@ -23,29 +22,29 @@ pub const ReadEnv = Sender(@import("senders/read_env.zig").ReadEnv);
 pub const ReadAllocator = Sender(@import("senders/read_allocator.zig").ReadAllocator);
 
 pub fn Then(comptime S: type, comptime F: type) type {
-    return Sender(Transform(S, c.Stored(F), .value));
+    return Sender(Transform(S, F, .value));
 }
 pub fn UponError(comptime S: type, comptime F: type) type {
-    return Sender(Transform(S, c.Stored(F), .err));
+    return Sender(Transform(S, F, .err));
 }
 pub fn UponStopped(comptime S: type, comptime F: type) type {
-    return Sender(Transform(S, c.Stored(F), .stopped));
+    return Sender(Transform(S, F, .stopped));
 }
 /// Target is a factory callback type, a sender type, or a deferred subchain type.
 pub fn LetValue(comptime S: type, comptime Target: type) type {
     return Sender(@import("algorithms/let_value.zig").LetValue(S, Target));
 }
 pub fn LetError(comptime S: type, comptime F: type) type {
-    return Sender(Let(S, c.Stored(F), .err));
+    return Sender(Let(S, F, .err));
 }
 pub fn LetStopped(comptime S: type, comptime F: type) type {
-    return Sender(Let(S, c.Stored(F), .stopped));
+    return Sender(Let(S, F, .stopped));
 }
 pub fn WhenAll(comptime sender_types: anytype) type {
     return Sender(@import("algorithms/when_all.zig").WhenAll(meta.Values(sender_types)));
 }
 pub fn Bulk(comptime S: type, comptime F: type) type {
-    return Sender(@import("algorithms/bulk.zig").Bulk(S, c.Stored(F)));
+    return Sender(@import("algorithms/bulk.zig").Bulk(S, F));
 }
 pub fn WithStopToken(comptime S: type) type {
     return Sender(@import("algorithms/with_stop_token.zig").WithStopToken(S));
@@ -59,19 +58,15 @@ pub fn StartsOn(comptime Scheduler: type, comptime S: type) type {
 pub fn ContinuesOn(comptime S: type, comptime Scheduler: type) type {
     return Sender(@import("algorithms/continues_on.zig").ContinuesOn(S, Scheduler));
 }
-
 pub fn Repeat(comptime S: type) type {
     return Sender(@import("algorithms/repeat.zig").Repeat(S, false));
 }
 pub fn RepeatUntil(comptime S: type) type {
     return Sender(@import("algorithms/repeat.zig").Repeat(S, true));
 }
-
 /// Input container type preserves tuple indices or named branch tags.
 pub fn WhenAny(comptime Senders: type) type {
     return Sender(@import("algorithms/when_any.zig").WhenAny(Senders));
 }
-
-/// Compatibility aliases; prefer Repeat / RepeatUntil.
-pub const RepeatEffect = Repeat;
-pub const RepeatEffectUntil = RepeatUntil;
+pub const Shared = @import("algorithms/split.zig").Shared;
+pub const Associated = @import("algorithms/associate.zig").Associated;

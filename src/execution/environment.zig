@@ -1,5 +1,5 @@
 const std = @import("std");
-const StopToken = @import("../cancellation/token.zig");
+const StopToken = @import("../cancellation/stop.zig").StopToken;
 pub const NeverStopToken = struct {
     pub fn stopRequested(_: @This()) bool {
         return false;
@@ -49,7 +49,7 @@ pub fn normalize(env: anytype) Normalize(@TypeOf(env)) {
         if (!@hasField(Normalize(E), name)) @compileError("zigexec: unknown environment field: " ++ name);
     }
     var result: Normalize(E) = .{};
-    inline for (.{ "allocator", "start_scheduler", "stop_token", "scope" }) |name| {
+    inline for (@typeInfo(Normalize(E)).@"struct".field_names) |name| {
         if (@hasField(E, name)) {
             @field(result, name) = if (comptime std.mem.eql(u8, name, "stop_token")) canonicalToken(env.stop_token) else @field(env, name);
         }

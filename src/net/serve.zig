@@ -1,21 +1,20 @@
 const std = @import("std");
+const blocking = @import("../detail/blocking.zig");
 const ex = @import("../root.zig");
-const lifetime = @import("service_lifetime.zig");
-const net = @import("root.zig");
+const lifetime = @import("../scopes/driver.zig");
 const core = @import("../execution/protocol.zig");
+const resource = @import("../io/resource.zig");
 const callable = @import("../detail/callable.zig");
-const res = @import("../io/resource.zig");
-const os = @import("../io/linux.zig");
 const Empty = ex.Values(.{});
 const default_join_scheduler: ex.InlineScheduler = .{};
 
 pub const Options = struct {
-    listen: net.ListenOptions = .{},
     max_connections: usize = 128,
-    tcp_nodelay: bool = false,
     allocator: ?std.mem.Allocator = null,
-    pool: ?*ex.IoUring.ProvidedBufferPool = null,
+    max_sessions: ?usize = null,
+    no_buffers: ?*usize = null,
     provided_buffers: ?BufferOptions = null,
+    shutdown_timeout_ns: ?u64 = 5 * std.time.ns_per_s,
     session_errors: enum { ignore, fail_fast } = .ignore,
 };
 
@@ -26,15 +25,17 @@ pub const BufferOptions = struct {
     private_buffer_limit: ?usize = null,
 };
 
-fn Service(comptime C: type, comptime F: type) type {
-    const View = net.TcpStreamView(C);
+fn Service(comptime Listener: type, comptime F: type) type {
+    const C = Listener.Context;
+    const Owner = Listener.ConnectionOwner;
+    const View = Owner.View;
     const Result = callable.InvokeResult(F, ex.Values(.{View}));
     const Work = callable.Payload(Result);
-    const Accept = net.ListenerView(C).AcceptRaw;
+    const Accept = Listener.Accept;
     const SemaphoreAcquire = @TypeOf(@as(*ex.sync.Semaphore, undefined).acquire());
 
     return struct {
-        listener: net.ListenerView(C),
+        listener: Listener,
         options: Options,
         handler: F,
         pub const Values = Empty;
@@ -43,41 +44,26 @@ fn Service(comptime C: type, comptime F: type) type {
         const State = struct {
             options: Options,
             handler: F,
-            listener: net.ListenerView(C),
+            listener: Listener,
             scope: ex.CountingScope = .{},
             permits: ex.sync.Semaphore = undefined,
-            mutex: @import("../detail/sync.zig").Mutex = .{},
+            mutex: blocking.Mutex = .{},
             failure: ?anyerror = null,
             allocator: std.mem.Allocator = undefined,
+            pool: ?*ex.IoUring.ProvidedBufferPool = null,
+            admitted: usize = 0,
 
-            fn dispatch(self: *State, incoming: res.Acquired(C, net.Endpoint), env: ex.Env) !void {
-                errdefer os.close(incoming.fd) catch {};
-                if (env.stop_token.stopRequested()) return error.Canceled;
-                if (self.options.tcp_nodelay and incoming.meta != .unix) {
-                    const linux = std.os.linux;
-                    const one: i32 = 1;
-                    _ = try os.checked(linux.setsockopt(incoming.fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&one).ptr, @sizeOf(i32)));
-                }
-                var association = self.scope.getToken().tryAssociate();
-                if (!association.isEngaged()) return error.Canceled;
-                errdefer association.deinit();
-                const session = try self.allocator.create(Session);
-                session.* = .{
-                    .service = self,
-                    .handler = self.handler,
-                    .association = association.take(),
-                    .env = env.withStopToken(self.scope.stop.token()),
-                };
-                session.owner.adopt(incoming.context, incoming.fd);
-                var view = session.owner.view();
-                view.pool = self.options.pool;
+            fn dispatch(self: *State, session: *Session) void {
+                session.owner.setReceivePool(self.pool);
+                const view = session.owner.view();
                 const result = callable.invokeStored(&session.handler, @as(ex.Values(.{View}), .{view}));
                 const work = if (@typeInfo(Result) == .error_union) result catch |err| {
                     session.close(err);
                     return;
                 } else result;
-                ex.connectInto(&session.work, work, session);
-                session.work.start();
+                session.phase = .{ .work = undefined };
+                ex.connectInto(&session.phase.work, work, session);
+                session.phase.work.start();
             }
 
             fn recordError(self: *State, err: anyerror) void {
@@ -90,38 +76,94 @@ fn Service(comptime C: type, comptime F: type) type {
             }
 
             const Session = struct {
+                pub const defers_cleanup = true;
+                const Shutdown = ex.time.WithOptionalTimeout(C, View.ShutdownWrite);
                 service: *State,
                 env: ex.Env,
-                owner: net.TcpStream(C) = .{},
+                owner: Owner = .{},
+                admission: ?Listener.Admission,
+                accept_failure: *const fn (*anyopaque, ?anyerror) void,
                 handler: F,
                 association: ex.CountingScope.Association,
-                work: ex.Connection(Work, *Session) = undefined,
-                close_op: ex.meta.OperationOf(net.TcpStream(C).Close, CloseReceiver) = undefined,
+                // Mutually exclusive lifecycle phases share one union to keep per-session heap size compact.
+                phase: union {
+                    accept: ex.meta.OperationOf(Accept, AcceptReceiver),
+                    work: ex.Connection(Work, *Session),
+                    shutdown: ex.meta.OperationOf(Shutdown, ShutdownReceiver),
+                    close: ex.meta.OperationOf(Owner.Close, CloseReceiver),
+                } = undefined,
                 failure: ?anyerror = null,
+
+                fn begin(self: *Session) void {
+                    const accept = self.service.listener.acceptWithAdmission(&self.owner, .{ .context = self, .run = admitted });
+                    self.phase = .{ .accept = undefined };
+                    core.connectChild(&self.phase.accept, accept, AcceptReceiver{ .session = self });
+                    self.phase.accept.start();
+                }
+                fn admitted(context: *anyopaque) void {
+                    const self: *Session = @ptrCast(@alignCast(context));
+                    const admission = self.admission.?;
+                    self.admission = null;
+                    admission.run(admission.context);
+                }
+                const AcceptReceiver = struct {
+                    session: *Session,
+                    pub fn getEnv(self: @This()) ex.Env {
+                        return self.session.env;
+                    }
+                    pub fn setValue(self: @This(), _: *const Empty) void {
+                        self.session.service.dispatch(self.session);
+                    }
+                    pub fn setError(self: @This(), err: anyerror) void {
+                        self.failure(err);
+                    }
+                    pub fn setStopped(self: @This()) void {
+                        self.failure(null);
+                    }
+                    fn failure(self: @This(), err: ?anyerror) void {
+                        const session = self.session;
+                        const admission = session.admission;
+                        const notify = session.accept_failure;
+                        session.finish(if (admission == null) err else null);
+                        if (admission) |waiting| notify(waiting.context, err);
+                    }
+                };
 
                 pub fn getEnv(self: *Session) ex.Env {
                     return self.env;
                 }
                 pub fn setValue(self: *Session, _: *const Work.Values) void {
-                    ex.cleanupOperation(&self.work, Retired{ .session = self, .err = null });
+                    ex.cleanupOperation(&self.phase.work, Retired{ .session = self, .err = null });
                 }
                 pub fn setError(self: *Session, err: anyerror) void {
-                    ex.cleanupOperation(&self.work, Retired{ .session = self, .err = err });
+                    ex.cleanupOperation(&self.phase.work, Retired{ .session = self, .err = err });
                 }
                 pub fn setStopped(self: *Session) void {
-                    ex.cleanupOperation(&self.work, Retired{ .session = self, .err = null });
+                    ex.cleanupOperation(&self.phase.work, Retired{ .session = self, .err = null });
                 }
                 const Retired = struct {
                     session: *Session,
                     err: ?anyerror,
                     pub fn run(self: @This()) void {
+                        if (self.err == null and self.session.owner.needsCloseNotify()) {
+                            const session = self.session;
+                            const shutdown_sender = session.owner.view().shutdownWrite();
+                            session.phase = .{ .shutdown = undefined };
+                            core.connectChild(
+                                &session.phase.shutdown,
+                                ex.time.withOptionalTimeout(session.owner.context(), shutdown_sender, session.service.options.shutdown_timeout_ns),
+                                ShutdownReceiver{ .session = session },
+                            );
+                            return session.phase.shutdown.start();
+                        }
                         self.session.close(self.err);
                     }
                 };
                 fn close(self: *Session, err: ?anyerror) void {
                     self.failure = err;
-                    core.connectChild(&self.close_op, self.owner.close(), CloseReceiver{ .session = self });
-                    self.close_op.start();
+                    self.phase = .{ .close = undefined };
+                    core.connectChild(&self.phase.close, self.owner.close(), CloseReceiver{ .session = self });
+                    self.phase.close.start();
                 }
                 fn finish(self: *Session, close_error: ?anyerror) void {
                     const service = self.service;
@@ -132,6 +174,31 @@ fn Service(comptime C: type, comptime F: type) type {
                     service.permits.release() catch unreachable;
                     association.deinit();
                 }
+                const ShutdownReceiver = struct {
+                    session: *Session,
+                    pub fn getEnv(self: @This()) ex.Env {
+                        return self.session.env;
+                    }
+                    pub fn setValue(self: @This(), _: *const Empty) void {
+                        self.retire(null);
+                    }
+                    pub fn setError(self: @This(), err: anyerror) void {
+                        self.retire(if (err == error.WriteClosed or err == error.TimedOut) null else err);
+                    }
+                    pub fn setStopped(self: @This()) void {
+                        self.retire(null);
+                    }
+                    fn retire(self: @This(), err: ?anyerror) void {
+                        ex.cleanupOperation(&self.session.phase.shutdown, AfterShutdown{ .session = self.session, .err = err });
+                    }
+                    const AfterShutdown = struct {
+                        session: *Session,
+                        err: ?anyerror,
+                        pub fn run(self: @This()) void {
+                            self.session.close(self.err);
+                        }
+                    };
+                };
                 const CloseReceiver = struct {
                     session: *Session,
                     pub fn getEnv(_: @This()) ex.UnstoppableEnv {
@@ -152,13 +219,12 @@ fn Service(comptime C: type, comptime F: type) type {
 
         const Round = struct {
             state: *State,
-            pub const Values = Empty;
+            pub const Values = ex.Values(.{bool});
             pub fn Operation(comptime R: type) type {
                 return struct {
                     state: *State,
-                    receiver: ex.TypedReceiver(Empty, R),
+                    receiver: ex.TypedReceiver(Round.Values, R),
                     permit: ex.meta.OperationOf(SemaphoreAcquire, PermitReceiver) = undefined,
-                    accept: ex.meta.OperationOf(Accept, AcceptReceiver) = undefined,
                     const Op = @This();
 
                     pub fn start(self: *Op) void {
@@ -172,8 +238,25 @@ fn Service(comptime C: type, comptime F: type) type {
                         }
                         pub fn setValue(self: @This(), _: *const Empty) void {
                             const op = self.op;
-                            core.connectChild(&op.accept, op.state.listener.acceptRaw(), AcceptReceiver{ .op = op });
-                            op.accept.start();
+                            var association = op.state.scope.getToken().tryAssociate();
+                            if (!association.isEngaged()) {
+                                op.state.permits.release() catch unreachable;
+                                return op.receiver.setStopped();
+                            }
+                            const session = op.state.allocator.create(State.Session) catch |err| {
+                                association.deinit();
+                                op.state.permits.release() catch unreachable;
+                                return op.receiver.setError(err);
+                            };
+                            session.* = .{
+                                .service = op.state,
+                                .handler = op.state.handler,
+                                .association = association.take(),
+                                .env = self.getEnv().toDynamic().withStopToken(op.state.scope.stop.token()),
+                                .admission = .{ .context = op, .run = admitted },
+                                .accept_failure = acceptFailed,
+                            };
+                            session.begin();
                         }
                         pub fn setError(self: @This(), err: anyerror) void {
                             self.op.receiver.setError(err);
@@ -182,43 +265,31 @@ fn Service(comptime C: type, comptime F: type) type {
                             self.op.receiver.setStopped();
                         }
                     };
-                    const AcceptReceiver = struct {
-                        op: *Op,
-                        pub fn getEnv(self: @This()) ex.EnvOf(R) {
-                            return self.op.receiver.getEnv();
+                    fn admitted(context: *anyopaque) void {
+                        const op: *Op = @ptrCast(@alignCast(context));
+                        op.state.admitted += 1;
+                        const done = if (op.state.options.max_sessions) |limit| op.state.admitted >= limit else false;
+                        op.receiver.setValue(&Round.Values{done});
+                    }
+                    fn acceptFailed(context: *anyopaque, result: ?anyerror) void {
+                        const op: *Op = @ptrCast(@alignCast(context));
+                        const err = result orelse return op.receiver.setStopped();
+                        switch (err) {
+                            error.ConnectionAborted,
+                            error.ConnectionReset,
+                            error.NetworkDown,
+                            error.NetworkReset,
+                            error.NetworkUnreachable,
+                            error.HostDown,
+                            error.HostUnreachable,
+                            error.NoNetwork,
+                            error.ProtocolError,
+                            error.ProtocolUnavailable,
+                            error.Interrupted,
+                            => op.receiver.setValue(&.{false}),
+                            else => op.receiver.setError(err),
                         }
-                        pub fn setValue(self: @This(), values: *const Accept.Values) void {
-                            const op = self.op;
-                            op.state.dispatch(values[0], self.getEnv().toDynamic()) catch |err| {
-                                op.state.permits.release() catch unreachable;
-                                if (err == error.Canceled) return op.receiver.setStopped();
-                                return op.receiver.setError(err);
-                            };
-                            op.receiver.setValue(&.{});
-                        }
-                        pub fn setError(self: @This(), err: anyerror) void {
-                            const op = self.op;
-                            op.state.permits.release() catch unreachable;
-                            switch (err) {
-                                error.ConnectionAborted,
-                                error.NetworkDown,
-                                error.NetworkReset,
-                                error.NetworkUnreachable,
-                                error.HostDown,
-                                error.HostUnreachable,
-                                error.NoNetwork,
-                                error.ProtocolError,
-                                error.ProtocolUnavailable,
-                                error.Interrupted,
-                                => op.receiver.setValue(&.{}),
-                                else => op.receiver.setError(err),
-                            }
-                        }
-                        pub fn setStopped(self: @This()) void {
-                            self.op.state.permits.release() catch unreachable;
-                            self.op.receiver.setStopped();
-                        }
-                    };
+                    }
                 };
             }
             pub fn connectInto(self: Round, out: anytype, receiver: anytype) void {
@@ -227,7 +298,7 @@ fn Service(comptime C: type, comptime F: type) type {
         };
 
         pub fn Operation(comptime R: type) type {
-            const Producer = ex.Repeat(ex.Sender(Round));
+            const Producer = ex.RepeatUntil(ex.Sender(Round));
             const Running = lifetime.Running(Producer);
             return struct {
                 state: State,
@@ -248,13 +319,13 @@ fn Service(comptime C: type, comptime F: type) type {
                 }
                 pub fn start(self: *Op) void {
                     const env = self.receiver.getEnv();
+                    if (self.state.options.max_sessions == 0) return self.receiver.setValue(&.{});
                     if (env.stop_token.stopRequested()) return self.receiver.setStopped();
                     self.state.allocator = self.state.options.allocator orelse env.getAllocator() catch |err| return self.receiver.setError(err);
                     self.state.permits = ex.sync.Semaphore.init(self.state.options.max_connections, self.state.options.max_connections) catch |err| return self.receiver.setError(err);
-                    if (self.state.options.provided_buffers != null) {
+                    if (self.state.options.provided_buffers != null and !self.state.listener.owner.isTls()) {
                         if (comptime C != *ex.IoUring) return self.receiver.setError(error.OperationNotSupported);
-                        if (self.state.options.pool != null) return self.receiver.setError(error.ConflictingBufferPools);
-                        const context = self.state.listener.context;
+                        const context = self.state.listener.owner.context();
                         context.pinRetirement() catch |err| return self.receiver.setError(err);
                         context.postRetirement(&self.setup_task);
                     } else self.run();
@@ -262,7 +333,7 @@ fn Service(comptime C: type, comptime F: type) type {
 
                 fn setupPool(task: *ex.ScheduleTask) void {
                     const self: *Op = @fieldParentPtr("setup_task", task);
-                    const context = self.state.listener.context;
+                    const context = self.state.listener.owner.context();
                     const options = self.state.options.provided_buffers.?;
                     if (self.getEnv().stop_token.stopRequested()) {
                         context.unpinRetirement();
@@ -275,12 +346,12 @@ fn Service(comptime C: type, comptime F: type) type {
                     };
                     self.pool = pool;
                     self.pool.?.private_buffer_limit = options.private_buffer_limit orelse self.state.options.max_connections;
-                    self.state.options.pool = &self.pool.?;
+                    self.state.pool = &self.pool.?;
                     self.run();
                 }
 
                 fn run(self: *Op) void {
-                    const producer = ex.asSender(Round{ .state = &self.state }).repeat();
+                    const producer = ex.asSender(Round{ .state = &self.state }).repeatUntil();
                     core.connectChild(&self.running, lifetime.run(&self.state.scope, producer), self);
                     self.started = true;
                     self.running.start();
@@ -292,13 +363,14 @@ fn Service(comptime C: type, comptime F: type) type {
                     self.state.scope.deinit();
                     self.result = if (self.state.failure) |err| .{ .err = err } else result;
                     if (C == *ex.IoUring and self.pool != null)
-                        return self.state.listener.context.postRetirement(&self.retire_task);
+                        return self.state.listener.owner.context().postRetirement(&self.retire_task);
                     self.receiver.complete(&self.result);
                 }
 
                 fn retirePool(task: *ex.ScheduleTask) void {
                     const self: *Op = @fieldParentPtr("retire_task", task);
-                    const context = self.state.listener.context;
+                    const context = self.state.listener.owner.context();
+                    if (self.state.options.no_buffers) |counter| counter.* = self.pool.?.no_buffers;
                     self.pool.?.deinit();
                     self.pool = null;
                     context.unpinRetirement();
@@ -321,30 +393,14 @@ fn Service(comptime C: type, comptime F: type) type {
     };
 }
 
-fn UseListener(comptime C: type, comptime F: type) type {
-    return struct {
-        handler: F,
-        options: Options,
-        pub fn call(self: @This(), listener: net.ListenerView(C)) ServeOn(C, F) {
-            return serveOn(listener, self.options, self.handler);
-        }
-    };
+pub fn Serve(comptime Listener: type, comptime Handler: type) type {
+    return ex.Sender(resource.Guard(ex.Sender(Service(Listener, callable.Stored(Handler)))));
 }
 
-pub fn Serve(comptime C: type, comptime F: type) type {
-    return net.WithListener(C, UseListener(C, callable.Stored(F)));
-}
-
-pub fn serve(context: anytype, endpoint: net.Endpoint, options: Options, handler: anytype) Serve(@TypeOf(context), @TypeOf(handler)) {
-    return net.withListener(context, endpoint, options.listen, UseListener(@TypeOf(context), callable.Stored(@TypeOf(handler))){ .handler = handler, .options = options });
-}
-
-pub fn ServeOn(comptime C: type, comptime Handler: type) type {
-    return ex.Sender(Service(C, callable.Stored(Handler)));
-}
-
-/// Run the bounded accept loop on an already-bound listener.
-pub fn serveOn(listener: anytype, options: Options, handler: anytype) ServeOn(@FieldType(@TypeOf(listener), "context"), @TypeOf(handler)) {
-    const S = Service(@FieldType(@TypeOf(listener), "context"), callable.Stored(@TypeOf(handler)));
-    return ex.asSender(S{ .listener = listener, .options = options, .handler = handler });
+pub fn serve(listener: anytype, options: Options, handler: anytype) Serve(@TypeOf(listener), @TypeOf(handler)) {
+    return resource.guard(listener.control(), ex.asSender(Service(@TypeOf(listener), callable.Stored(@TypeOf(handler))){
+        .listener = listener,
+        .options = options,
+        .handler = handler,
+    }));
 }

@@ -4,15 +4,16 @@
 
 ## Deadlines
 
-Apply a relative timeout to a sender with `time.withTimeout`. For example, read exactly 16 bytes from an open stream and allow up to two seconds from start.
+Apply a relative timeout to a sender with `time.withTimeout`. For example, receive a message into a 16-byte slot and allow up to two seconds from start.
 
 ```zig
-const Stream = ex.net.TcpStreamView(*ex.IoUring);
-const Read = ex.time.WithTimeout(*ex.IoUring, Stream.RecvExact);
+const Stream = @TypeOf(connection);
+const Read = ex.time.WithTimeout(*ex.IoUring, Stream.Receive);
 var buffer: [16]u8 = undefined;
-const read: Read = ex.time.withTimeout(ctx, stream.recvExact(&buffer), 2 * std.time.ns_per_s);
-const values = (try read.syncWait(.{})) orelse return;
-std.debug.print("read {d} bytes\n", .{values[0]});
+var slot: Stream.Slot = .{ .storage = &buffer };
+const read: Read = ex.time.withTimeout(ctx, connection.receive(&slot, .{}), 2 * std.time.ns_per_s);
+const result = (try read.syncWait(.{})) orelse return;
+if (result[0] != .eof) std.debug.print("read {d} bytes\n", .{slot.message.payload.len});
 ```
 
 To share a deadline across steps, compute it once with `time.Instant.now().add(duration_ns)` and pass it to `time.withDeadline`. The instant uses a monotonic clock. `sleepFor(ctx, ns)` waits by duration and `sleepUntil(ctx, deadline)` waits by instant.
@@ -52,4 +53,4 @@ Use `sync.Semaphore.init(available, maximum)` when managing permits. `acquire()`
 
 ## Bound blocking system calls
 
-`io.Worker.init(allocator, threads, capacity)` bounds both executing and queued jobs. Directory enumeration and hostname resolution accept a worker. A full queue reports `WorkerQueueFull`. A stop request can prevent queued work from starting. For a running blocking call, completion waits for the call to return. Keep the worker alive through its jobs and call `deinit` after they retire.
+`io.Worker.init(allocator, threads, capacity)` bounds both executing and queued jobs. Directory enumeration and hostname resolution accept a worker. A full queue reports `WorkerQueueFull`. A stop request can prevent queued work from starting. Directory operations wait for an executing call to return. DNS can complete cancellation earlier because its blocking worker job owns its inputs and disposes of any late result. Keep the worker alive through its jobs and call `deinit` after they retire.

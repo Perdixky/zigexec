@@ -1,7 +1,8 @@
 //! Resource cleanup records, not execution reference counts. Producers must not
 //! access operation storage after signaling completion. Only resource-owning
 //! algorithms register here; ordinary I/O and scheduling incur no atomics.
-const Mutex = @import("../detail/sync.zig").Mutex;
+const std = @import("std");
+const blocking = @import("../detail/blocking.zig");
 pub const Scope = struct {
     pub const ReleaseAction = struct {
         context: ?*anyopaque = null,
@@ -11,15 +12,14 @@ pub const Scope = struct {
         }
     };
     pub const Retirement = struct {
-        next: ?*Retirement = null,
+        link: std.SinglyLinkedList.Node = .{},
         prepare: *const fn (*Retirement) ReleaseAction,
     };
-    retirement_mutex: Mutex = .{},
-    retirements: ?*Retirement = null,
+    retirement_mutex: blocking.Mutex = .{},
+    retirements: std.SinglyLinkedList = .{},
     pub fn onRetired(self: *Scope, record: *Retirement) void {
         self.retirement_mutex.lock();
-        record.next = self.retirements;
-        self.retirements = record;
+        self.retirements.prepend(&record.link);
         self.retirement_mutex.unlock();
     }
     /// An operation being reconstructed takes back its own resource record.
@@ -27,30 +27,47 @@ pub const Scope = struct {
     pub fn remove(self: *Scope, record: *Retirement) void {
         self.retirement_mutex.lock();
         defer self.retirement_mutex.unlock();
-        var link = &self.retirements;
-        while (link.*) |entry| {
-            if (entry == record) {
-                link.* = entry.next;
-                entry.next = null;
-                return;
-            }
-            link = &entry.next;
-        }
-        unreachable; // Only registered, not yet detached records can be removed.
+        self.retirements.remove(&record.link);
+        record.link = .{};
     }
     /// All producers have completed, so no registration can still be publishing.
-    /// Detach before entering user code; continuation may destroy this scope.
+    /// Plain roots may destroy this scope during continuation: detach records
+    /// first, run continuation, then release associations from stack storage.
     pub fn complete(self: *Scope, continuation: anytype) void {
-        const records = self.retirements;
-        self.retirements = null;
+        const records = self.retirements.first;
+        self.retirements = .{};
         releaseAfter(records, continuation);
     }
-    fn releaseAfter(records: ?*Retirement, continuation: anytype) void {
-        if (records) |record| {
-            const next = record.next;
-            const action = record.prepare(record);
-            releaseAfter(next, continuation);
-            action.run(); // Only stack-owned data; operation may already be gone.
-        } else continuation.run();
+    /// Cleanup-driving roots call this after child cleanup has finished: release
+    /// any remaining associations first, then tail-call continuation.
+    pub fn releaseThen(self: *Scope, continuation: anytype) void {
+        const records = self.retirements.first;
+        self.retirements = .{};
+        var current = records;
+        while (current) |link| {
+            current = link.next;
+            link.* = .{};
+            const record: *Retirement = @fieldParentPtr("link", link);
+            record.prepare(record).run();
+        }
+        continuation.run();
+    }
+    fn releaseAfter(records: ?*std.SinglyLinkedList.Node, continuation: anytype) void {
+        var actions: [32]ReleaseAction = undefined;
+        var count: usize = 0;
+        var current = records;
+        while (current) |link| {
+            current = link.next;
+            link.* = .{};
+            const record: *Retirement = @fieldParentPtr("link", link);
+            actions[count] = record.prepare(record);
+            count += 1;
+            if (count == actions.len) break;
+        }
+        if (current != null) releaseAfter(current, continuation) else continuation.run();
+        while (count > 0) {
+            count -= 1;
+            actions[count].run(); // Only stack-owned data; operation may already be gone.
+        }
     }
 };

@@ -2,10 +2,22 @@ const std = @import("std");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const receiver = @import("receiver.zig");
 const Scope = @import("scope.zig").Scope;
-const CompletionRef = @import("completion_ref.zig").CompletionRef;
+const CompletionRef = @import("completion.zig").CompletionRef;
 
-/// Eagerly connect at the final address. Completion may destroy the connection;
-/// owners may also retain it to keep borrowed result storage alive.
+fn defersCleanup(comptime R: type) bool {
+    const ReceiverType = if (@typeInfo(R) == .pointer) @typeInfo(R).pointer.child else R;
+    return switch (@typeInfo(ReceiverType)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(ReceiverType, "defers_cleanup") and ReceiverType.defers_cleanup,
+        else => false,
+    };
+}
+
+/// Eagerly connect at the final address.
+/// Plain receivers may destroy the connection inline on completion, so `Scope`
+/// detaches records before forwarding and releases them after the callback returns.
+/// Cleanup-driving root owners (`pub const defers_cleanup = true`) guarantee they
+/// call `cleanupOperation(&connection, continuation)` before destroying storage,
+/// keeping associations engaged through asynchronous child cleanup.
 pub fn Connection(comptime S: type, comptime R: type) type {
     return struct {
         state: State,
@@ -13,7 +25,18 @@ pub fn Connection(comptime S: type, comptime R: type) type {
         started: StartGuard = .{},
         const Self = @This();
         pub fn cleanup(self: *Self, continuation: anytype) void {
-            @import("cleanup.zig").cleanupOperation(&self.child, continuation);
+            if (comptime defersCleanup(R)) {
+                const ReleaseScope = struct {
+                    scope: *Scope,
+                    after: @TypeOf(continuation),
+                    pub fn run(next: @This()) void {
+                        next.scope.releaseThen(next.after);
+                    }
+                };
+                @import("cleanup.zig").cleanupOperation(&self.child, ReleaseScope{ .scope = &self.state.scope, .after = continuation });
+            } else {
+                @import("cleanup.zig").cleanupOperation(&self.child, continuation);
+            }
         }
         const State = struct {
             receiver: receiver.TypedReceiver(S.Values, R),
@@ -25,6 +48,10 @@ pub fn Connection(comptime S: type, comptime R: type) type {
             fn complete(self: *@This(), result: CompletionRef(S.Values)) void {
                 std.debug.assert(!self.completed);
                 self.completed = true;
+                if (comptime defersCleanup(R)) {
+                    self.receiver.completeRef(result);
+                    return;
+                }
                 const Forward = struct {
                     receiver: receiver.TypedReceiver(S.Values, R),
                     result: CompletionRef(S.Values),

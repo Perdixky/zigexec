@@ -1,9 +1,11 @@
 //! Backend-neutral POSIX I/O descriptions. All memory and handles are borrowed
 //! until completion; reads/writes may be short, and zero-byte reads indicate EOF.
 const std = @import("std");
+const linux = std.os.linux;
+
 pub const Handle = i32;
 pub const current_offset = std.math.maxInt(u64);
-const linux = std.os.linux;
+
 pub const Kind = enum {
     nop,
     read,
@@ -26,6 +28,7 @@ pub const Kind = enum {
     connect,
     sleep_until,
 };
+
 pub const Description = union(Kind) {
     nop,
     read: struct { fd: Handle, buffer: []u8, offset: u64 },
@@ -48,11 +51,21 @@ pub const Description = union(Kind) {
     connect: struct { fd: Handle, address: *const std.posix.sockaddr, length: std.posix.socklen_t },
     sleep_until: u64,
 };
+
 pub const Result = union(enum) { value: usize, err: anyerror, stopped };
+
 pub fn Values(comptime kind: Kind) type {
     return switch (kind) {
         .read, .write, .recv, .send, .recvmsg, .sendmsg, .poll => @Tuple(&.{usize}),
         .open_at, .accept, .accept_peer => @Tuple(&.{Handle}),
         else => @Tuple(&.{}),
+    };
+}
+
+pub fn decodeValue(comptime kind: Kind, value: usize) Values(kind) {
+    return switch (kind) {
+        .read, .write, .recv, .send, .recvmsg, .sendmsg, .poll => .{value},
+        .open_at, .accept, .accept_peer => .{@as(Handle, @intCast(value))},
+        else => .{},
     };
 }

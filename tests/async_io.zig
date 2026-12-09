@@ -69,7 +69,7 @@ fn requireLoopback() !void {
         else => return error.SocketUnavailable,
     }
     defer _ = linux.close(@intCast(fd));
-    var address = try (try ex.net.Endpoint.parse("127.0.0.1", 0)).encode();
+    var address = try (try ex.net.Address.parse("127.0.0.1", 0)).encode();
     switch (linux.errno(linux.bind(@intCast(fd), address.ptr(), address.len))) {
         .ACCES, .PERM => return error.SkipZigTest,
         .SUCCESS => {},
@@ -77,71 +77,43 @@ fn requireLoopback() !void {
     }
 }
 
-test "stream owners transfer exactly once and exchange bytes over IPv4, IPv6 and Unix" {
+test "preconnection stream owners exchange bytes over IPv4, IPv6 and Unix" {
     try requireLoopback();
     var backend: Backend = .{};
     var name: [64]u8 = undefined;
     const unique_path = try std.fmt.bufPrint(&name, "zigexec-async-test-{d}", .{linux.getpid()});
     const addresses = [_]ex.net.Endpoint{
-        try ex.net.Endpoint.parse("127.0.0.1", 0),
+        ex.net.Endpoint.ip4(.{ 127, 0, 0, 1 }, 0),
         try ex.net.Endpoint.parse("::1", 0),
         try ex.net.Endpoint.unixAbstract(unique_path),
     };
+    const format = ex.net.framing.byteStream(.{});
     for (addresses) |initial| {
-        const Listener = ex.net.Listener(C);
-        const Stream = ex.net.TcpStream(C);
-        var listener: Listener = .{};
-        var client: Stream = .{};
-        var server: Stream = .{};
-        const listen = ex.net.listen(&backend, initial, .{});
-        _ = try listen.then(Take(@FieldType(@TypeOf(listen).Values, "0"), Listener), .{&listener}).syncWait(.{});
+        const pc = ex.net.preconnectionFor(C, .{ .local = initial, .security = .plaintext }, format);
+        const P = @TypeOf(pc);
+        var listener: P.Listener = .{};
+        var client: P.Connection = .{};
+        var server: P.Connection = .{};
+        _ = try pc.listen(&backend, &listener, .{}).syncWait(Env);
         errdefer _ = listener.close().syncWait(.{}) catch {};
-        const endpoint = try listener.view().localEndpoint();
-        const dial = ex.net.dial(&backend, endpoint, .{ .deadline = ex.time.Instant.now().add(std.time.ns_per_s) });
-        // The mock timer completes inline. A synchronous successful connect wins.
-        _ = try dial.then(Take(@FieldType(@TypeOf(dial).Values, "0"), Stream), .{&client}).syncWait(.{});
+        const endpoint = try listener.localEndpoint();
+        const dial = ex.net.preconnectionFor(C, .{ .remote = .{ .address = endpoint }, .security = .plaintext }, format);
+        _ = try dial.initiate(&backend, &client, .{}).syncWait(Env);
         errdefer _ = client.close().syncWait(.{}) catch {};
-        _ = try listener.view().accept().then(Take(ex.net.Accepted(C), Stream), .{&server}).syncWait(.{});
+        _ = try listener.view().accept(&server).syncWait(Env);
         errdefer _ = server.close().syncWait(.{}) catch {};
-        _ = try client.view().sendAll("abc").syncWait(.{});
+        _ = try client.view().send("abc", .{}).syncWait(.{});
         _ = try client.view().shutdownWrite().syncWait(.{});
         var received: [3]u8 = undefined;
-        try t.expectEqual(3, (try server.view().recvExact(&received).syncWait(.{})).?[0]);
-        try t.expectEqualStrings("abc", &received);
-        const Check = struct {
-            pub fn call(_: @This(), _: []const u8) ex.JustError(.{}) {
-                return ex.justError(ex.Values(.{}), error.ExpectedEof);
-            }
-        };
-        _ = try server.view().chunks(.{}).transformEach(ex.upstream().letValue(Check, .{})).ignoreAllValues().syncWait(Env);
+        var slot: P.Connection.MessageSlot = .{ .storage = &received };
+        try t.expectEqual(ex.net.ReceiveResult.fragment, (try server.view().receive(&slot, .{}).syncWait(.{})).?[0]);
+        try t.expectEqualStrings("abc", slot.message.payload);
+        try t.expectEqual(ex.net.ReceiveResult.eof, (try server.view().receive(&slot, .{}).syncWait(.{})).?[0]);
         const stale = server.view();
         _ = try server.close().syncWait(.{});
-        try t.expectError(error.ResourceClosed, stale.recv(&received).syncWait(.{}));
+        try t.expectError(error.ResourceClosed, stale.receive(&slot, .{}).syncWait(.{}));
         _ = try client.close().syncWait(.{});
         _ = try listener.close().syncWait(.{});
-    }
-}
-
-test "UDP datagrams distinguish empty, exact-size and truncated receives" {
-    try requireLoopback();
-    var backend: Backend = .{};
-    const Socket = ex.net.DatagramSocket(C);
-    var source: Socket = .{};
-    var target: Socket = .{};
-    const bind = ex.net.bindDatagram(&backend, try ex.net.Endpoint.parse("127.0.0.1", 0), .{});
-    const Claim = Take(@FieldType(@TypeOf(bind).Values, "0"), Socket);
-    _ = try bind.then(Claim, .{&source}).syncWait(.{});
-    defer _ = source.close().syncWait(.{}) catch {};
-    _ = try bind.then(Claim, .{&target}).syncWait(.{});
-    defer _ = target.close().syncWait(.{}) catch {};
-    const peer = try target.view().localEndpoint();
-    var buffer: [3]u8 = undefined;
-    for ([_][]const u8{ "", "abc", "abcdef" }) |message| {
-        try t.expectEqual(message.len, (try source.view().sendTo(message, peer).syncWait(.{})).?[0]);
-        const result = (try target.view().recvFrom(&buffer).syncWait(.{})).?[0];
-        try t.expectEqual(@min(message.len, buffer.len), result.copied_len);
-        try t.expectEqual(message.len > buffer.len, result.truncated);
-        try t.expectEqual(try source.view().localEndpoint(), result.peer.?);
     }
 }
 
@@ -248,42 +220,26 @@ test "channel close drains buffered zero values and a canceled semaphore wait co
     _ = try semaphore.acquire().syncWait(.{});
 }
 
-test "bounded resolver parses numeric addresses and looks up localhost, sharing candidate deadline" {
+test "resolver retains service identity and observes an expired deadline" {
     var worker = try ex.io.Worker.init(t.allocator, 1, 2);
     defer worker.deinit();
-    const options: ex.net.ResolveOptions = .{ .allocator = t.allocator, .worker = &worker };
+    var backend: Backend = .{};
     const TakeAddresses = struct {
         pub fn call(_: @This(), list: ex.net.AddressList) !ex.net.Addresses {
             return list.take();
         }
     };
     for ([_][]const u8{ "127.0.0.1", "localhost" }) |host| {
-        var result = (try ex.net.resolve(host, 123, options).then(TakeAddresses, .{}).syncWait(.{})).?[0];
+        const remote = try ex.net.Endpoint.host(host, 123);
+        const pc = ex.net.preconnectionFor(C, .{ .remote = remote, .security = .plaintext }, ex.net.framing.byteStream(.{}));
+        var result = (try pc.resolve(&backend, .{ .worker = &worker }).then(TakeAddresses, .{}).syncWait(Env)).?[0];
         defer result.deinit();
         try t.expect(result.items.len > 0);
+        try t.expectEqualDeep(remote, result.identity);
+        var owner: @TypeOf(pc).Connection = .{};
+        try t.expectError(error.TimedOut, pc.initiate(&backend, &owner, .{ .worker = &worker, .deadline = .{ .nanoseconds = 0 } }).syncWait(.{}));
+        try t.expectError(error.ResourceClosed, owner.close().syncWait(.{}));
     }
-    var backend: Backend = .{};
-    const dial = ex.net.dialHost(&backend, "localhost", 1, .{ .resolve = options, .deadline = .{ .nanoseconds = 0 } });
-    const Ignore = struct {
-        pub fn call(_: @This(), _: @FieldType(@TypeOf(dial).Values, "0")) void {}
-    };
-    try t.expectError(error.TimedOut, dial.then(Ignore, .{}).syncWait(.{}));
-}
-
-test "pre-canceled service acquires no listener and service uses the shared context" {
-    var backend: Backend = .{};
-    const Handler = struct {
-        pub fn call(_: @This(), _: ex.net.TcpStreamView(C)) ex.Just(.{}) {
-            return ex.just(.{});
-        }
-    };
-    var stop: ex.StopSource = .{};
-    defer stop.deinit();
-    _ = stop.requestStop();
-    const endpoint = try ex.net.Endpoint.parse("127.0.0.1", 0);
-    try t.expectEqual(null, try ex.net.serve(&backend, endpoint, .{}, Handler{}).syncWait(.{ .stop_token = stop.token(), .allocator = t.allocator }));
-    try requireLoopback();
-    try t.expectError(error.InvalidPermitCount, ex.net.serve(&backend, endpoint, .{ .max_connections = 0 }, Handler{}).syncWait(Env));
 }
 
 test "bounded channel hands off FIFO waiters and cancellation removes the middle node" {

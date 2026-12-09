@@ -1,7 +1,10 @@
-const ex = @import("../root.zig");
+const StartGuard = @import("../detail/start_guard.zig").StartGuard;
+const traits = @import("../detail/completion_traits.zig");
+const core = @import("../execution/protocol.zig");
 const seq = @import("protocol.zig");
 const callable = @import("../detail/callable.zig");
 const isSender = @import("../detail/diagnostics.zig").isSender;
+const Empty = @Tuple(&.{});
 
 /// Apply a sender adaptor to each item sender at setNext. The source owns pacing.
 pub fn TransformEach(comptime S: type, comptime Adaptor: type) type {
@@ -11,7 +14,7 @@ pub fn TransformEach(comptime S: type, comptime Adaptor: type) type {
         source: S,
         adaptor: F,
         pub const Item = callable.InvokeResult(F, @Tuple(&.{SourceItem}));
-        pub const can_error = @hasDecl(S, "subscribeInto") and @import("../detail/completion_traits.zig").canError(S);
+        pub const can_error = seq.isSequence(S) and traits.canError(S);
         comptime {
             if (!isSender(Item)) @compileError("transformEach adaptor must return an item sender");
         }
@@ -28,24 +31,26 @@ pub fn TransformEach(comptime S: type, comptime Adaptor: type) type {
                 adaptor: F,
                 receiver: R,
                 child: seq.Subscription(S, Forward) = undefined,
+                started: StartGuard = .{},
                 const Op = @This();
 
                 pub fn start(self: *Op) void {
+                    self.started.begin();
                     self.child.start();
                 }
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    ex.cleanupOperation(&self.child, continuation);
+                    core.cleanupOperation(&self.child, continuation);
                 }
                 const Forward = struct {
                     op: *Op,
                     pub const Next = seq.NextSender(R, Item);
-                    pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                    pub fn getEnv(self: @This()) core.EnvOf(R) {
                         return self.op.receiver.getEnv();
                     }
                     pub fn setNext(self: @This(), item: SourceItem) Next {
                         return self.op.receiver.setNext(callable.invokeStored(&self.op.adaptor, .{item}));
                     }
-                    pub fn setValue(self: @This(), value: *const ex.Values(.{})) void {
+                    pub fn setValue(self: @This(), value: *const Empty) void {
                         self.op.receiver.setValue(value);
                     }
                     pub fn setError(self: @This(), err: anyerror) void {

@@ -1,4 +1,4 @@
-//! Test synchronization is independent from the library's futex implementation.
+//! Test events for coordinating worker threads.
 const std = @import("std");
 const ex = @import("zigexec");
 pub const Empty = @Tuple(&.{});

@@ -15,6 +15,7 @@ pub fn spawn(sender: anytype, token: anytype, env: anytype) !void {
     if (comptime traits.canError(S)) @compileError("zigexec.spawn: sender may complete with error; handle errors with an infallible uponError or letError before spawning");
     const Association = @TypeOf(token.tryAssociate());
     const Node = struct {
+        pub const defers_cleanup = true;
         allocator: std.mem.Allocator,
         env: E,
         association: Association,
@@ -23,13 +24,12 @@ pub fn spawn(sender: anytype, token: anytype, env: anytype) !void {
             return self.env;
         }
         pub fn setValue(self: *@This(), _: *const Empty) void {
-            defer self.completeOwnership();
+            self.completeOwnership();
         }
         pub fn setStopped(self: *@This()) void {
-            defer self.completeOwnership();
+            self.completeOwnership();
         }
-        pub fn setError(self: *@This(), err: anyerror) void {
-            defer self.completeOwnership();
+        pub fn setError(_: *@This(), err: anyerror) void {
             std.debug.panic("zigexec.spawn: sender violated can_error=false: {s}", .{@errorName(err)});
         }
         fn completeOwnership(self: *@This()) void {

@@ -3,3 +3,5 @@ zig-out/
 .serena/
 .bench-cache/
 benchmarks/__pycache__/
+
+zig-pkg/

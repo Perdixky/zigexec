@@ -3,11 +3,25 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const tls = b.option(bool, "tls", "Enable the OpenSSL network provider") orelse true;
+    const options = b.addOptions();
+    options.addOption(bool, "tls", tls);
+    const openssl = if (tls) blk: {
+        const dependency = b.lazyDependency("translate_c", .{ .optimize = .ReleaseFast }) orelse return;
+        const bindings: @import("translate_c").Translator = .init(dependency, .{
+            .c_source_file = b.path("src/net/openssl.h"),
+            .target = target,
+            .optimize = optimize,
+            .link_system_libs = &.{ .{ .name = "ssl" }, .{ .name = "crypto" } },
+        });
+        break :blk bindings.mod;
+    } else null;
     const mod = b.addModule("zigexec", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
+    configureNetwork(mod, options, openssl);
     const tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tests/root.zig"),
         .target = target,
@@ -22,6 +36,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }) });
+    configureNetwork(internal_tests.root_module, options, openssl);
     enableNewElfLinker(internal_tests);
     test_step.dependOn(&b.addRunArtifact(internal_tests).step);
 
@@ -108,19 +123,6 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(io_example);
     b.step("run-io", "Run the io_uring file pipeline").dependOn(&b.addRunArtifact(io_example).step);
     const echo_example = b.addExecutable(.{
-        .name = "zigexec-tcp-echo",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/tcp_echo.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "zigexec", .module = mod }},
-        }),
-    });
-    b.installArtifact(echo_example);
-    const run_echo = b.addRunArtifact(echo_example);
-    run_echo.addPassthruArgs();
-    b.step("run-echo", "Run the io_uring TCP echo server (pass --help for options)").dependOn(&run_echo.step);
-    const async_echo = b.addExecutable(.{
         .name = "zigexec-async-echo",
         .root_module = b.createModule(.{
             .root_source_file = b.path("examples/async_echo.zig"),
@@ -129,11 +131,12 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "zigexec", .module = mod }},
         }),
     });
-    enableNewElfLinker(async_echo);
-    b.installArtifact(async_echo);
-    const run_async_echo = b.addRunArtifact(async_echo);
-    run_async_echo.addPassthruArgs();
-    b.step("run-async-echo", "Run the scoped TCP echo server").dependOn(&run_async_echo.step);
+    if (optimize == .fast or optimize == .small) echo_example.use_llvm = true;
+    b.installArtifact(echo_example);
+    const run_echo = b.addRunArtifact(echo_example);
+    run_echo.addPassthruArgs();
+    b.step("run-echo", "Run the io_uring TCP echo server").dependOn(&run_echo.step);
+    b.step("run-async-echo", "Run the io_uring TCP echo server").dependOn(&run_echo.step);
 
     const micro = b.addExecutable(.{
         .name = "zigexec-micro",
@@ -152,18 +155,8 @@ pub fn build(b: *std.Build) void {
     bench.dependOn(&run_micro.step);
     const echo_test = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
     echo_test.addArtifactArg(echo_example);
-    const echo_unit = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/tcp_echo.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "zigexec", .module = mod }},
-        }),
-    });
-    const run_echo_unit = b.addRunArtifact(echo_unit);
     const test_echo = b.step("test-echo", "Test the TCP echo example on loopback (requires Python 3)");
     test_echo.dependOn(&echo_test.step);
-    test_echo.dependOn(&run_echo_unit.step);
     const test_provided = b.step("test-echo-multishot", "Test provided-buffer echo and buffer exhaustion on Linux 6.0+");
     const sequence_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -174,7 +167,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     enableNewElfLinker(sequence_tests);
-    test_provided.dependOn(&b.addRunArtifact(sequence_tests).step);
+    const run_sequence_tests = b.addRunArtifact(sequence_tests);
+    test_provided.dependOn(&run_sequence_tests.step);
+    all_tests.dependOn(&run_sequence_tests.step);
     for ([_][]const u8{ "--provided-single", "--multishot" }) |mode| {
         const run_provided = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
         run_provided.addArtifactArg(echo_example);
@@ -182,7 +177,26 @@ pub fn build(b: *std.Build) void {
         test_provided.dependOn(&run_provided.step);
     }
 
-    for ([_]*std.Build.Step.Compile{ tests, io_tests, example, io_example, echo_example, micro, echo_unit }) |artifact| {
+    const test_tls = b.step("test-tls", "Test OpenSSL transport with an ephemeral local CA");
+    if (tls) {
+        const tls_test = b.addExecutable(.{
+            .name = "zigexec-tls-test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/tls_network.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "zigexec", .module = mod }},
+            }),
+        });
+        enableNewElfLinker(tls_test);
+        const run_tls = b.addSystemCommand(&.{ "python3", "tests/tls_network.py" });
+        run_tls.addArtifactArg(tls_test);
+        run_tls.addArtifactArg(echo_example);
+        test_tls.dependOn(&run_tls.step);
+        all_tests.dependOn(test_tls);
+    }
+
+    for ([_]*std.Build.Step.Compile{ tests, io_tests, example, io_example, echo_example, micro }) |artifact| {
         enableNewElfLinker(artifact);
     }
 }
@@ -192,4 +206,10 @@ fn enableNewElfLinker(artifact: *std.Build.Step.Compile) void {
         artifact.use_lld = false;
         artifact.use_new_linker = true;
     }
+}
+
+fn configureNetwork(module: *std.Build.Module, options: *std.Build.Step.Options, openssl: ?*std.Build.Module) void {
+    module.link_libc = true; // System hostname resolution runs on an I/O worker.
+    module.addOptions("zigexec_options", options);
+    if (openssl) |bindings| module.addImport("openssl", bindings);
 }
