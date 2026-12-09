@@ -1,10 +1,8 @@
 const traits = @import("../detail/completion_traits.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const std = @import("std");
 const c = @import("../execution/protocol.zig");
-const schedule = @import("../execution/schedule.zig").schedule;
 pub fn ContinuesOn(comptime S: type, comptime Scheduler: type) type {
-    const ScheduledSender = @TypeOf(schedule(@as(Scheduler, undefined)));
+    const ScheduledSender = @TypeOf(@as(Scheduler, undefined).schedule());
     return struct {
         sender: S,
         scheduler: Scheduler,
@@ -62,7 +60,7 @@ pub fn ContinuesOn(comptime S: type, comptime Scheduler: type) type {
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .receiver = .init(receiver) };
             c.connectChild(&out.child, self.sender, out);
-            c.connectChild(&out.transfer, schedule(self.scheduler), Operation(@TypeOf(receiver)).TransferReceiver{ .op = out });
+            c.connectChild(&out.transfer, self.scheduler.schedule(), Operation(@TypeOf(receiver)).TransferReceiver{ .op = out });
         }
     };
 }

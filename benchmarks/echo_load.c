@@ -43,18 +43,24 @@ static void watch(int epoll_fd, Connection *c, uint32_t events) {
     struct epoll_event e = {.events = events, .data.ptr = c};
     if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, c->fd, &e)) fail("epoll_ctl MOD");
 }
-static void begin(Connection *c) {
+static void begin(Connection *c, size_t header) {
     c->sent = c->received = 0;
     c->sequence++;
-    memcpy(c->out, &c->sequence, sizeof(c->sequence));
+    memcpy(c->out + header, &c->sequence, sizeof(c->sequence));
     c->started = now_ns();
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) { fprintf(stderr, "usage: echo-load PORT CONNECTIONS BYTES\n"); return 1; }
+    if (argc != 4 && (argc != 5 || strcmp(argv[4], "--framed"))) {
+        fprintf(stderr, "usage: echo-load PORT CONNECTIONS BYTES [--framed]\n");
+        return 1;
+    }
     int port = atoi(argv[1]), count = atoi(argv[2]);
     size_t size = (size_t)strtoul(argv[3], NULL, 10);
     if (port < 1 || port > 65535 || count < 1 || count > 65536 || size < 8 || size > 1048576) return 1;
+    size_t header = argc == 5 ? sizeof(uint32_t) : 0;
+    uint32_t payload = htonl((uint32_t)size);
+    size += header;
     Connection *clients = calloc((size_t)count, sizeof(*clients));
     uint64_t *histogram = calloc(HIST_BINS, sizeof(*histogram));
     if (!clients || !histogram) fail("calloc");
@@ -74,6 +80,7 @@ int main(int argc, char **argv) {
         c->in = malloc(size);
         if (!c->out || !c->in) fail("malloc");
         for (size_t j = 0; j < size; ++j) c->out[j] = (unsigned char)(i * 37 + j * 13);
+        if (header) memcpy(c->out, &payload, header);
         c->active = true;
         struct epoll_event e = {.events = EPOLLIN | EPOLLOUT, .data.ptr = c};
         if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, c->fd, &e)) fail("epoll_ctl ADD");
@@ -87,7 +94,7 @@ int main(int argc, char **argv) {
     int sleep_error;
     while ((sleep_error = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL)) == EINTR) {}
     if (sleep_error) { errno = sleep_error; fail("clock_nanosleep"); }
-    for (int i = 0; i < count; ++i) begin(&clients[i]);
+    for (int i = 0; i < count; ++i) begin(&clients[i], header);
     int active = count;
     uint64_t completed = 0, latency_sum = 0, max_latency = 0;
     double cpu_start = 0, cpu_end = 0;
@@ -145,7 +152,7 @@ int main(int argc, char **argv) {
                     if (epoll_ctl(epoll_fd, EPOLL_CTL_DEL, c->fd, NULL)) fail("epoll_ctl DEL");
                     close(c->fd);
                 } else {
-                    begin(c);
+                    begin(c, header);
                     watch(epoll_fd, c, EPOLLIN | EPOLLOUT);
                 }
             }

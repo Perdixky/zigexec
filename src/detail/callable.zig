@@ -23,9 +23,9 @@ pub fn InvokeResult(comptime F: type, comptime Args: type) type {
     };
     if (@typeInfo(Function) != .@"fn") @compileError("callback pointer must point to a function");
     if (@typeInfo(Function).@"fn".is_generic)
-        @compileError("generic functions require their comptime identity: use ex.bind(function, .{})");
+        @compileError("generic functions require their comptime identity: use ex.Fn(function)");
     return @typeInfo(Function).@"fn".return_type orelse
-        @compileError("callback return type requires specialization; use ex.bind(function, .{})");
+        @compileError("callback return type requires specialization; use ex.Fn(function)");
 }
 
 /// Dispatch against operation-owned storage, so a factory with pointer self

@@ -3,7 +3,6 @@ const io = @import("root.zig");
 pub fn For(comptime Context: type) type {
     return struct {
         pub const ScheduleNop = io.ScheduleNop(Context);
-        pub const Schedule = ScheduleNop;
         pub fn scheduleNop(context: Context) ScheduleNop {
             return io.scheduleNop(context);
         }

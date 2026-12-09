@@ -1,6 +1,30 @@
 const std = @import("std");
 const linux = std.os.linux;
 const Request = @import("request.zig");
+const Description = @import("../../io/request.zig").Description;
+
+pub fn opcode(description: Description) linux.IORING_OP {
+    return switch (description) {
+        .nop => .NOP,
+        .read => .READ,
+        .write => .WRITE,
+        .recv => .RECV,
+        .send => .SEND,
+        .open_at => .OPENAT,
+        .close => .CLOSE,
+        .fsync => .FSYNC,
+        .accept, .accept_peer => .ACCEPT,
+        .recvmsg => .RECVMSG,
+        .sendmsg => .SENDMSG,
+        .shutdown => .SHUTDOWN,
+        .poll => .POLL_ADD,
+        .statx => .STATX,
+        .rename_at => .RENAMEAT,
+        .unlink_at => .UNLINKAT,
+        .connect => .CONNECT,
+        .sleep, .sleep_until => .TIMEOUT,
+    };
+}
 
 pub fn validate(request: *const Request) !void {
     if (request.selection != null and

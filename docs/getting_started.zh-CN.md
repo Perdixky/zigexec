@@ -4,7 +4,9 @@
 
 ## 构建仓库
 
-本页示例在 Linux 和 Zig 0.17.1 上验证过。纯 CPU 流水线也会使用 Linux 同步后端。文件和网络示例还需要系统允许使用 io_uring。
+本页示例在 Linux 和 Zig 0.17.1 上验证过。内部阻塞同步使用 Zig 标准库。文件和网络示例还需要系统允许使用 io_uring。
+
+TLS 构建需要 OpenSSL 开发头文件，由 `ziglang/translate-c` 的 Zig 0.17 分支生成绑定。纯明文构建可用 `-Dtls=false`。`zig build test-tls` 还需要 OpenSSL CLI 和 Python 3。
 
 ```sh
 git clone https://github.com/Perdixky/zigexec.git

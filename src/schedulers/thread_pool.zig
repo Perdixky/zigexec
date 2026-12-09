@@ -9,34 +9,68 @@
 //! take part in that handshake are seq_cst, so either the pusher sees a
 //! sleeper or the sleeper's final re-check sees the task.
 const std = @import("std");
-const sync = @import("../detail/sync.zig");
+const blocking = @import("../detail/blocking.zig");
 const Task = @import("../detail/task.zig").Task;
-const Scheduled = @import("../detail/scheduled.zig").Scheduled;
-const fluent = @import("../execution/sender.zig");
+const scheduled = @import("../detail/scheduled.zig");
+const Fifo = @import("../detail/fifo.zig").Fifo;
+
+const TaskQueue = Fifo(Task, "link");
 
 threadlocal var current_worker: ?*Worker = null;
 
-const capacity = 256; // Power of two: indices wrap with u32 arithmetic.
+const capacity = 256; // Power of two: indices wrap with u64 arithmetic.
 const spin_rounds = 64; // Search rounds before parking; each round scans every queue.
 const global_interval = 61; // Check the injection queue first this often, for fairness.
 
 const Worker = struct {
     pool: *ThreadPool,
     // Owner pushes at tail; the owner and thieves take at head via CAS.
-    head: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
-    tail: std.atomic.Value(u32) = .init(0),
+    // Keep head and tail together so owner pop/push and thief snapshots touch one cache line.
+    head: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+    tail: std.atomic.Value(u64) = .init(0),
     slots: [capacity]std.atomic.Value(?*Task) = @splat(.init(null)),
     ticks: u32 = 0,
     random: u32,
+    sleeper_next: ?*Worker = null,
+    woken: std.atomic.Value(u32) = .init(0),
 
-    /// Owner only. Returns false when the ring is full.
-    fn push(self: *Worker, task: *Task) bool {
-        const head = self.head.load(.acquire);
-        const tail = self.tail.load(.monotonic);
-        if (tail -% head >= capacity) return false;
+    fn storeSlot(self: *Worker, tail: u64, task: *Task) void {
         self.slots[tail % capacity].store(task, .monotonic);
         self.tail.store(tail +% 1, .seq_cst);
-        return true;
+    }
+
+    /// Owner only. Spills half the ring to the injection queue on overflow.
+    fn push(self: *Worker, task: *Task) void {
+        const head = self.head.load(.acquire);
+        const tail = self.tail.load(.monotonic);
+        if (tail -% head < capacity) {
+            self.storeSlot(tail, task);
+            return;
+        }
+        self.pushOverflow(task);
+    }
+
+    fn pushOverflow(self: *Worker, task: *Task) void {
+        var batch: TaskQueue = .{};
+        while (true) {
+            const head = self.head.load(.acquire);
+            const tail = self.tail.load(.monotonic);
+            const available = tail -% head;
+            if (available < capacity) {
+                self.storeSlot(tail, task);
+                return;
+            }
+            const count = available / 2;
+            var spill: [capacity / 2]*Task = undefined;
+            for (0..count) |i| {
+                spill[i] = self.slots[(head +% @as(u64, i)) % capacity].load(.monotonic).?;
+            }
+            if (self.head.cmpxchgWeak(head, head +% count, .acq_rel, .monotonic) != null) continue;
+            self.storeSlot(tail, task);
+            for (spill[0..count]) |item| batch.append(item);
+            break;
+        }
+        self.pool.appendGlobalBatch(&batch);
     }
 
     /// Owner only.
@@ -50,7 +84,9 @@ const Worker = struct {
     }
 
     fn isEmpty(self: *Worker) bool {
-        return self.tail.load(.seq_cst) == self.head.load(.seq_cst);
+        // Read head BEFORE tail so concurrent pushes cannot produce a false empty.
+        const head = self.head.load(.seq_cst);
+        return head == self.tail.load(.seq_cst);
     }
 
     /// Called by the owner of `self`, whose ring is empty. Moves half of the
@@ -67,8 +103,8 @@ const Worker = struct {
             // merely discards these copies.
             const own_tail = self.tail.load(.monotonic);
             for (0..count - 1) |i| {
-                const task = victim.slots[(head +% @as(u32, @intCast(i))) % capacity].load(.monotonic);
-                self.slots[(own_tail +% @as(u32, @intCast(i))) % capacity].store(task, .monotonic);
+                const task = victim.slots[(head +% @as(u64, i)) % capacity].load(.monotonic);
+                self.slots[(own_tail +% @as(u64, i)) % capacity].store(task, .monotonic);
             }
             const task = victim.slots[(head +% count -% 1) % capacity].load(.monotonic);
             if (victim.head.cmpxchgWeak(head, head +% count, .acq_rel, .monotonic) != null) continue;
@@ -125,7 +161,7 @@ const Worker = struct {
                 if (self.stealAny()) |task| return task;
                 std.atomic.spinLoopHint();
             }
-            if (!pool.park()) return null;
+            if (!pool.park(self)) return null;
         }
     }
 };
@@ -133,9 +169,9 @@ const Worker = struct {
 pub const ThreadPool = struct {
     pub const Scheduler = struct {
         pool: *ThreadPool,
-        pub const Schedule = fluent.Sender(Scheduled(Scheduler));
+        pub const Schedule = scheduled.Schedule(Scheduler);
         pub fn schedule(self: Scheduler) Schedule {
-            return fluent.asSender(Scheduled(Scheduler){ .scheduler = self });
+            return scheduled.schedule(self);
         }
         pub fn submit(self: Scheduler, task: *Task) error{SchedulerStopped}!void {
             return self.pool.submit(task);
@@ -146,15 +182,15 @@ pub const ThreadPool = struct {
     threads: []std.Thread,
     workers: []align(std.atomic.cache_line) Worker,
     // Injection queue; closed is written under mutex so no submission is lost.
-    mutex: sync.Mutex = .{},
-    global_head: ?*Task = null,
-    global_tail: ?*Task = null,
+    mutex: blocking.Mutex align(std.atomic.cache_line) = .{},
+    global: TaskQueue = .{},
     global_pending: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
     closed: std.atomic.Value(bool) = .init(false),
     // Idle coordination; read on every push, written only on state changes.
     searching: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     sleepers: std.atomic.Value(u32) = .init(0),
-    epoch: std.atomic.Value(u32) = .init(0),
+    park_mutex: blocking.Mutex align(std.atomic.cache_line) = .{},
+    sleeper_stack: ?*Worker = null,
 
     /// A fixed-size pool, allocated once at a stable address. Complete
     /// operations before deinit. Never deinit from one of this pool's workers.
@@ -199,8 +235,23 @@ pub const ThreadPool = struct {
         self.mutex.lock();
         self.closed.store(true, .seq_cst);
         self.mutex.unlock();
-        _ = self.epoch.fetchAdd(1, .release);
-        sync.wake(&self.epoch, std.math.maxInt(i32));
+        self.park_mutex.lock();
+        while (self.popSleeperLocked()) |worker| self.wakeSleeperLocked(worker);
+        self.park_mutex.unlock();
+    }
+
+    fn popSleeperLocked(self: *ThreadPool) ?*Worker {
+        const worker = self.sleeper_stack orelse return null;
+        self.sleeper_stack = worker.sleeper_next;
+        worker.sleeper_next = null;
+        _ = self.sleepers.fetchSub(1, .seq_cst);
+        return worker;
+    }
+
+    fn wakeSleeperLocked(self: *ThreadPool, worker: *Worker) void {
+        _ = self.searching.fetchAdd(1, .seq_cst);
+        worker.woken.store(1, .release);
+        blocking.io.futexWake(u32, &worker.woken.raw, 1);
     }
 
     fn submit(self: *ThreadPool, task: *Task) error{SchedulerStopped}!void {
@@ -209,7 +260,7 @@ pub const ThreadPool = struct {
                 // Accepted work always runs: this worker drains its own ring
                 // before it can observe closed and exit.
                 if (self.closed.load(.acquire)) return error.SchedulerStopped;
-                if (!worker.push(task)) self.appendGlobal(task);
+                worker.push(task);
                 self.notify();
                 return;
             }
@@ -224,16 +275,15 @@ pub const ThreadPool = struct {
         self.notify();
     }
 
-    fn appendGlobal(self: *ThreadPool, task: *Task) void {
+    fn appendGlobalBatch(self: *ThreadPool, batch: *TaskQueue) void {
         self.mutex.lock();
-        self.appendGlobalLocked(task);
+        self.global.appendBatch(batch);
+        self.global_pending.store(true, .seq_cst);
         self.mutex.unlock();
     }
 
     fn appendGlobalLocked(self: *ThreadPool, task: *Task) void {
-        task.next = null;
-        if (self.global_tail) |tail| tail.next = task else self.global_head = task;
-        self.global_tail = task;
+        self.global.append(task);
         self.global_pending.store(true, .seq_cst);
     }
 
@@ -241,10 +291,8 @@ pub const ThreadPool = struct {
         if (!self.global_pending.load(.seq_cst)) return null;
         self.mutex.lock();
         defer self.mutex.unlock();
-        const task = self.global_head orelse return null;
-        self.global_head = task.next;
-        if (self.global_head == null) {
-            self.global_tail = null;
+        const task = self.global.pop() orelse return null;
+        if (self.global.isEmpty()) {
             self.global_pending.store(false, .seq_cst);
         }
         return task;
@@ -265,8 +313,11 @@ pub const ThreadPool = struct {
     }
 
     fn wakeOne(self: *ThreadPool) void {
-        _ = self.epoch.fetchAdd(1, .release);
-        sync.wake(&self.epoch, 1);
+        self.park_mutex.lock();
+        defer self.park_mutex.unlock();
+        if (self.searching.load(.monotonic) != 0) return;
+        const worker = self.popSleeperLocked() orelse return;
+        self.wakeSleeperLocked(worker);
     }
 
     /// A searcher found a task. Pushers skipped wakeups while it searched, so
@@ -278,25 +329,33 @@ pub const ThreadPool = struct {
 
     /// Called while counted as searching. Returns true to keep searching, or
     /// false once closed and drained (searching released, not sleeping).
-    fn park(self: *ThreadPool) bool {
-        const epoch = self.epoch.load(.acquire);
+    fn park(self: *ThreadPool, worker: *Worker) bool {
+        self.park_mutex.lock();
+        worker.woken.store(0, .monotonic);
+        worker.sleeper_next = self.sleeper_stack;
+        self.sleeper_stack = worker;
         _ = self.sleepers.fetchAdd(1, .seq_cst);
         _ = self.searching.fetchSub(1, .seq_cst);
         // Read closed BEFORE checking for work: every accepted submission is
         // published before closed is set, so seeing closed implies seeing it.
         const closed = self.closed.load(.seq_cst);
         if (self.hasWork()) {
-            _ = self.sleepers.fetchSub(1, .seq_cst);
+            const popped = self.popSleeperLocked();
+            std.debug.assert(popped == worker);
             _ = self.searching.fetchAdd(1, .seq_cst);
+            self.park_mutex.unlock();
             return true;
         }
         if (closed) {
-            _ = self.sleepers.fetchSub(1, .seq_cst);
+            const popped = self.popSleeperLocked();
+            std.debug.assert(popped == worker);
+            self.park_mutex.unlock();
             return false;
         }
-        sync.wait(&self.epoch, epoch);
-        _ = self.sleepers.fetchSub(1, .seq_cst);
-        _ = self.searching.fetchAdd(1, .seq_cst);
+        self.park_mutex.unlock();
+        while (worker.woken.load(.acquire) == 0) {
+            blocking.io.futexWaitUncancelable(u32, &worker.woken.raw, 0);
+        }
         return true;
     }
 };

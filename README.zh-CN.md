@@ -8,6 +8,8 @@
 
 使用仓库已验证的 Zig 0.17.1。
 
+TLS 构建需要 OpenSSL 开发头文件，由 `ziglang/translate-c` 的 Zig 0.17 分支生成绑定。纯明文构建可用 `-Dtls=false`。`zig build test-tls` 还需要 OpenSSL CLI 和 Python 3。
+
 ```sh
 zig build run                     # 运行并行任务示例
 zig build test                    # 运行单元测试

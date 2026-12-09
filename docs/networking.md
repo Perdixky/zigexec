@@ -1,74 +1,67 @@
-# TCP, UDP, and Unix sockets
+# Networking
 
 **English** · [简体中文](networking.zh-CN.md) · [Documentation](README.md)
 
-## Serving connections
+## Configure and serve
 
-A handler receives a stream view and returns the sender for one connection. Here, every received slice is echoed back before the next item is acknowledged.
-
-The stream view exposes method results as named types. Use `Stream.SendAll` in a return declaration and `stream.sendAll(bytes)` to construct the sender. `Stream.Chunks` names the sequence returned by `stream.chunks(options)`.
+A preconnection stores the endpoints, transport, security policy, and message format by value. Creating it performs no I/O. `Endpoint` can carry a hostname and numeric port, a concrete `Address`, or a Unix name. Use `Endpoint.host`, `ip4`, `ip6`, `unixPath`, or `unixAbstract` to build it. Resolve with `pc.resolve(ctx, .{ .worker = &worker })` when you need to inspect candidates before dialing. Take the candidate list in a continuation and call `deinit` on the owned list.
 
 ```zig
-const std = @import("std");
 const ex = @import("zigexec");
-const C = *ex.IoUring;
-const Stream = ex.net.TcpStreamView(C);
+const net = ex.net;
+const format = net.framing.lengthPrefixed(.{ .prefix = .u32_be, .max_message_bytes = 64 * 1024 });
+const pc = net.preconnection(.{
+    .local = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, 9000),
+    .security = .plaintext,
+}, format);
+const P = @TypeOf(pc);
+const Stream = P.Connection.View;
 
-const EchoChunk = struct {
+const Reply = struct {
     stream: Stream,
-    pub fn call(self: @This(), bytes: []const u8) Stream.SendAll {
-        return self.stream.sendAll(bytes);
+    pub fn call(self: @This(), frame: Stream.Message) Stream.Send {
+        return self.stream.send(frame.payload, .{});
     }
 };
-
 const Echo = struct {
-    const Writes = Stream.Chunks.TransformEach(ex.Upstream.LetValue(EchoChunk));
-
+    const Writes = Stream.Messages.TransformEach(ex.Upstream.LetValue(Reply));
     pub fn call(_: @This(), stream: Stream) Writes.IgnoreAllValues {
-        const write = ex.upstream().letValue(EchoChunk, .{stream});
-        return stream.chunks(.{}).transformEach(write).ignoreAllValues();
+        return stream.messages(.{}).transformEach(ex.upstream().letValue(Reply, .{stream})).ignoreAllValues();
     }
 };
 
-pub fn main() !void {
-    const allocator = std.heap.page_allocator;
-    const ctx = try ex.IoUring.init(allocator, .{});
-    defer ctx.deinit();
-    const endpoint = try ex.net.Endpoint.parse("127.0.0.1", 9000);
-    const service: ex.net.Serve(C, Echo) = ex.net.serve(ctx, endpoint, .{ .max_connections = 128 }, Echo{});
-    _ = try service.syncWait(.{ .allocator = allocator });
+fn run(ctx: *ex.IoUring, env: ex.Env) !void {
+    var listener: P.Listener = .{};
+    _ = (try pc.listen(ctx, &listener, .{}).syncWait(env)) orelse return;
+    defer _ = listener.close().syncWait(env) catch {};
+    _ = try net.serve(listener.view(), .{ .max_connections = 256 }, Echo{}).syncWait(env);
 }
 ```
 
-The [repository example](../examples/async_echo.zig) adds a port argument and an optional multishot buffer pool. It uses `withListener` to print the bound address before starting `serveOn`. You can run it with `zig build run-async-echo -- 9000`.
+Set the port to `0` to let the OS choose one. After `listen` succeeds, read it from `listener.localEndpoint()`. The `serve` sender owns admitted sessions and joins them on completion. The handler receives a borrowed connection view. `listener.view().accept(&connection)` is available when you manage session owners yourself.
 
-`max_connections` bounds sessions admitted by the service. Set `.session_errors = .fail_fast` to stop the service on a session error. To stop a running service, supply a stop token and request stop from its owner. The service stops accepting and drains its sessions. A shared context keeps running for other services.
+Run the byte-stream [echo example](../examples/async_echo.zig) with `zig build run-async-echo -- 9000`. `--provided-single` and `--multishot` use provided buffers with the same message and echo code.
 
-The adaptor receives an item sender. Its completion acknowledges the borrowed slice after cleanup. `ignoreAllValues` returns an ordinary sender for the entire subscription. A sequence error or stopped completion takes precedence. On normal sequence completion the first item error or stop is forwarded. [stdexec transform_each](https://github.com/NVIDIA/stdexec/blob/9c452a021bec0d8ddc66d40088b5d3843e2aa24c/include/exec/sequence/transform_each.hpp) · [stdexec ignore_all_values](https://github.com/NVIDIA/stdexec/blob/9c452a021bec0d8ddc66d40088b5d3843e2aa24c/include/exec/sequence/ignore_all_values.hpp)
+## Connect and select security
 
-## Choose a transfer strategy
+Create a preconnection with `.remote` set and run `pc.initiate(ctx, &connection, options)`. `.local` optionally binds the outgoing endpoint. Hostname lookups use the system resolver on the supplied worker. The build links libc for hostname resolution even with TLS disabled. For IPv6 literals, `Address.parse("fe80::1%lo", port)` resolves the interface name locally. Use an absolute `options.deadline` to bound resolution, each candidate attempt, and the handshake. `ResourceBusy` means an acquisition or close already owns the output slot, or the slot already holds an open resource. A failed acquisition leaves the slot empty.
 
-| Goal | Entry point | Completion |
-|---|---|---|
-| Read some bytes | `stream.recv(buffer)` | Number of bytes read, or zero at EOF |
-| Read a fixed-length frame | `stream.recvExact(buffer)` | Full byte count, or `UnexpectedEof` |
-| Send the entire payload | `stream.sendAll(bytes)` | Full byte count, or an error/stop after a possible partial send |
-| Send EOF while continuing to receive | `stream.shutdownWrite()` | Empty success tuple |
-| Process an ongoing byte stream | `stream.chunks(options).transformEach(adaptor).ignoreAllValues()` | Completion after EOF, error, or stop and after outstanding acknowledgement |
+The default `.verified` client validates the original hostname or IP with OpenSSL and the system trust store. `.tls_client = &config` selects a `net.TlsClient` with a custom CA file or ALPN. `.tls_server = &config` selects a `net.TlsServer` with a certificate chain, private key, and optional ALPN. Keep these configurations and their borrowed strings alive for the senders that capture them and for any listener using them. A configured ALPN protocol is required in the negotiated session. Plaintext TCP, UDP, and Unix sockets use `.security = .plaintext`. TLS requires reliable IP streams and the OpenSSL provider. `-Dtls=false` disables the provider and secure requests report `TlsUnavailable`.
 
-TCP chunk boundaries follow receive completions. For a length-prefixed protocol, read the header with `recvExact`, validate the length, and read the body separately. A chunk slice is valid until the handler sender completes and cleans up. Copy any bytes you need after that point. A handler may finish on a different scheduler. For provided buffers, the reactor performs the buffer return.
+Each owner stays at one address until its close sender finishes. Close cancels and drains borrowed operations before releasing the descriptor and connection storage. After closing, discard the old views before reusing that owner. Keep the I/O context and any configured worker alive through their operations. A canceled blocking DNS lookup may outlive the sender, and its worker frees any late result.
 
-## Endpoints, client connections, and DNS
+## Send and receive
 
-- `Endpoint.parse("127.0.0.1", port)` and `Endpoint.parse("::1", port)` construct numeric endpoints. Numeric IPv6 scope IDs are accepted. Use `Endpoint.unixPath` or `Endpoint.unixAbstract` for Unix sockets. The application manages a filesystem socket path.
-- Use `net.withConnection(ctx, endpoint, options, handler)` for a scoped client session. Use `dial` for explicit ownership or `dialHost` for hostname lookup followed by connection attempts. Each candidate in `dialHost` shares the same deadline.
-- `listen` and `listener.accept()` hand off resources through tickets. Take a ticket into a `Listener(C)` or `TcpStream(C)` from a continuation, then borrow its view. The accept ticket exposes the peer as `ticket.metadata`. Use `listener.localEndpoint()` on a listener view to discover the port assigned for port 0. With `listener.connections()`, a sequence handler borrows each accepted connection through acknowledgement.
-- `net.resolve(host, port, .{ .allocator = allocator, .worker = &worker })` returns an address handoff. Take it with `list.take()` and release the addresses with `deinit()`. Numeric lookups bypass the worker. A running hostname query may delay cancellation or deadline completion until its blocking call returns.
+| Format | Delivery |
+|---|---|
+| `framing.lengthPrefixed` | Big-endian length followed by payload. Zero-length messages are valid. A frame above `max_message_bytes` terminates the stream. EOF inside a frame reports `IncompleteMessage`. |
+| `framing.byteStream` | Bounded fragments of an unframed stream. `view.reader()` and `view.writer()` also support `ex.io.copy`. |
+| `framing.datagram` | One native datagram per message, including empty packets. A truncated packet carries `context.truncated` and is consumed. |
 
-## Receive datagrams
+`view.send(payload, message_context)` completes after the whole message is submitted to the local transport. `view.receive(&slot, .{})` copies into `slot.storage` and reports `.message`, `.fragment`, or `.eof`. With length-prefixed framing, `MessageBufferTooSmall` keeps the frame pending so you can retry with a larger slot. `view.messages(.{})` borrows a message until its processing sender and cleanup complete. One receive or subscription and one write can be active on the same connection. A second operation in either direction reports `ResourceBusy`.
 
-Use `bindDatagram` to acquire a socket ticket. From the socket view, send one message with `sendTo(bytes, peer)` and read one with `recvFrom(buffer)`.
+`receive` and `messages` share decoder state and pending input. `partial = true` allows partial frames with a stable `context.message_id` and `context.end_of_message` on the last fragment. To send a length-prefixed frame in parts, provide the same `message_id` for each send, `total_bytes` on the first part, and `end_of_message` on the last. A canceled stream write that may already have emitted bytes terminates the transport.
 
-`copied_len` is the length available in the caller's buffer. `truncated` reports a packet that did not fit. A length of zero may be an empty datagram. An unnamed Unix peer may have no source address. See the runnable [UDP tests](../tests/async_io.zig) and [Unix datagram tests](../tests/async_io_uring.zig).
+Use `.transport = .datagram` with `framing.datagram` for UDP or Unix datagrams. A bound listener's receive sets `slot.message.context.peer`. Pass this address in `.peer` when replying. For streams, `view.shutdownWrite()` half-closes the write direction and sends TLS `close_notify` when secure. Reads can continue until the peer closes.
 
-See [backend configuration](io_uring.md) for SQ/CQ sizing and provided-buffer support.
+A custom stream framer declares `Metadata` and a connection-local `Decoder`. Its `decode` returns `framing.Progress(Metadata)` with a consumed count and borrowed payload, or the input needed to proceed. `eof` checks pending state. An optional `Outgoing` type with `encodeMessage` lets `send` accept typed messages and encode an inline prefix plus a borrowed body. Those encoders accept complete messages.

@@ -1,7 +1,7 @@
 const std = @import("std");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
+const blocking = @import("../detail/blocking.zig");
 const c = @import("../execution/protocol.zig");
-const sync = @import("../detail/sync.zig");
 const fluent = @import("../execution/sender.zig");
 const StartScheduler = @import("../schedulers/start_scheduler.zig");
 
@@ -9,7 +9,7 @@ const StartScheduler = @import("../schedulers/start_scheduler.zig");
 /// deinit() exactly once per owner, and sender() for a borrowed sender view.
 /// Any subscriber's stop request requests stop of the shared upstream operation.
 pub fn Shared(comptime S: type) type {
-    const retains_result = @import("../execution/borrowed_io_result.zig").contains(S.Values);
+    const retains_result = @import("../execution/borrowed_result.zig").contains(S.Values);
     return struct {
         state: *State,
         const Self = @This();
@@ -19,19 +19,20 @@ pub fn Shared(comptime S: type) type {
         // The heterogeneous subscription queue erases only queue notification,
         // not the receiver stored in each concrete subscription operation.
         const Waiter = struct {
-            next: ?*Waiter = null,
+            link: std.SinglyLinkedList.Node = .{},
             notify: *const fn (*Waiter, *const Result) void,
         };
         const State = struct {
+            pub const defers_cleanup = true;
             allocator: std.mem.Allocator,
             start_scheduler: ?StartScheduler,
             references: std.atomic.Value(usize) = .init(1),
-            mutex: sync.Mutex = .{},
+            mutex: blocking.Mutex = .{},
             operation: @import("../execution/connect.zig").Connection(S, *State) = undefined,
             stop: c.StopSource = .{},
             started: bool = false,
             result: ?Result = null,
-            waiters: ?*Waiter = null,
+            waiters: std.SinglyLinkedList = .{},
 
             fn retain(self: *State) void {
                 _ = self.references.fetchAdd(1, .monotonic);
@@ -68,14 +69,15 @@ pub fn Shared(comptime S: type) type {
                 std.debug.assert(self.result == null);
                 self.result = result;
                 var waiters = self.waiters;
-                self.waiters = null;
+                self.waiters = .{};
                 self.mutex.unlock();
                 // Detached waiters each retain State. Release the upstream
                 // reference before notification so completed subscribers can
                 // deterministically retire the shared operation.
                 self.release();
-                while (waiters) |waiter| {
-                    waiters = waiter.next;
+                while (waiters.popFirst()) |link| {
+                    link.* = .{};
+                    const waiter: *Waiter = @fieldParentPtr("link", link);
                     waiter.notify(waiter, &result);
                 }
             }
@@ -120,8 +122,7 @@ pub fn Shared(comptime S: type) type {
                             state.started = true;
                             state.retain(); // Independent lifetime for the upstream.
                         }
-                        self.waiter.next = state.waiters;
-                        state.waiters = &self.waiter;
+                        state.waiters.prepend(&self.waiter.link);
                         state.mutex.unlock();
                         if (first) {
                             state.operation.start();

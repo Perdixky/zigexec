@@ -99,6 +99,8 @@ def main():
     args.output=args.output.resolve()
     manifest_path=CACHE/'kernel-probe/build.json'
     if not args.measure:
+        if not (ROOT / "examples/tcp_echo.zig").exists():
+            parser.error("Use the Git revision referenced by the historical kernel probe report to rebuild its variants.")
         original=json.loads((CACHE/'build.json').read_text())
         for relative,digest in original['source_sha256'].items():
             if hashlib.sha256((ROOT/relative).read_bytes()).hexdigest()!=digest:raise RuntimeError(f'source changed: {relative}')

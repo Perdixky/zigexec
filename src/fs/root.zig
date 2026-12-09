@@ -3,11 +3,10 @@ const std = @import("std");
 const ex = @import("../root.zig");
 const PullSequence = @import("../seq/pull.zig").Pull;
 const linux = std.os.linux;
-const os = @import("../io/linux.zig");
+const os = @import("../os/linux.zig");
 const res = @import("../io/resource.zig");
-const raw = @import("../io/sender.zig");
 const prep = @import("../io/prepared.zig");
-const Guarded = @import("../seq/guarded.zig").Guarded;
+const Guarded = @import("../io/guarded_sequence.zig").Guarded;
 const callable = @import("../detail/callable.zig");
 pub const cwd = linux.AT.FDCWD;
 
@@ -38,9 +37,6 @@ pub fn FileView(comptime C: type) type {
         pub const Fsync = ex.Sender(res.Guard(ex.io.Fsync(C)));
         pub const Readable = ex.Sender(res.Guard(ex.io.Readable(C)));
         pub const Writable = ex.Sender(res.Guard(ex.io.Writable(C)));
-
-        pub const Read = ReadSome;
-        pub const Write = WriteSome;
 
         pub fn readAt(self: Self, data: []u8, offset: u64) ReadAt {
             return res.guard(self.control, ex.io.readSome(self.context, self.fd, data, offset));
@@ -190,9 +186,9 @@ fn Directory(comptime C: type) type {
             }
         };
 
-        pub fn pull(self: *Self) ex.Sender(res.Guard(ex.io.Worker.Job(Next))) {
+        pub fn pull(self: *Self) ex.io.Worker.Job(Next) {
             const worker = if (self.cursor == self.count) self.options.worker else null;
-            return res.guard(self.dir.control, ex.io.Worker.job(worker, Next{ .producer = self }));
+            return ex.io.Worker.job(worker, Next{ .producer = self });
         }
     };
 }
@@ -205,22 +201,20 @@ pub fn DirView(comptime C: type) type {
         const Self = @This();
 
         pub const StatAt = ex.Sender(res.Guard(ex.Sender(prep.Prepared(C, .statx, Stat))));
-        pub const RenameAt = ex.Sender(res.Guard(ex.Sender(res.Guard(Rename))));
-        pub const UnlinkAt = ex.Sender(res.Guard(ex.Sender(raw.Sender(C, .unlink_at))));
+        pub const RenameAt = ex.Sender(res.Guard(ex.Sender(res.Guard(ex.io.RenameAt(C)))));
+        pub const UnlinkAt = ex.Sender(res.Guard(ex.io.UnlinkAt(C)));
         pub const Fsync = FileView(C).Fsync;
         pub const Entries = Guarded(PullSequence(Directory(C)));
-
-        const Rename = ex.Sender(raw.Sender(C, .rename_at));
 
         pub fn statAt(self: Self, path: [:0]const u8, options: StatOptions) StatAt {
             return res.guard(self.control, prep.make(.statx, self.context, Stat{ .fd = self.fd, .path = path, .options = options }));
         }
         pub fn renameAt(self: Self, path: [:0]const u8, destination: Self, new_path: [:0]const u8, flags: u32) RenameAt {
-            const sender = raw.make(.rename_at, self.context, .{ .rename_at = .{ .from_dir = self.fd, .from = path, .to_dir = destination.fd, .to = new_path, .flags = flags } });
+            const sender = ex.io.renameAt(self.context, self.fd, path, destination.fd, new_path, flags);
             return res.guard(self.control, res.guard(destination.control, sender));
         }
         pub fn unlinkAt(self: Self, path: [:0]const u8, flags: u32) UnlinkAt {
-            return res.guard(self.control, raw.make(.unlink_at, self.context, .{ .unlink_at = .{ .dir = self.fd, .path = path, .flags = flags } }));
+            return res.guard(self.control, ex.io.unlinkAt(self.context, self.fd, path, flags));
         }
         pub fn fsync(self: Self) Fsync {
             return res.guard(self.control, ex.io.fsync(self.context, self.fd));

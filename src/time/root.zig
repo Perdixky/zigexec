@@ -1,6 +1,7 @@
 const std = @import("std");
 const ex = @import("../root.zig");
 const PullSequence = @import("../seq/pull.zig").Pull;
+const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const core = @import("../execution/protocol.zig");
 const raw = @import("../io/sender.zig");
 const linux = std.os.linux;
@@ -53,12 +54,14 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
                 child: ex.meta.OperationOf(Race, *Op) = undefined,
                 connected: bool = false,
                 receiver: ex.TypedReceiver(Values, R),
+                started: StartGuard = .{},
                 const Op = @This();
 
                 pub fn getEnv(self: *Op) ex.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn start(self: *Op) void {
+                    self.started.begin();
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     const now = Instant.now();
                     const deadline = switch (self.sender.limit) {
@@ -91,10 +94,81 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
     };
 }
 
+pub fn OptionalDeadline(comptime Context: type, comptime Target: type) type {
+    const Timed = WithDeadline(Context, Target);
+    return struct {
+        context: Context,
+        target: Target,
+        limit: ?Limit,
+        pub const Values = Target.Values;
+        const Self = @This();
+
+        pub fn Operation(comptime R: type) type {
+            return struct {
+                sender: Self,
+                receiver: ex.TypedReceiver(Values, R),
+                child: union {
+                    plain: ex.meta.OperationOf(Target, *Op),
+                    timed: ex.meta.OperationOf(Timed, *Op),
+                } = undefined,
+                mode: enum(u8) { idle, plain, timed } = .idle,
+                started: StartGuard = .{},
+                const Op = @This();
+
+                pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                    return self.receiver.getEnv();
+                }
+                pub fn start(self: *Op) void {
+                    self.started.begin();
+                    if (self.sender.limit) |limit| {
+                        self.child = .{ .timed = undefined };
+                        core.connectChild(&self.child.timed, ex.asSender(Deadline(Context, Target){
+                            .context = self.sender.context,
+                            .target = self.sender.target,
+                            .limit = limit,
+                        }), self);
+                        self.mode = .timed;
+                        self.child.timed.start();
+                    } else {
+                        self.child = .{ .plain = undefined };
+                        core.connectChild(&self.child.plain, self.sender.target, self);
+                        self.mode = .plain;
+                        self.child.plain.start();
+                    }
+                }
+                pub fn cleanup(self: *Op, continuation: anytype) void {
+                    switch (self.mode) {
+                        .idle => continuation.run(),
+                        .plain => ex.cleanupOperation(&self.child.plain, continuation),
+                        .timed => ex.cleanupOperation(&self.child.timed, continuation),
+                    }
+                }
+                pub fn setValue(self: *Op, value: *const Values) void {
+                    self.receiver.setValue(value);
+                }
+                pub fn setError(self: *Op, err: anyerror) void {
+                    self.receiver.setError(err);
+                }
+                pub fn setStopped(self: *Op) void {
+                    self.receiver.setStopped();
+                }
+            };
+        }
+        pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
+            out.* = .{ .sender = self, .receiver = .init(receiver) };
+        }
+    };
+}
+
 pub fn WithDeadline(comptime Context: type, comptime Target: type) type {
     return ex.Sender(Deadline(Context, Target));
 }
 pub const WithTimeout = WithDeadline;
+
+pub fn WithOptionalDeadline(comptime Context: type, comptime Target: type) type {
+    return ex.Sender(OptionalDeadline(Context, Target));
+}
+pub const WithOptionalTimeout = WithOptionalDeadline;
 
 pub fn withDeadline(context: anytype, target: anytype, deadline: Instant) WithDeadline(@TypeOf(context), @TypeOf(target)) {
     const D = Deadline(@TypeOf(context), @TypeOf(target));
@@ -104,6 +178,16 @@ pub fn withDeadline(context: anytype, target: anytype, deadline: Instant) WithDe
 pub fn withTimeout(context: anytype, target: anytype, nanoseconds: u64) WithTimeout(@TypeOf(context), @TypeOf(target)) {
     const D = Deadline(@TypeOf(context), @TypeOf(target));
     return ex.asSender(D{ .context = context, .target = target, .limit = .{ .relative = nanoseconds } });
+}
+
+pub fn withOptionalDeadline(context: anytype, target: anytype, deadline: ?Instant) WithOptionalDeadline(@TypeOf(context), @TypeOf(target)) {
+    const D = OptionalDeadline(@TypeOf(context), @TypeOf(target));
+    return ex.asSender(D{ .context = context, .target = target, .limit = if (deadline) |d| .{ .absolute = d } else null });
+}
+
+pub fn withOptionalTimeout(context: anytype, target: anytype, nanoseconds: ?u64) WithOptionalTimeout(@TypeOf(context), @TypeOf(target)) {
+    const D = OptionalDeadline(@TypeOf(context), @TypeOf(target));
+    return ex.asSender(D{ .context = context, .target = target, .limit = if (nanoseconds) |ns| .{ .relative = ns } else null });
 }
 
 pub const Tick = struct { scheduled: Instant, missed: u64 };

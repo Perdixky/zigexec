@@ -1,4 +1,3 @@
-const std = @import("std");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const c = @import("../execution/protocol.zig");
 pub const ReadEnv = struct {

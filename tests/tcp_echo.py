@@ -1,4 +1,4 @@
-"""Loopback smoke tests: python3 tests/tcp_echo.py zig-out/bin/zigexec-tcp-echo."""
+"""Loopback smoke tests: python3 tests/tcp_echo.py zig-out/bin/zigexec-async-echo."""
 import concurrent.futures
 import re
 import select
@@ -181,7 +181,7 @@ def multishot_pressure(binary):
 
 
 if __name__ == "__main__":
-    binary = sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/zigexec-tcp-echo"
+    binary = sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/zigexec-async-echo"
     opts = sys.argv[2:]
     main(binary, opts)
     if "--multishot" in opts:

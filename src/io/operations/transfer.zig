@@ -81,7 +81,7 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
                     std.debug.assert(count <= self.sender.buffer.len - self.output[0]);
                     self.output[0] += count;
                     if (self.output[0] == self.sender.buffer.len) return self.receiver.setValue(&self.output);
-                    (ex.TrampolineScheduler{}).submit(&self.resume_task) catch |err| switch (err) {};
+                    (ex.TrampolineScheduler{}).submit(&self.resume_task);
                 }
                 pub fn setError(self: *Op, err: anyerror) void {
                     self.receiver.setError(err);
@@ -106,4 +106,7 @@ pub fn writeAll(context: anytype, fd: io.Handle, buffer: []const u8, offset: u64
 /// Fill the slice from a connected byte stream. Zero bytes before it is full means EOF.
 pub fn recvExact(context: anytype, fd: io.Handle, buffer: []u8) io.RecvExact(@TypeOf(context)) {
     return ex.asSender(Transfer(@TypeOf(context), .recv){ .context = context, .fd = fd, .buffer = buffer });
+}
+pub fn sendAll(context: anytype, fd: io.Handle, buffer: []const u8, flags: u32) io.SendAll(@TypeOf(context)) {
+    return ex.asSender(Transfer(@TypeOf(context), .send){ .context = context, .fd = fd, .buffer = buffer, .flags = flags });
 }

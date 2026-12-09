@@ -42,7 +42,10 @@ pub fn main() void {
 
 
 def main():
-    source = (ROOT / "examples/tcp_echo.zig").read_text()
+    legacy = ROOT / "examples/tcp_echo.zig"
+    if not legacy.is_file():
+        raise SystemExit("Run this historical layout probe from the Git revision referenced by its benchmark report.")
+    source = legacy.read_text()
     signature = "pub fn main(init: std.process.Init.Minimal) !void {"
     if source.count(signature) != 1:
         raise RuntimeError("echo example entry point changed")

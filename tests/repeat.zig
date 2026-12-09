@@ -313,11 +313,6 @@ test "nested repeats share a trampoline and reconnect safely while queued" {
     try t.expectEqual(1000, outer);
 }
 
-test "old repeat names remain aliases of the canonical API" {
-    try t.expectEqual(ex.Repeat(ex.Just(.{})), ex.RepeatEffect(ex.Just(.{})));
-    try t.expect((try ex.just(true).repeatEffectUntil().syncWait(.{})) != null);
-}
-
 const CleanupProbe = struct {
     state: *State,
     pub const Values = ex.Values(.{bool});

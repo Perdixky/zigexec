@@ -15,26 +15,25 @@ pub fn cleanupOperations(operations: anytype, continuation: anytype) void {
 
 /// Clean up the operations stored in a tuple in field order.
 pub fn cleanupOperationTuple(operations: anytype, continuation: anytype) void {
-    const Tuple = @typeInfo(@TypeOf(operations)).pointer.child;
-    const Pointers = comptime blk: {
-        const types = @typeInfo(Tuple).@"struct".field_types;
-        var pointers: [types.len]type = undefined;
-        for (types, 0..) |Op, i| pointers[i] = *Op;
-        break :blk @Tuple(&pointers);
-    };
-    var pointers: Pointers = undefined;
-    inline for (operations, 0..) |*operation, i| pointers[i] = operation;
-    cleanupOperations(pointers, continuation);
+    cleanupAt(operations, 0, continuation);
 }
 
 fn cleanupAt(operations: anytype, comptime index: usize, continuation: anytype) void {
-    if (index == operations.len) return continuation.run();
+    const is_tuple_ptr = @typeInfo(@TypeOf(operations)) == .pointer;
+    const Tuple = if (is_tuple_ptr) @typeInfo(@TypeOf(operations)).pointer.child else @TypeOf(operations);
+    const fields = @typeInfo(Tuple).@"struct".field_types;
+    comptime var next_idx = index;
+    inline while (next_idx < fields.len) : (next_idx += 1) {
+        const Op = if (is_tuple_ptr) fields[next_idx] else @typeInfo(fields[next_idx]).pointer.child;
+        if (@hasDecl(Op, "cleanup")) break;
+    }
+    if (next_idx == fields.len) return continuation.run();
     const Next = struct {
         operations: @TypeOf(operations),
         continuation: @TypeOf(continuation),
         pub fn run(self: @This()) void {
-            cleanupAt(self.operations, index + 1, self.continuation);
+            cleanupAt(self.operations, next_idx + 1, self.continuation);
         }
     };
-    cleanupOperation(operations[index], Next{ .operations = operations, .continuation = continuation });
+    operations[next_idx].cleanup(Next{ .operations = operations, .continuation = continuation });
 }

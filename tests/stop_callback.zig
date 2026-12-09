@@ -196,3 +196,59 @@ test "callbacks support recursive requests and registration during dispatch" {
     _ = source.requestStop();
     try t.expectEqual(2, state.calls);
 }
+
+test "withStopToken resolves effective stop token before connecting child sender" {
+    const CaptureAtConnect = struct {
+        pub const Values = ex.Values(.{});
+        pub fn Operation(comptime R: type) type {
+            return struct {
+                receiver: ex.TypedReceiver(Values, R),
+                cached_token: ex.StopToken = .{},
+                callback: ex.StopCallback = .{},
+                pub fn start(self: *@This()) void {
+                    if (self.cached_token.stopRequested()) return self.receiver.setStopped();
+                    self.callback.init(self.cached_token, self, onStop);
+                }
+                fn onStop(ctx: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx));
+                    self.callback.deinit();
+                    self.receiver.setStopped();
+                }
+            };
+        }
+        pub fn connectInto(_: @This(), out: anytype, receiver: anytype) void {
+            out.* = .{ .receiver = .init(receiver) };
+            // Read getEnv().stop_token during connectInto (before start).
+            out.cached_token = out.receiver.getEnv().toDynamic().stop_token;
+        }
+    };
+    var outer: ex.StopSource = .{};
+    defer outer.deinit();
+    var added: ex.StopSource = .{};
+    defer added.deinit();
+    const Receiver = struct {
+        token: ex.StopToken,
+        stopped: bool = false,
+        pub fn getEnv(self: *@This()) ex.Env {
+            return .{ .stop_token = self.token };
+        }
+        pub fn setValue(_: *@This(), _: *const ex.Values(.{})) void {
+            @panic("unexpected value");
+        }
+        pub fn setError(_: *@This(), _: anyerror) void {
+            @panic("unexpected error");
+        }
+        pub fn setStopped(self: *@This()) void {
+            self.stopped = true;
+        }
+    };
+    const sender = ex.asSender(CaptureAtConnect{}).withStopToken(added.token());
+    var receiver: Receiver = .{ .token = outer.token() };
+    var op: ex.Connection(@TypeOf(sender), *Receiver) = undefined;
+    ex.connectInto(&op, sender, &receiver);
+    op.start();
+    try t.expect(!receiver.stopped);
+    // Requesting stop on the OUTER token must reach the token captured at connectInto.
+    _ = outer.requestStop();
+    try t.expect(receiver.stopped);
+}

@@ -1,6 +1,5 @@
 const traits = @import("../detail/completion_traits.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const std = @import("std");
 const c = @import("../execution/protocol.zig");
 pub fn Bulk(comptime S: type, comptime F: type) type {
     const Args = @TypeOf(.{@as(usize, 0)} ++ @as(S.Values, undefined));
@@ -57,6 +56,6 @@ pub fn Bulk(comptime S: type, comptime F: type) type {
 
 /// Sequential bulk on the predecessor's completion thread. Use whenAll and
 /// startsOn for parallel branches; bulk itself makes no parallelism guarantee.
-pub fn bulk(sender: anytype, count: usize, callback: anytype) Bulk(@TypeOf(sender), c.Stored(@TypeOf(callback))) {
+pub fn bulk(sender: anytype, count: usize, callback: anytype) Bulk(@TypeOf(sender), @TypeOf(callback)) {
     return .{ .sender = sender, .count = count, .callback = callback };
 }

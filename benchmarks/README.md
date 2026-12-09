@@ -25,7 +25,7 @@ zig build bench -Doptimize=ReleaseFast -Dcpu=native -- io_uring
 
 ## 复现跨库 TCP echo 对照
 
-`build.py` 使用固定版本的比较依赖和编译器并写入 `.bench-cache/`。它仍要求历史对照使用的 Zig `0.17.0-dev.2127+e90365cd5`，可用 `--zig` 提供该编译器的路径。跨库构建还需要 Linux x86-64、Python 3.12+、Git、C 编译器和 `taskset`。
+`build.py` 使用固定版本的比较依赖和编译器并写入 `.bench-cache/`。当前构建使用 `.zigversion` 中的 Zig，可用 `--zig` 指定路径。历史结果保留对应提交、编译器和构建参数。跨库构建还需要 Linux x86-64、Python 3.12+、Git、C 编译器和 `taskset`。
 
 ```sh
 python3 benchmarks/build.py --zig /path/to/pinned/zig
@@ -36,3 +36,15 @@ python3 benchmarks/run.py --server-cpu 1 --client-cpus 2,3,4,5 --output /tmp/zig
 CPU 编号按本机可用物理核调整。 `run.py` 先验证分片、半关闭和并发连接，再使用原生负载器校验每次回显。吞吐计入完整回显，p99 是往返延迟。使用 `--libraries zigexec` 或 `--scenarios 64:1,262144:32` 缩小测量范围。硬件计数见 `python3 benchmarks/profile.py --help`。
 
 较早的实现演进见 [2026-09-23 报告](PERFORMANCE.zh-CN.md)与 [stdexec 优化记录](STDEXEC.zh-CN.md)。
+
+### 网络 API 切换对照
+
+```sh
+python3 benchmarks/build.py --zigexec-only --baseline-ref 8034378
+python3 benchmarks/run.py --libraries baseline,zigexec --server-arg=--tcp-nodelay --scenarios 64:1,64:32,64:256,4096:1,4096:32,4096:256,262144:1,262144:32,262144:256
+python3 benchmarks/run.py --libraries baseline,zigexec --server-arg=--tcp-nodelay --framed --scenarios 64:32,4096:32,262144:32
+```
+
+`--framed` 在客户端按同一线协议向两版发送大端长度前缀。新服务解码并重编码，旧服务回显原始字节。历史源码布局或后端消融脚本从各报告对应的 Git 提交运行。
+
+[网络 API 切换验收数据](results/2026-12-07-network-api.md)包含旧手写服务、旧结构化服务、新消息服务及 TLS 的对照。

@@ -7,12 +7,13 @@
 用 `time.withTimeout` 为 sender 设置相对超时。示例从已打开的流中精确读取 16 字节，从启动起最多等待两秒。
 
 ```zig
-const Stream = ex.net.TcpStreamView(*ex.IoUring);
-const Read = ex.time.WithTimeout(*ex.IoUring, Stream.RecvExact);
+const Stream = @TypeOf(connection);
+const Read = ex.time.WithTimeout(*ex.IoUring, Stream.Receive);
 var buffer: [16]u8 = undefined;
-const read: Read = ex.time.withTimeout(ctx, stream.recvExact(&buffer), 2 * std.time.ns_per_s);
-const values = (try read.syncWait(.{})) orelse return;
-std.debug.print("read {d} bytes\n", .{values[0]});
+var slot: Stream.Slot = .{ .storage = &buffer };
+const read: Read = ex.time.withTimeout(ctx, connection.receive(&slot, .{}), 2 * std.time.ns_per_s);
+const result = (try read.syncWait(.{})) orelse return;
+if (result[0] != .eof) std.debug.print("read {d} bytes\n", .{slot.message.payload.len});
 ```
 
 多个步骤共用截止时间时，先通过 `time.Instant.now().add(duration_ns)` 计算一次，再传给 `time.withDeadline`。时间点基于单调时钟。 `sleepFor(ctx, ns)` 等待一段时长，`sleepUntil(ctx, deadline)` 等待指定时间点。
@@ -52,4 +53,4 @@ const end = (try messages.receive().syncWait(.{})).?[0]; // null
 
 ## 限制阻塞任务
 
-`io.Worker.init(allocator, threads, capacity)` 的容量包括执行中和排队中的任务。目录枚举和域名解析都接收 worker。队列满时返回 `WorkerQueueFull`。取消可以阻止排队任务启动，已经运行的阻塞调用要等返回后才完成。让 worker 存活到相关任务收尾，再调用 `deinit`。
+`io.Worker.init(allocator, threads, capacity)` 的容量包括执行中和排队中的任务。目录枚举和域名解析都接收 worker。队列满时返回 `WorkerQueueFull`。取消可以阻止排队任务启动，目录操作要等正在执行的调用返回。DNS 任务可以提前报告取消，由 worker 回收迟到的结果。让 worker 存活到相关任务收尾，再调用 `deinit`。

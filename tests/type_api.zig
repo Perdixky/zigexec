@@ -176,21 +176,28 @@ test "I/O named types match every constructor without running I/O" {
     try t.expectEqual(Io.SleepFor, M.ReturnOf(ex.io.sleepFor, .{ *ex.IoUring, u64 }));
     try t.expectEqual(Io.Accept, M.ReturnOf(ex.io.accept, .{ *ex.IoUring, i32, u32 }));
     try t.expectEqual(Io.Connect, M.ReturnOf(ex.io.connect, .{ *ex.IoUring, i32, *const std.posix.sockaddr, std.posix.socklen_t }));
-    try t.expectEqual(Io.Schedule, M.ReturnOf(ex.IoUring.Scheduler.scheduleNop, .{ex.IoUring.Scheduler}));
+    try t.expectEqual(Io.ScheduleNop, M.ReturnOf(ex.IoUring.Scheduler.scheduleNop, .{ex.IoUring.Scheduler}));
 }
 
-test "TCP stream methods return their named sender and sequence types" {
+test "preconnection methods pair with named sender and sequence types" {
     inline for (.{ *MockIo, *ex.IoUring }) |Context| {
-        const Stream = ex.net.TcpStreamView(Context);
-        const M = ex.meta;
-        try t.expectEqual(Stream.Recv, M.ReturnOf(Stream.recv, .{ Stream, []u8 }));
-        try t.expectEqual(Stream.ReadSome, M.ReturnOf(Stream.readSome, .{ Stream, []u8 }));
-        try t.expectEqual(Stream.RecvExact, M.ReturnOf(Stream.recvExact, .{ Stream, []u8 }));
-        try t.expectEqual(Stream.Send, M.ReturnOf(Stream.send, .{ Stream, []const u8 }));
-        try t.expectEqual(Stream.SendAll, M.ReturnOf(Stream.sendAll, .{ Stream, []const u8 }));
-        try t.expectEqual(Stream.WriteAll, M.ReturnOf(Stream.writeAll, .{ Stream, []const u8 }));
-        try t.expectEqual(Stream.ShutdownWrite, M.ReturnOf(Stream.shutdownWrite, .{Stream}));
-        try t.expectEqual(Stream.Chunks, M.ReturnOf(Stream.chunks, .{ Stream, ex.net.ChunkOptions }));
+        const pc = ex.net.preconnectionFor(Context, .{}, ex.net.framing.byteStream(.{}));
+        const P = @TypeOf(pc);
+        const Stream = P.Connection.View;
+        try expectNamedMethod(P, "resolve", .{ P, Context, ex.net.ResolveOptions });
+        try expectNamedMethod(P, "listen", .{ P, Context, *P.Listener, ex.net.ListenOptions });
+        try expectNamedMethod(P, "initiate", .{ P, Context, *P.Connection, ex.net.InitiateOptions });
+        try expectNamedMethod(P.Listener.View, "accept", .{ P.Listener.View, *P.Connection });
+        try expectNamedMethod(Stream, "receive", .{ Stream, *Stream.Slot, ex.net.ReceiveOptions });
+        try expectNamedMethod(Stream, "send", .{ Stream, []const u8, ex.net.MessageContext });
+        try expectNamedMethod(Stream, "messages", .{ Stream, ex.net.ReceiveOptions });
+        try expectNamedMethod(Stream, "shutdownWrite", .{Stream});
+        const Datagram = @TypeOf(ex.net.preconnectionFor(Context, .{ .transport = .datagram }, ex.net.framing.datagram(.{})));
+        try t.expect(!@hasDecl(Datagram.Connection.View, "shutdownWrite"));
+        try t.expect(!@hasDecl(Datagram.Listener.View, "accept"));
+    }
+    inline for (.{ "dial", "dialRaw", "dialHost", "listen", "withListener", "serveOn", "bindDatagram", "TcpStreamView" }) |name| {
+        try t.expect(!@hasDecl(ex.net, name));
     }
 }
 
@@ -237,8 +244,6 @@ test "resource view methods have named result types" {
     const C = *MockIo;
     const File = ex.fs.FileView(C);
     const Dir = ex.fs.DirView(C);
-    const Listener = ex.net.ListenerView(C);
-    const Socket = ex.net.DatagramSocketView(C);
 
     inline for (.{ "readSome", "readExact" }) |name|
         try expectNamedMethod(File, name, .{ File, []u8 });
@@ -256,21 +261,15 @@ test "resource view methods have named result types" {
     try expectNamedMethod(Dir, "unlinkAt", .{ Dir, [:0]const u8, u32 });
     try expectNamedMethod(Dir, "fsync", .{Dir});
     try expectNamedMethod(Dir, "entries", .{ Dir, ex.fs.EntriesOptions });
-    try expectNamedMethod(Listener, "connections", .{Listener});
-    try expectNamedMethod(Listener, "accept", .{Listener});
-    try expectNamedMethod(Listener, "acceptRaw", .{Listener});
-    try expectNamedMethod(Socket, "recvFrom", .{ Socket, []u8 });
-    try expectNamedMethod(Socket, "sendTo", .{ Socket, []const u8, ex.net.Endpoint });
-
-    inline for (.{ ex.fs.File(C), ex.fs.Dir(C), ex.net.TcpStream(C), ex.net.Listener(C), ex.net.DatagramSocket(C) }) |Owner|
+    inline for (.{ ex.fs.File(C), ex.fs.Dir(C) }) |Owner|
         try expectNamedMethod(Owner, "close", .{*Owner});
 }
 
 test "free resource constructors and sequence consumers return public sender types" {
     const C = *MockIo;
-    const Endpoint = ex.net.Endpoint;
-    const Stream = ex.net.TcpStreamView(C);
-    const Listener = ex.net.ListenerView(C);
+    const P = @TypeOf(ex.net.preconnectionFor(C, .{}, ex.net.framing.byteStream(.{})));
+    const Stream = P.Connection.View;
+    const Listener = P.Listener.View;
     const File = ex.fs.FileView(C);
     const Dir = ex.fs.DirView(C);
     const Use = struct {
@@ -284,24 +283,16 @@ test "free resource constructors and sequence consumers return public sender typ
         }
     };
 
-    try t.expectEqual(ex.net.Listen(C), ex.net.unix.Listen(C));
-    try t.expectEqual(ex.net.Dial(C), ex.net.unix.Dial(C));
-    try t.expectEqual(ex.net.BindDatagram(C), ex.net.unix.BindDatagram(C));
-    try t.expectEqual(ex.net.BindListener(C), @TypeOf(ex.net.bindListener(@as(C, undefined), undefined, .{})));
-    try t.expectEqual(ex.net.DialRaw(C), @TypeOf(ex.net.dialRaw(@as(C, undefined), undefined, .{})));
-    try t.expectEqual(ex.net.WithListener(C, Use), @TypeOf(ex.net.withListener(@as(C, undefined), undefined, .{}, Use{})));
-    try t.expectEqual(ex.net.WithConnection(C, Use), @TypeOf(ex.net.withConnection(@as(C, undefined), undefined, .{}, Use{})));
-    try t.expectEqual(ex.net.Serve(C, Use), @TypeOf(ex.net.serve(@as(C, undefined), @as(Endpoint, undefined), .{}, Use{})));
-    try t.expectEqual(ex.net.ServeOn(C, Use), @TypeOf(ex.net.serveOn(@as(Listener, undefined), .{}, Use{})));
+    try t.expectEqual(ex.net.Serve(Listener, Use), @TypeOf(ex.net.serve(@as(Listener, undefined), .{}, Use{})));
     try t.expectEqual(ex.fs.OpenFile(C), @TypeOf(ex.fs.openFile(@as(C, undefined), ex.fs.cwd, ".", .{})));
     try t.expectEqual(ex.fs.WithFile(C, @TypeOf(FileUse.call)), @TypeOf(ex.fs.withFile(@as(C, undefined), ex.fs.cwd, ".", .{}, FileUse.call)));
     try t.expectEqual(ex.fs.WithDir(C, Use), @TypeOf(ex.fs.withDir(@as(C, undefined), @as(Dir, undefined), ".", Use{})));
     const pipeline = ex.upstream().letValue(Use, .{});
-    const chunks: Stream.Chunks = undefined;
+    const chunks: Stream.Messages = undefined;
     const transformed = chunks.transformEach(pipeline);
-    try t.expectEqual(@TypeOf(ex.seq.transformEach(chunks, pipeline)), Stream.Chunks.TransformEach(@TypeOf(pipeline)));
+    try t.expectEqual(@TypeOf(ex.seq.transformEach(chunks, pipeline)), Stream.Messages.TransformEach(@TypeOf(pipeline)));
     try t.expectEqual(@TypeOf(transformed.ignoreAllValues()), @TypeOf(transformed).IgnoreAllValues);
-    try t.expectEqual(ex.seq.TransformEach(Stream.Chunks, @TypeOf(pipeline)), @TypeOf(transformed));
+    try t.expectEqual(ex.seq.TransformEach(Stream.Messages, @TypeOf(pipeline)), @TypeOf(transformed));
     try t.expectEqual(ex.seq.IgnoreAllValues(@TypeOf(transformed)), @TypeOf(ex.seq.ignoreAllValues(transformed)));
 }
 
@@ -360,13 +351,13 @@ test "scheduler and owner sender methods have named result types" {
     const S = ex.Just(.{i64});
     const Token = ex.CountingScope.Token;
     const SimpleToken = ex.SimpleCountingScope.Token;
-    const Associated = S.Associate(Token);
+    const Associated = S.Associated(Token);
     try t.expectEqual(Token.Wrap(S), ex.meta.ReturnOf(Token.wrap, .{ Token, S }));
     try t.expectEqual(SimpleToken.Wrap(S), ex.meta.ReturnOf(SimpleToken.wrap, .{ SimpleToken, S }));
     try expectNamedMethod(Associated, "sender", .{*Associated});
     try expectNamedMethod(Associated, "takeSender", .{*Associated});
-    try expectNamedMethod(S.Split, "sender", .{S.Split});
-    try t.expectEqual(S.SplitWithScheduler, ex.SplitWithScheduler(S));
+    try expectNamedMethod(S.Shared, "sender", .{S.Shared});
+    try t.expectEqual(S.Shared, ex.Shared(S));
 }
 
 test "deferred upstream stages use the same type naming as fluent senders" {
@@ -394,6 +385,4 @@ test "deferred upstream stages use the same type naming as fluent senders" {
     try t.expectEqual(Input.Bulk(Callback), @TypeOf(node.bulk(1, Callback, .{})));
     try t.expectEqual(Input.Repeat(), @TypeOf(node.repeat()));
     try t.expectEqual(Input.RepeatUntil(), @TypeOf(node.repeatUntil()));
-    try t.expectEqual(Input.RepeatEffect(), @TypeOf(node.repeatEffect()));
-    try t.expectEqual(Input.RepeatEffectUntil(), @TypeOf(node.repeatEffectUntil()));
 }

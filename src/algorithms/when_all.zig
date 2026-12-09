@@ -1,7 +1,9 @@
 const std = @import("std");
+const traits = @import("../detail/completion_traits.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const retainUnlessDone = @import("../detail/lifetime.zig").retainUnlessDone;
+const StopBridge = @import("../detail/stop_bridge.zig").StopBridge;
 const c = @import("../execution/protocol.zig");
+
 fn AllValues(comptime Senders: type) type {
     var count: usize = 0;
     for (@typeInfo(Senders).@"struct".field_types) |f| count += @typeInfo(f.Values).@"struct".field_types.len;
@@ -32,24 +34,19 @@ pub fn WhenAll(comptime Senders: type) type {
         senders: Senders,
         const Base = if (count == 1) @typeInfo(Senders).@"struct".field_types[0] else @import("../senders/immediate.zig").ImmediateKind(V, .value);
         pub const Values = V;
-        pub const can_error = @import("../detail/completion_traits.zig").canError(Base);
+        pub const can_error = traits.canError(Base);
         pub fn Operation(comptime R: type) type {
             return c.OperationOf(Base, R);
         }
         pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
-            const base: Base = if (count == 1) self.senders[0] else .{ .result = .{ .value = .{} } };
+            const base: Base = if (count == 1) self.senders[0] else .{ .payload = .{} };
             c.connectChild(out, base, receiver);
         }
     };
     return struct {
         senders: Senders,
         pub const Values = V;
-        pub const can_error = blk: {
-            for (@typeInfo(Senders).@"struct".field_types) |S| {
-                if (@import("../detail/completion_traits.zig").canError(S)) break :blk true;
-            }
-            break :blk false;
-        };
+        pub const can_error = traits.anyCanError(Senders);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {
@@ -57,20 +54,18 @@ pub fn WhenAll(comptime Senders: type) type {
                 children: ChildTuple(Senders, Op, false) = undefined,
                 output: V = undefined,
                 results: ChildTuple(Senders, Op, true) = undefined,
-                stop: c.StopSource = .{},
-                parent_stop: c.StopCallbackFor(R) = .{},
                 // The extra reference prevents inline completion from destroying us
                 // while the loop is still starting other children.
-                remaining: std.atomic.Value(usize) = .init(count + 1),
+                bridge: StopBridge(R, count + 1) = .{},
                 first_error: std.atomic.Value(usize) = .init(count),
                 started: StartGuard = .{},
                 const Op = @This();
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    @import("../execution/cleanup.zig").cleanupOperationTuple(&self.children, continuation);
+                    c.cleanupOperationTuple(&self.children, continuation);
                 }
                 pub fn start(self: *Op) void {
                     self.started.begin();
-                    self.parent_stop.init(self.receiver.getEnv().stop_token, self, requestStop);
+                    self.bridge.bindParent(self.receiver.getEnv().stop_token, self, requestStop);
                     inline for (&self.children) |*child| child.start();
                     self.finishOne();
                 }
@@ -79,7 +74,7 @@ pub fn WhenAll(comptime Senders: type) type {
                     return struct {
                         op: *Op,
                         pub fn getEnv(self: @This()) c.Env {
-                            return self.op.receiver.getEnv().withStopToken(self.op.stop.token());
+                            return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
                         }
                         pub fn setValue(self: @This(), values: *const S.Values) void {
                             self.op.results[i] = .{ .value = values };
@@ -88,26 +83,24 @@ pub fn WhenAll(comptime Senders: type) type {
                         pub fn setError(self: @This(), e: anyerror) void {
                             self.op.results[i] = .{ .err = e };
                             _ = self.op.first_error.cmpxchgStrong(count, i, .monotonic, .monotonic);
-                            _ = self.op.stop.requestStop();
+                            self.op.bridge.requestStop();
                             self.op.finishOne();
                         }
                         pub fn setStopped(self: @This()) void {
                             self.op.results[i] = .stopped;
-                            _ = self.op.stop.requestStop();
+                            self.op.bridge.requestStop();
                             self.op.finishOne();
                         }
                     };
                 }
                 fn requestStop(ctx: *anyopaque) void {
                     const self: *Op = @ptrCast(@alignCast(ctx));
-                    if (!retainUnlessDone(&self.remaining)) return;
-                    _ = self.stop.requestStop();
+                    if (!self.bridge.forwardStop()) return;
                     self.finishOne();
                 }
                 fn finishOne(self: *Op) void {
-                    if (self.remaining.fetchSub(1, .acq_rel) != 1) return;
-                    self.parent_stop.deinit();
-                    self.stop.deinit();
+                    if (!self.bridge.release()) return;
+                    self.bridge.deinit();
                     // Acquire all child writes before inspecting their independent slots.
                     const first_error = self.first_error.load(.monotonic);
                     inline for (self.results, 0..) |result, i| {

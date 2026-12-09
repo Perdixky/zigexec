@@ -1,13 +1,15 @@
 const std = @import("std");
-const ex = @import("../root.zig");
+const StartGuard = @import("../detail/start_guard.zig").StartGuard;
+const traits = @import("../detail/completion_traits.zig");
 const core = @import("../execution/protocol.zig");
+const fluent = @import("../execution/sender.zig");
 const seq = @import("protocol.zig");
-const Empty = ex.Values(.{});
+const Empty = @Tuple(&.{});
 
 // Store the first non-value item completion in one atomic word. Error codes
 // are nonzero, and both sentinels are outside the set of valid error codes.
 const Saved = struct {
-    const Code = @TypeOf(@intFromError(@as(anyerror, error.InvalidArgument)));
+    const Code = @Int(.unsigned, @bitSizeOf(anyerror));
     const Word = if (@bitSizeOf(Code) < 32) u32 else u64;
     const stopped = std.math.maxInt(Word);
     code: std.atomic.Value(Word) = .init(0),
@@ -36,15 +38,17 @@ fn Acknowledgement(comptime Item: type) type {
             return struct {
                 saved: *Saved,
                 receiver: R,
-                child: ex.meta.OperationOf(Item, *Op) = undefined,
+                child: core.OperationOf(Item, *Op) = undefined,
+                started: StartGuard = .{},
                 const Op = @This();
                 pub fn start(self: *Op) void {
+                    self.started.begin();
                     self.child.start();
                 }
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    ex.cleanupOperation(&self.child, continuation);
+                    core.cleanupOperation(&self.child, continuation);
                 }
-                pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                pub fn getEnv(self: *Op) core.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn setValue(self: *Op, _: *const Item.Values) void {
@@ -72,8 +76,7 @@ fn Ignore(comptime S: type) type {
     return struct {
         source: S,
         pub const Values = Empty;
-        const canError = @import("../detail/completion_traits.zig").canError;
-        pub const can_error = canError(Item) or (@hasDecl(S, "subscribeInto") and canError(S));
+        pub const can_error = traits.canError(Item) or (seq.isSequence(S) and traits.canError(S));
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
@@ -81,15 +84,17 @@ fn Ignore(comptime S: type) type {
                 saved: Saved = .{},
                 receiver: R,
                 child: seq.Subscription(S, *Op) = undefined,
+                started: StartGuard = .{},
                 const Op = @This();
                 pub const Next = Acknowledgement(Item);
                 pub fn start(self: *Op) void {
+                    self.started.begin();
                     self.child.start();
                 }
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    ex.cleanupOperation(&self.child, continuation);
+                    core.cleanupOperation(&self.child, continuation);
                 }
-                pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                pub fn getEnv(self: *Op) core.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn setNext(self: *Op, item: Item) Next {
@@ -114,9 +119,9 @@ fn Ignore(comptime S: type) type {
 }
 
 pub fn IgnoreAllValues(comptime S: type) type {
-    return ex.Sender(Ignore(S));
+    return fluent.Sender(Ignore(S));
 }
 
 pub fn ignoreAllValues(source: anytype) IgnoreAllValues(@TypeOf(source)) {
-    return ex.asSender(Ignore(@TypeOf(source)){ .source = source });
+    return fluent.asSender(Ignore(@TypeOf(source)){ .source = source });
 }

@@ -13,11 +13,13 @@
 | `stream.sendAll(bytes)` | `Stream.SendAll` |
 | `listener.accept()` | `Listener.Accept` |
 | `file.readAt(buffer, offset)` | `File.ReadAt` |
-| `socket.recvFrom(buffer)` | `Socket.RecvFrom` |
 | `scheduler.schedule()` | `Scheduler.Schedule` |
 | `channel.receive()` | `Channel.Receive` |
 | `ex.io.readable(ctx, fd)` | `ex.io.Readable(Context)` |
-| `ex.net.serveOn(listener, options, handler)` | `ex.net.ServeOn(Context, Handler)` |
+| `pc.initiate(ctx, &owner, options)` | `Preconnection.Initiate` |
+| `connection.send(message, context)` | `Connection.View.Send` |
+| `connection.messages(options)` | `Connection.View.Messages` |
+| `ex.net.serve(listener, options, handler)` | `ex.net.Serve(ListenerView, Handler)` |
 | `sequence.transformEach(adaptor)` | `Sequence.TransformEach(Adaptor)` |
 | `sequence.ignoreAllValues()` | `Sequence.IgnoreAllValues` |
 | `ex.time.withTimeout(ctx, work, ns)` | `ex.time.WithTimeout(Context, Work)` |
@@ -45,7 +47,7 @@
 | 命名空间 | 入口 | 指南与源码 |
 |---|---|---|
 | `ex.io` | 裸 fd 操作、`For`、`copy`、`readable`、`writable`、`Worker` | [文件与管道](files.zh-CN.md) · [I/O 导出](../src/io/root.zig) |
-| `ex.net` | `Endpoint`、`withListener`、`withConnection`、`listen`、`dial`、`serve`、`serveOn`、`bindDatagram`、`resolve`、`dialHost` | [网络](networking.zh-CN.md) · [网络导出](../src/net/root.zig) |
+| `ex.net` | `Endpoint`、`Address`、`preconnection`、`framing`、`serve`、`MessageContext` | [网络](networking.zh-CN.md) · [网络导出](../src/net/root.zig) |
 | `ex.fs` | `File`、`Dir`、`withFile`、`withDir`、`openFile` | [文件 I/O](files.zh-CN.md) · [文件系统导出](../src/fs/root.zig) |
 | `ex.pipe` | `open`、`readable`、`writable`、`copy` | [管道](files.zh-CN.md) · [管道导出](../src/io/pipe.zig) |
 | `ex.seq` | `subscribeInto`、`transformEach`、`ignoreAllValues` | [流式处理](networking.zh-CN.md) · [序列导出](../src/seq/root.zig) |

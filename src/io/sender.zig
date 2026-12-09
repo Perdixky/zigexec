@@ -1,4 +1,3 @@
-const std = @import("std");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const c = @import("../execution/protocol.zig");
 const request = @import("request.zig");
@@ -9,6 +8,8 @@ const fluent = @import("../execution/sender.zig");
 /// submit(*Request) and cancel(*Request), both thread-safe, infallible, nonblocking.
 /// Backend signals exactly once, only after the OS releases all borrowed memory.
 pub fn Sender(comptime ContextPointer: type, comptime kind: request.Kind) type {
+    if (@typeInfo(ContextPointer) != .pointer or @typeInfo(ContextPointer).pointer.size != .one)
+        @compileError("zigexec.io: context must be a single-item pointer to an I/O backend");
     const Context = @typeInfo(ContextPointer).pointer.child;
     return struct {
         context: ContextPointer,
@@ -43,11 +44,7 @@ pub fn Sender(comptime ContextPointer: type, comptime kind: request.Kind) type {
                     const receiver = self.receiver;
                     switch (result) {
                         .value => |value| {
-                            self.output = switch (kind) {
-                                .read, .write, .recv, .send, .recvmsg, .sendmsg, .poll => .{value},
-                                .open_at, .accept, .accept_peer => .{@as(request.Handle, @intCast(value))},
-                                else => .{},
-                            };
+                            self.output = request.decodeValue(kind, value);
                             receiver.setValue(&self.output);
                         },
                         .err => |err| receiver.setError(err),

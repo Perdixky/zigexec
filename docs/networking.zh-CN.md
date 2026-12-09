@@ -1,74 +1,67 @@
-# TCP、UDP 和 Unix 套接字
+# 网络
 
-[English](networking.md) · **简体中文** · [文档目录](README.zh-CN.md)
+[English](networking.md) · **简体中文** · [文档首页](README.zh-CN.md)
 
-## 编写连接服务
+## 配置并启动服务
 
-每个 handler 接收一个流视图，并返回处理该连接的 sender。这个 echo 服务会完整回写收到的 slice，等回写完成并清理后，再确认该项。
-
-流视图用小驼峰命名方法，用大驼峰命名返回类型。返回值声明可直接写 `Stream.SendAll`，用 `stream.sendAll(bytes)` 构造 sender。 `Stream.Chunks` 是 `stream.chunks(options)` 返回的序列类型。
+`preconnection` 按值保存端点、传输、安全策略和分帧配置，构造时没有 I/O。用 `Endpoint.host`、`ip4`、`ip6`、`unixPath` 或 `unixAbstract` 描述端点。`Address` 表示解析结果或内核返回的具体地址。需要在连接前查看候选地址时，调用 `pc.resolve(ctx, .{ .worker = &worker })`，在 continuation 中取走候选列表，用完后调用 `deinit()`。
 
 ```zig
-const std = @import("std");
 const ex = @import("zigexec");
-const C = *ex.IoUring;
-const Stream = ex.net.TcpStreamView(C);
+const net = ex.net;
+const format = net.framing.lengthPrefixed(.{ .prefix = .u32_be, .max_message_bytes = 64 * 1024 });
+const pc = net.preconnection(.{
+    .local = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, 9000),
+    .security = .plaintext,
+}, format);
+const P = @TypeOf(pc);
+const Stream = P.Connection.View;
 
-const EchoChunk = struct {
+const Reply = struct {
     stream: Stream,
-    pub fn call(self: @This(), bytes: []const u8) Stream.SendAll {
-        return self.stream.sendAll(bytes);
+    pub fn call(self: @This(), frame: Stream.Message) Stream.Send {
+        return self.stream.send(frame.payload, .{});
     }
 };
-
 const Echo = struct {
-    const Writes = Stream.Chunks.TransformEach(ex.Upstream.LetValue(EchoChunk));
-
+    const Writes = Stream.Messages.TransformEach(ex.Upstream.LetValue(Reply));
     pub fn call(_: @This(), stream: Stream) Writes.IgnoreAllValues {
-        const write = ex.upstream().letValue(EchoChunk, .{stream});
-        return stream.chunks(.{}).transformEach(write).ignoreAllValues();
+        return stream.messages(.{}).transformEach(ex.upstream().letValue(Reply, .{stream})).ignoreAllValues();
     }
 };
 
-pub fn main() !void {
-    const allocator = std.heap.page_allocator;
-    const ctx = try ex.IoUring.init(allocator, .{});
-    defer ctx.deinit();
-    const endpoint = try ex.net.Endpoint.parse("127.0.0.1", 9000);
-    const service: ex.net.Serve(C, Echo) = ex.net.serve(ctx, endpoint, .{ .max_connections = 128 }, Echo{});
-    _ = try service.syncWait(.{ .allocator = allocator });
+fn run(ctx: *ex.IoUring, env: ex.Env) !void {
+    var listener: P.Listener = .{};
+    _ = (try pc.listen(ctx, &listener, .{}).syncWait(env)) orelse return;
+    defer _ = listener.close().syncWait(env) catch {};
+    _ = try net.serve(listener.view(), .{ .max_connections = 256 }, Echo{}).syncWait(env);
 }
 ```
 
-[仓库示例](../examples/async_echo.zig)还可以指定端口和 multishot 缓冲池。它先用 `withListener` 取得并打印实际监听地址，再启动 `serveOn`。用 `zig build run-async-echo -- 9000` 运行。
+监听端口可以设为 `0`，成功后用 `listener.localEndpoint()` 查询实际地址。`serve` 持有已接纳的会话，结束时等待它们退出，handler 接收借用的连接视图。自行管理会话时，可以调用 `listener.view().accept(&connection)`。
 
-`max_connections` 限制服务接纳的活动连接。需要在会话失败时终止服务，可设置 `.session_errors = .fail_fast`。应用可给服务传入 stop token，并由 owner 请求停止。服务会停止接收新连接并等待现有会话收尾。同一个 context 还可以为其他服务继续处理 I/O。
+运行 `zig build run-async-echo -- 9000` 可启动[字节回显示例](../examples/async_echo.zig)。`--provided-single` 和 `--multishot` 让同一个服务使用内核提供的缓冲区。
 
-适配器接收每一项的 sender。该项完成并清理后，生产者才可回收借出的切片。`ignoreAllValues` 返回代表整个订阅的普通 sender。序列自身出错或停止时直接转发该信号；序列正常结束时才交付记录的首个 item 错误或停止。 [stdexec transform_each](https://github.com/NVIDIA/stdexec/blob/9c452a021bec0d8ddc66d40088b5d3843e2aa24c/include/exec/sequence/transform_each.hpp) · [stdexec ignore_all_values](https://github.com/NVIDIA/stdexec/blob/9c452a021bec0d8ddc66d40088b5d3843e2aa24c/include/exec/sequence/ignore_all_values.hpp)
+## 建连和安全配置
 
-## 选择传输方式
+配置 `.remote`，再调用 `pc.initiate(ctx, &connection, options)`。可选的 `.local` 用于绑定客户端地址。主机名由系统解析器在指定的 worker 上解析。禁用 TLS 的构建也会链接 libc，以支持主机名解析。对于 IPv6 字面地址，`Address.parse("fe80::1%lo", port)` 支持查询本机接口名。绝对 `options.deadline` 覆盖解析、所有候选和 TLS 握手。若输出 owner 正在建连、正在关闭或已经打开，操作返回 `ResourceBusy`。建连失败后 owner 回到空闲状态。
 
-| 需求 | 入口 | 结果 |
-|---|---|---|
-| 读取部分字节 | `stream.recv(buffer)` | 已读字节数，EOF 时为 0 |
-| 读取定长帧 | `stream.recvExact(buffer)` | 完整字节数，或 `UnexpectedEof` |
-| 发送整个 payload | `stream.sendAll(bytes)` | 完整字节数。出错或停止时可能已发送前缀 |
-| 结束发送、继续接收 | `stream.shutdownWrite()` | 空成功元组 |
-| 连续处理字节流 | `stream.chunks(options).transformEach(adaptor).ignoreAllValues()` | EOF、出错或停止后，等待当前项确认再完成 |
+默认 `.verified` 用 OpenSSL 系统信任库验证原始主机名或 IP。`.tls_client = &config` 指定 `net.TlsClient`，可提供自定义 CA 文件和 ALPN。`.tls_server = &config` 指定 `net.TlsServer`，包含证书链、私钥和可选 ALPN。配置了 ALPN 就要求协商成功。配置指针和其中的字符串要覆盖捕获它的 sender 和使用它的 listener 的生命周期。明文 TCP、UDP 和 Unix socket 显式使用 `.security = .plaintext`。`-Dtls=false` 禁用 OpenSSL，安全请求会返回 `TlsUnavailable`。
 
-TCP chunk 的边界由接收操作决定。对于长度前缀协议，先用 `recvExact` 读取报头，校验长度后再读取正文。Chunk slice 在 handler sender 完成且清理之前有效。需要在之后访问数据时，先复制所需的字节。提供缓冲区模式下，handler 可以在其他调度器完成，缓冲区由 reactor 归还。
+owner 必须保持地址稳定，直到 `close()` 完成。关闭会取消并排空活动借用，然后释放 fd 和连接存储。再次使用 owner 前应丢弃旧视图。I/O context 和 worker 要活到操作结束，DNS 取消后 worker 仍可能在运行，并负责释放迟到的结果。
 
-## 地址、客户端连接和 DNS
+## 收发消息
 
-- 用 `Endpoint.parse("127.0.0.1", port)` 或 `Endpoint.parse("::1", port)` 构造数字 IP 地址，也可传入带数字 scope ID 的 IPv6 地址。Unix 地址使用 `Endpoint.unixPath` 或 `Endpoint.unixAbstract`。文件系统中的套接字路径由应用管理。
-- `net.withConnection(ctx, endpoint, options, handler)` 在作用域里运行客户端会话。需要显式持有连接时用 `dial`，需要先解析域名再连接时用 `dialHost`。 `dialHost` 的各候选地址共用一个截止时间。
-- `listen` 和 `listener.accept()` 交付一次性资源槽。在后续操作中，将资源取到 `Listener(C)` 或 `TcpStream(C)`，再借用视图。Accept 结果的 `ticket.metadata` 是对端地址。监听端口设为 0 时，可以通过监听视图的 `localEndpoint()` 查询实际端口。用 `listener.connections()` 时，序列处理器借用连接直到该项确认。
-- `net.resolve(host, port, .{ .allocator = allocator, .worker = &worker })` 返回地址交接槽。调用 `list.take()` 取走地址，使用结束后调用 `deinit()`。数字地址直接解析。正在执行的阻塞 DNS 查询结束前，取消或超时的最终完成可能延后。
+| 格式 | 行为 |
+|---|---|
+| `framing.lengthPrefixed` | 大端长度字段加 payload，支持零长消息。超过 `max_message_bytes` 会终止流，帧中途遇到 EOF 返回 `IncompleteMessage`。 |
+| `framing.byteStream` | 按有界字节片段交付。`view.reader()` 和 `view.writer()` 可以接入 `ex.io.copy`。 |
+| `framing.datagram` | 每次交付一个原生数据报，包括空报文。被截断的报文携带 `context.truncated`，同时从接收队列消费。 |
 
-## 收发报文
+`view.send(payload, message_context)` 在整条消息提交给本地传输栈后成功。`view.receive(&slot, .{})` 把数据复制到 `slot.storage`，结果区分 `.message`、`.fragment` 和 `.eof`。长度前缀帧遇到 `MessageBufferTooSmall` 时可换大槽重试。`view.messages(.{})` 借出消息，等处理 sender 完成并清理后归还。当一个方向已有操作时，同方向操作返回 `ResourceBusy`，读写可以同时推进。
 
-用 `bindDatagram` 获取套接字交接槽。通过 socket view 调用 `sendTo(bytes, peer)` 发送一条报文，或用 `recvFrom(buffer)` 读取一条。
+`receive` 和 `messages` 共用解码状态和未消费输入。开启 `partial = true` 后，同一长度前缀帧的各片段共享一个 `context.message_id`，最后一片带 `context.end_of_message`。分片发送需要在每一片提供同一 `message_id`，首片提供 `total_bytes`，末片设置 `end_of_message`。流式发送取消时，如果可能已经写出部分数据，连接会终止传输。
 
-`copied_len` 表示缓冲区中可用的字节数。`truncated` 表示报文超出缓冲区。零长度报文有效，未命名的 Unix 对端可以没有源地址。参见 [UDP 测试](../tests/async_io.zig)与 [Unix 报文测试](../tests/async_io_uring.zig)。
+UDP 和 Unix 数据报使用 `.transport = .datagram` 与 `framing.datagram`。未连接 listener 收到消息后从 `slot.message.context.peer` 取对端地址，回复时显式传入 `.peer`。流用 `view.shutdownWrite()` 半关闭写方向，TLS 同时发送 `close_notify`，读方向可以继续。
 
-SQ/CQ 大小与提供缓冲区的支持条件见 [io_uring 后端](io_uring.zh-CN.md)。
+自定义流 framer 声明 `Metadata` 和每连接独立的 `Decoder`。`decode` 返回 `framing.Progress(Metadata)`，表示消费的字节和借用的 payload，或继续所需的输入。`eof` 检查未完成状态。定义 `Outgoing` 和 `encodeMessage` 后，`send` 可以接收有类型的完整消息，编码为内联前缀和借用的消息体。

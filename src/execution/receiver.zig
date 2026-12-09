@@ -1,4 +1,3 @@
-const Env = @import("environment.zig").Env;
 const Completion = @import("completion.zig").Completion;
 /// Statically dispatched receiver handle. Stores only R, never a vtable or Env.
 /// Completion values borrow stable operation storage retained by its owner;
@@ -30,7 +29,7 @@ pub fn TypedReceiver(comptime Values: type, comptime R: type) type {
         pub fn setStopped(self: Self) void {
             self.target.setStopped();
         }
-        pub fn completeRef(self: Self, result: @import("completion_ref.zig").CompletionRef(Values)) void {
+        pub fn completeRef(self: Self, result: @import("completion.zig").CompletionRef(Values)) void {
             switch (result) {
                 .value => |v| self.setValue(v),
                 .err => |e| self.setError(e),
@@ -68,7 +67,7 @@ pub fn EnvOf(comptime R: type) type {
 }
 pub fn StopCallbackFor(comptime R: type) type {
     const Token = @FieldType(EnvOf(R), "stop_token");
-    return if (Token == @import("environment.zig").NeverStopToken) NoStopCallback else @import("../cancellation/callback.zig");
+    return if (Token == @import("environment.zig").NeverStopToken) NoStopCallback else @import("../cancellation/stop.zig").StopCallback;
 }
 const NoStopCallback = struct {
     pub fn init(_: *@This(), _: @import("environment.zig").NeverStopToken, _: *anyopaque, _: *const fn (*anyopaque) void) void {}
