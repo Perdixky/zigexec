@@ -4,16 +4,18 @@
 
 ## 截止时间
 
-用 `time.withTimeout` 为 sender 设置相对超时。示例从已打开的流中精确读取 16 字节，从启动起最多等待两秒。
+用 `.withTimeout(ctx, ns)`（或 `time.withTimeout`）为 sender 设置相对超时。示例从已打开的流中读取消息到 16 字节缓冲区，从启动起最多等待两秒。
 
 ```zig
 const Stream = @TypeOf(connection);
-const Read = ex.time.WithTimeout(*ex.IoUring, Stream.Receive);
+const Read = Stream.Receive.WithTimeout(*ex.IoUring);
 var buffer: [16]u8 = undefined;
-var slot: Stream.Slot = .{ .storage = &buffer };
-const read: Read = ex.time.withTimeout(ctx, connection.receive(&slot, .{}), 2 * std.time.ns_per_s);
+const read: Read = connection.receive(&buffer, .{}).withTimeout(ctx, 2 * std.time.ns_per_s);
 const result = (try read.syncWait(.{})) orelse return;
-if (result[0] != .eof) std.debug.print("read {d} bytes\n", .{slot.message.payload.len});
+switch (result[0]) {
+    .message, .fragment => |msg| std.debug.print("read {d} bytes\n", .{msg.payload.len}),
+    .eof => {},
+}
 ```
 
 多个步骤共用截止时间时，先通过 `time.Instant.now().add(duration_ns)` 计算一次，再传给 `time.withDeadline`。时间点基于单调时钟。 `sleepFor(ctx, ns)` 等待一段时长，`sleepUntil(ctx, deadline)` 等待指定时间点。
@@ -29,7 +31,7 @@ if (result[0] != .eof) std.debug.print("read {d} bytes\n", .{slot.message.payloa
 
 ## 周期 tick
 
-`time.ticks(ctx, period_ns)` 返回 `time.Ticks(Context)` 序列，可用 `seq.transformEach` 为每一项组合 sender，再用 `seq.ignoreAllValues` 等待序列结束。每个条目包含计划的 `Instant` 与错过的周期数。调度沿固定时间线推进，慢 handler 会收到错过的周期数，并从下一周期继续处理。
+`time.ticks(ctx, period_ns)` 创建 `time.Ticks(Context)` 数据源。用 `ex.sender(ticks, ex.pipe.identity(), ex.sink.push(Handle, args))` 逐项处理，或用 `ex.pipe.take(n)` 在第 n 个 tick 后成功结束。每个条目含计划时间和错过的周期数，慢 handler 完成后沿固定时间线继续。
 
 ## 限制队列与资源数量
 
@@ -49,7 +51,7 @@ const end = (try messages.receive().syncWait(.{})).?[0]; // null
 
 通道关闭后拒绝新发送，已有值仍可读完。 `receive` 成功元组里的 optional 表示值或已排空。 `syncWait` 的外层 optional 表示成功或停止。销毁前先等所有等待者收尾，并排空通道。
 
-用 `sync.Semaphore.init(available, maximum)` 管理许可。许可用尽时，`acquire()` 返回的 `sync.Semaphore.Acquire` sender 按 FIFO 排队。成功取得许可后，用 `release()` 归还。取消会摘除等待节点。
+用 `sync.Semaphore.init(available, maximum)` 管理许可。做作用域限流或并发上限时优先用 `acquirePermit()`：它按 FIFO 排队并产出一次性 `PermitTicket`（`borrowed_result = true`），若未调用 `ticket.take()` 转移所有权，许可会在 operation 清理时（无论成功、报错还是取消）自动归还；需要移交给子任务时调用 `ticket.take()` 取出 `Permit`，再用 `permit.hold()` 绑定到子任务清理阶段自动归还。单纯的事件门通知（如 `init(0, 1)`）可使用 `acquire()` 与 `release()`。取消会摘除等待节点。
 
 ## 限制阻塞任务
 

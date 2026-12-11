@@ -321,7 +321,7 @@ const CleanupProbe = struct {
         started: usize = 0,
         cleaned: usize = 0,
         terminal: enum { value, err, stopped } = .value,
-        scope: ?*ex.Scope = null,
+        allocator: ?std.mem.Allocator = null,
     };
     pub fn Operation(comptime R: type) type {
         return struct {
@@ -329,7 +329,8 @@ const CleanupProbe = struct {
             receiver: ex.TypedReceiver(Values, R),
             output: Values = .{false},
             pub fn start(self: *@This()) void {
-                std.debug.assert(self.receiver.getEnv().scope == self.state.scope);
+                const env_alloc = self.receiver.getEnv().allocator;
+                std.debug.assert((env_alloc == null) == (self.state.allocator == null));
                 self.state.started += 1;
                 if (self.state.started == 32) {
                     switch (self.state.terminal) {
@@ -359,7 +360,7 @@ test "repeat forwards the environment and cleans each child before reconnect or 
         state: *CleanupProbe.State,
         done: bool = false,
         pub fn getEnv(self: *@This()) ex.Env {
-            return .{ .scope = self.state.scope };
+            return .{ .allocator = self.state.allocator };
         }
         pub fn setValue(self: *@This(), _: *const ex.Values(.{})) void {
             std.debug.assert(self.state.terminal == .value);
@@ -378,10 +379,9 @@ test "repeat forwards the environment and cleans each child before reconnect or 
             self.done = true;
         }
     };
-    var registry: ex.Scope = .{};
-    for ([_]?*ex.Scope{ null, &registry }) |scope| {
+    for ([_]?std.mem.Allocator{ null, t.allocator }) |allocator| {
         inline for (.{ .value, .err, .stopped }) |terminal| {
-            var state: CleanupProbe.State = .{ .terminal = terminal, .scope = scope };
+            var state: CleanupProbe.State = .{ .terminal = terminal, .allocator = allocator };
             var receiver: Receiver = .{ .state = &state };
             const sender = ex.asSender(CleanupProbe{ .state = &state }).repeatUntil()
                 .startsOn(ex.TrampolineScheduler{ .max_depth = 1 });

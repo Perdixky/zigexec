@@ -17,7 +17,7 @@ const TaskQueue = Fifo(Task, "link");
 const Task = @import("../../detail/task.zig").Task;
 pub const Request = @import("request.zig");
 pub const ProvidedBufferPool = @import("buffer_pool.zig").Pool;
-pub const RecvSequence = @import("recv_sequence.zig").RecvSequence;
+pub const RecvSource = @import("recv_source.zig").RecvSource;
 
 pub fn isReactorThread(self: *Context) bool {
     return reactor_context == self;
@@ -144,7 +144,7 @@ fn probeCancelAny(ring: *linux.IoUring) !void {
     sqe.prep_cancel(0, linux.IORING_ASYNC_CANCEL_ANY);
     _ = try ring.submit_and_wait(1);
     const cqe = try ring.copy_cqe();
-    if (cqe.res == -@as(i32, @backingInt(linux.E.INVAL))) return error.SystemOutdated;
+    if (cqe.res == -@as(i32, @intFromEnum(linux.E.INVAL))) return error.SystemOutdated;
 }
 
 /// Close submissions and cancel queued/in-flight work; completion still waits
@@ -191,7 +191,7 @@ pub fn getScheduler(self: *Context) Scheduler {
 
 fn supports(self: *Context, description: Description) bool {
     if (self.opcode_probe) |*probe| {
-        const i = @backingInt(submitter.opcode(description));
+        const i = @intFromEnum(submitter.opcode(description));
         return i < probe.ops_len and probe.ops[i].is_supported();
     }
     return true;
@@ -230,7 +230,7 @@ fn rejectRequest(self: *Context, request: *Request, result: IoResult) void {
     request.finish(result);
 }
 
-/// Keep the reactor available to dispatch acknowledgements whose work may
+/// Keep the reactor available to retire deliveries whose work may
 /// complete on a different scheduler, including during context shutdown.
 pub fn pinRetirement(self: *Context) error{ContextClosed}!void {
     self.mutex.lock();
@@ -543,7 +543,7 @@ fn run(self: *Context) void {
 }
 
 fn decodeResult(request: *Request, res: i32) IoResult {
-    if (request.selection != null and res == -@as(i32, @backingInt(linux.E.NOBUFS)))
+    if (request.selection != null and res == -@as(i32, @intFromEnum(linux.E.NOBUFS)))
         return .{ .err = error.NoBuffers };
     return decode(request.description, res);
 }

@@ -15,7 +15,7 @@ defer ctx.deinit();
 const Io = ex.io.For(*ex.IoUring);
 ```
 
-One context owns one reactor thread. `entries` is the submission queue size, a power of two of at least 2. Optional `completion_entries` is a power of two at least as large as `entries`. If omitted, the kernel chooses the CQ size. The kernel may apply further limits. These settings size the queues, while `ServeOptions.max_connections` limits admitted sessions.
+One context owns one reactor thread. `entries` is the submission queue size, a power of two of at least 2. Optional `completion_entries` is a power of two at least as large as `entries`. If omitted, the kernel chooses the CQ size. The kernel may apply further limits. These settings size the kernel rings, while an `ex.sync.Semaphore` limits concurrent sessions when needed.
 
 The context prefers deferred task running when supported and can fall back to a ring without those setup flags. It requires `IORING_FEAT_NODROP` and probes cancel-all support during initialization. Linux 5.19 introduced the cancel-all capability used by the backend. Provided-buffer and multishot support are checked separately.
 
@@ -40,7 +40,7 @@ Keep descriptors, addresses, and buffers valid until completion. Resource views 
 
 ## Provided-buffer receive
 
-For a TCP service, set `.provided_buffers = .{ .group = 1, .count = 512 }` to request a service-managed pool. If providing your own pool, register it on its owning reactor and keep it alive through subscription completion. Each item holds one buffer through handler acknowledgement. A handler can complete on a different scheduler, and the reactor returns the buffer.
+For a TCP service, set `.provided_buffers = .{ .group = 1, .count = 512 }` to request a service-managed pool. If providing your own pool, register it on its owning reactor and keep it alive through completion of the source sender. The reactor keeps each provided buffer alive until delivery and cleanup finish. A handler can complete on a different scheduler, and the reactor returns the buffer.
 
 Multishot can deliver several receives per SQE while successful CQEs still carry `F_MORE`. When a request ends, the backend can issue another receive. Buffer exhaustion can use a private fallback buffer subject to `private_buffer_limit`. This budget and CQ capacity affect resource use independently. See the [CQ size measurements](../benchmarks/results/2026-12-06-recv-sequence.md).
 

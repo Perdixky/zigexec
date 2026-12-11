@@ -1,105 +1,89 @@
-//! Explicitly owned association with a lazy, composable borrowed sender view.
+//! P3149 + P3815 `associate`: eagerly associates a sender with a scope token
+//! and returns a directly composable value-owning one-shot Sender.
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
+const traits = @import("../detail/completion_traits.zig");
+const diagnostics = @import("../detail/diagnostics.zig");
 const c = @import("../execution/protocol.zig");
 const fluent = @import("../execution/sender.zig");
 
 pub fn Associated(comptime S: type, comptime Token: type) type {
+    comptime diagnostics.requireScopeToken(Token, "associate");
     const Wrapped = @TypeOf(@as(Token, undefined).wrap(@as(S, undefined)));
     const Association = @TypeOf(@as(Token, undefined).tryAssociate());
-    return struct {
+    return fluent.Sender(struct {
         wrapped: Wrapped,
         association: Association,
-        const Self = @This();
-        pub const Values = S.Values;
-        pub const View = fluent.Sender(ViewImpl);
-        pub const Sender = View;
-        pub const TakeSender = View;
+        const Impl = @This();
+        pub const Values = Wrapped.Values;
+        pub const can_error = traits.canError(Wrapped);
+        pub const one_shot = true;
 
-        /// One owner per association. Ordinary copies are not ownership clones.
-        pub fn deinit(self: *Self) void {
+        /// Release an unconnected association (for example in `defer`/`errdefer`).
+        pub fn deinit(self: *Impl) void {
             self.association.deinit();
         }
-        pub fn isEngaged(self: Self) bool {
-            return self.association.isEngaged();
-        }
-        pub fn take(self: *Self) Self {
+        /// Set this associated sender to disengaged, making `deinit()` a no-op,
+        /// and return ownership of the association.
+        pub fn move(self: *Impl) Impl {
             return .{ .wrapped = self.wrapped, .association = self.association.take() };
         }
-        /// Attempts a fresh association; a closed scope produces an empty owner.
-        pub fn clone(self: *const Self) Self {
+        pub fn isEngaged(self: Impl) bool {
+            return self.association.isEngaged();
+        }
+        /// Acquire an independent association on the same scope, mirroring
+        /// C++ P3149 copy construction of an associated sender.
+        pub fn clone(self: *const Impl) Impl {
             return .{ .wrapped = self.wrapped, .association = self.association.tryAssociate() };
         }
-        /// Borrow until start; start acquires a distinct operation association.
-        pub fn sender(self: *Self) View {
-            return fluent.asSender(ViewImpl{ .owner = self, .transfer = false });
-        }
-        /// Borrow until start; transfer the existing association on first start.
-        /// This permits previously associated work to start after scope.close().
-        pub fn takeSender(self: *Self) View {
-            return fluent.asSender(ViewImpl{ .owner = self, .transfer = true });
+
+        pub fn Operation(comptime R: type) type {
+            return struct {
+                receiver: c.TypedReceiver(Values, R),
+                association: Association = .{},
+                child: c.OperationOf(Wrapped, c.TypedReceiver(Values, R)) = undefined,
+                started: StartGuard = .{},
+                pub fn cleanup(self: *@This(), continuation: anytype) void {
+                    if (self.association.isEngaged()) {
+                        const ReleaseAfter = struct {
+                            after: @TypeOf(continuation),
+                            association: Association,
+                            pub fn run(next: @This()) void {
+                                var assoc = next.association;
+                                assoc.deinit();
+                                next.after.run();
+                            }
+                        };
+                        c.cleanupOperation(&self.child, ReleaseAfter{
+                            .after = continuation,
+                            .association = self.association.take(),
+                        });
+                    } else {
+                        continuation.run();
+                    }
+                }
+                pub fn start(self: *@This()) void {
+                    self.started.begin();
+                    if (!self.association.isEngaged()) {
+                        self.receiver.setStopped();
+                        return;
+                    }
+                    self.child.start();
+                }
+            };
         }
 
-        const ViewImpl = struct {
-            owner: *Self,
-            transfer: bool,
-            pub const Values = S.Values;
-            pub const can_error = true; // Missing cleanup registry on raw use.
-            pub fn Operation(comptime R: type) type {
-                return struct {
-                    owner: *Self,
-                    transfer: bool,
-                    receiver: c.TypedReceiver(S.Values, R),
-                    association: Association = .{},
-                    child: c.OperationOf(Wrapped, c.TypedReceiver(S.Values, R)) = undefined,
-                    retirement: c.Scope.Retirement = .{ .prepare = prepare },
-                    started: StartGuard = .{},
-                    pub fn cleanup(self: *@This(), continuation: anytype) void {
-                        // Preserve downstream borrows while allowing repeat to
-                        // reconstruct this storage, including during completion.
-                        if (self.association.isEngaged()) {
-                            self.receiver.getEnv().scope.?.remove(&self.retirement);
-                            const action = self.association.takeReleaseAction();
-                            const ReleaseAfter = struct {
-                                after: @TypeOf(continuation),
-                                action: c.Scope.ReleaseAction,
-                                pub fn run(next: @This()) void {
-                                    next.action.run();
-                                    next.after.run();
-                                }
-                            };
-                            c.cleanupOperation(&self.child, ReleaseAfter{ .after = continuation, .action = action });
-                        } else c.cleanupOperation(&self.child, continuation);
-                    }
-                    pub fn start(self: *@This()) void {
-                        self.started.begin();
-                        const lifetime = self.receiver.getEnv().scope orelse {
-                            self.receiver.setError(error.MissingExecutionScope);
-                            return;
-                        };
-                        self.association = if (self.transfer) self.owner.association.take() else self.owner.association.tryAssociate();
-                        if (!self.association.isEngaged()) {
-                            self.receiver.setStopped();
-                            return;
-                        }
-                        lifetime.onRetired(&self.retirement);
-                        self.child.start();
-                    }
-                    fn prepare(record: *c.Scope.Retirement) c.Scope.ReleaseAction {
-                        const self: *@This() = @fieldParentPtr("retirement", record);
-                        return self.association.takeReleaseAction();
-                    }
-                };
+        pub fn connectInto(self: Impl, out: anytype, receiver: anytype) void {
+            out.* = .{ .receiver = .init(receiver), .association = self.association };
+            if (out.association.isEngaged()) {
+                c.connectChild(&out.child, self.wrapped, out.receiver);
             }
-            pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
-                out.* = .{ .owner = self.owner, .transfer = self.transfer, .receiver = .init(receiver) };
-                c.connectChild(&out.child, self.owner.wrapped, out.receiver);
-            }
-        };
-    };
+        }
+    });
 }
 
-/// Acquire eagerly without allocating or starting. Deinit unused owners too.
-/// Use owner.sender() or owner.takeSender() to compose the lazy work.
+/// P3149 + P3815 `associate`: eagerly acquire a scope association without
+/// allocating or starting, returning a directly composable one-shot sender.
 pub fn associate(sender: anytype, token: anytype) Associated(@TypeOf(sender), @TypeOf(token)) {
-    return .{ .wrapped = token.wrap(sender), .association = token.tryAssociate() };
+    comptime diagnostics.requireScopeToken(@TypeOf(token), "associate");
+    return .{ .inner = .{ .wrapped = token.wrap(sender), .association = token.tryAssociate() } };
 }

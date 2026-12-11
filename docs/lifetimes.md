@@ -28,15 +28,16 @@ When managing a connection directly, call `cleanupOperation(&operation, continua
 
 - `split(allocator)` starts one upstream operation when the first subscriber starts. Every subscriber sees its cached result. Keep a shared owner until each borrowed sender starts. Use `clone()` for a second owner and call `deinit()` once per owner. Any subscriber can request stop of the shared operation.
 - The final reference triggers upstream cleanup. A successful subscription that carries an I/O handoff slot retains the shared state until the subscription is cleaned up. The handoff can be taken once across all subscriptions. `splitWithScheduler` supplies a start scheduler to the upstream. Keep that scheduler alive through upstream cleanup.
-- `SimpleCountingScope` tracks associations and `CountingScope` adds cooperative stop. `close()` closes admission, `requestStop()` requests cancellation, and `join()` waits for associations to retire. Pending joins use the start scheduler in their environment, which `syncWait` provides when absent.
+- `SimpleCountingScope` tracks associations and `CountingScope` adds cooperative stop (following P3149 + P3815). `close()` closes admission, `requestStop()` requests cancellation, and `join()` waits for associations to retire. Pending joins use the start scheduler in their environment, which `syncWait` provides when absent.
 - `spawn(sender, scope.getToken(), env)` creates independently owned work. Supply an allocator and handle the child’s errors and values before spawning.
-- `associate` acquires an explicit scope association for lazy work. Use `sender()` to borrow it or `takeSender()` to transfer it on start.
+- `spawnFuture(sender, scope.getToken(), env)` eagerly launches work associated with a scope token and returns a directly composable value-owning one-shot sender delivering its result (supporting `move()` and `deinit()` to cancel and abandon unconsumed futures).
+- `associate(sender, scope.getToken())` acquires an explicit scope association and returns a directly composable value-owning one-shot sender (supporting `move()`, `clone()`, `isEngaged()`, and `deinit()` for unconnected paths). Custom scope tokens and associations are checked at compile time via `meta.isScopeToken` and `meta.isScopeAssociation`.
 
 See [scope examples and tests](../tests/counting_scope.zig), [shared state tests](../tests/shared.zig), and the [public exports](../src/root.zig).
 
 ## I/O handoffs
 
-Choose a scoped API such as `fs.withFile` or `net.withConnection` when work fits inside one handler. The handler borrows a view. Return a value independent of the view, or an independent acquisition ticket to be taken downstream.
+Prefer resource-owning senders (`fs.open`, `fs.openDir`, `pipe.open`, `pc.listen`, `pc.initiate`, `listener.accept`, `sync.channel`). They deliver borrowed views marked `borrowed_result` on the value channel and close asynchronously at `.retire()` or outer cleanup; `syncWait` and `retire` reject escaping views at compile time. Independently acquired tickets can still be handed downstream.
 
 Explicit acquisition senders such as `fs.openFile` transfer ownership through a one-shot ticket. Take it from a continuation. `syncWait` checks at compile time that its result has no outstanding I/O tickets. In this example the owner survives the call to `syncWait`.
 

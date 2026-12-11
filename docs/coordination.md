@@ -4,16 +4,18 @@
 
 ## Deadlines
 
-Apply a relative timeout to a sender with `time.withTimeout`. For example, receive a message into a 16-byte slot and allow up to two seconds from start.
+Apply a relative timeout to a sender with `.withTimeout(ctx, ns)` (or `time.withTimeout`). For example, receive a message into a 16-byte buffer and allow up to two seconds from start.
 
 ```zig
 const Stream = @TypeOf(connection);
-const Read = ex.time.WithTimeout(*ex.IoUring, Stream.Receive);
+const Read = Stream.Receive.WithTimeout(*ex.IoUring);
 var buffer: [16]u8 = undefined;
-var slot: Stream.Slot = .{ .storage = &buffer };
-const read: Read = ex.time.withTimeout(ctx, connection.receive(&slot, .{}), 2 * std.time.ns_per_s);
+const read: Read = connection.receive(&buffer, .{}).withTimeout(ctx, 2 * std.time.ns_per_s);
 const result = (try read.syncWait(.{})) orelse return;
-if (result[0] != .eof) std.debug.print("read {d} bytes\n", .{slot.message.payload.len});
+switch (result[0]) {
+    .message, .fragment => |msg| std.debug.print("read {d} bytes\n", .{msg.payload.len}),
+    .eof => {},
+}
 ```
 
 To share a deadline across steps, compute it once with `time.Instant.now().add(duration_ns)` and pass it to `time.withDeadline`. The instant uses a monotonic clock. `sleepFor(ctx, ns)` waits by duration and `sleepUntil(ctx, deadline)` waits by instant.
@@ -29,7 +31,7 @@ The deadline wrapper waits for both sides to retire. A target blocked in a syste
 
 ## Periodic ticks
 
-`time.ticks(ctx, period_ns)` creates a `time.Ticks(Context)` sequence. Apply an item sender pipeline with `seq.transformEach` and wait for the sequence with `seq.ignoreAllValues`. Each item includes the scheduled `Instant` and a count of missed periods. The schedule advances on a fixed timeline. A slow handler sees the missed count and processing resumes from the next period.
+`time.ticks(ctx, period_ns)` creates a `time.Ticks(Context)` source. Use `ex.sender(ticks, ex.pipe.identity(), ex.sink.push(Handle, args))` to process each tick, or `ex.pipe.take(n)` to stop after n ticks. Each item includes the scheduled instant and the number of missed periods. A slow handler resumes on the same fixed timeline.
 
 ## Bound a queue or a shared resource
 
@@ -49,7 +51,7 @@ const end = (try messages.receive().syncWait(.{})).?[0]; // null
 
 Closing a channel rejects new sends and allows existing values to drain. The inner optional from `receive` represents a value or the drained channel. The optional from `syncWait` represents success or stopped. Retire all waiters and drain values before calling `deinit`.
 
-Use `sync.Semaphore.init(available, maximum)` when managing permits. `acquire()` returns a `sync.Semaphore.Acquire` sender and queues in FIFO order when none are free. Return a permit with `release()` only after a successful acquire. Cancelled waiters are removed from the queue.
+Use `sync.Semaphore.init(available, maximum)` when managing permits. For scoped concurrency limits, prefer `acquirePermit()`: it yields a one-shot `PermitTicket` (`borrowed_result = true`) that automatically releases the permit on operation cleanup (value, error, or stopped) unless transferred to another task via `ticket.take()` and `permit.hold()`. For bare event gates (e.g. `init(0, 1)`), use `acquire()` and pair it with `release()`. Cancelled waiters are removed from the queue.
 
 ## Bound blocking system calls
 

@@ -9,7 +9,7 @@ const Event = support.Event;
 const double = support.double;
 
 test "lazy value pipeline" {
-    const work = ex.then(ex.just(.{21}), ex.Fn(double), .{});
+    const work = ex.then(ex.just(.{21}), double, .{});
     try testing.expectEqual(@as(i64, 42), (try ex.syncWait(work, .{ .allocator = std.testing.allocator })).?[0]);
 }
 
@@ -56,7 +56,7 @@ test "completion may destroy an asynchronous connection" {
     const pool = try ex.ThreadPool.init(testing.allocator, 2);
     defer pool.deinit();
     const sender = ex.whenAll(.{
-        ex.just(.{21}).startsOn(pool.getScheduler()).then(ex.Fn(double), .{}),
+        ex.just(.{21}).startsOn(pool.getScheduler()).then(double, .{}),
         ex.schedule(pool.getScheduler()),
     });
     const Destroy = struct {

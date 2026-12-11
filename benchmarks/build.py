@@ -136,13 +136,14 @@ def main():
     command = ["gcc", "-std=c11", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror", "benchmarks/echo_load.c", "-o", str(CACHE / "echo-load")]
     run(command)
     commands.append(command)
-    sources = sorted((ROOT / "src").rglob("*.zig")) + [ROOT / "examples/async_echo.zig", ROOT / "build.zig", ROOT / "build.zig.zon", ROOT / "src/net/openssl.h"] + sorted((ROOT / "benchmarks").glob("*.zig")) + [ROOT / "benchmarks/echo_load.c"]
+    echo_sources = ["examples/async_echo.zig", "examples/echo_support.zig"]
+    sources = sorted((ROOT / "src").rglob("*.zig")) + [ROOT / path for path in [*echo_sources, "build.zig", "build.zig.zon", "src/net/openssl.h"]] + sorted((ROOT / "benchmarks").glob("*.zig")) + [ROOT / "benchmarks/echo_load.c"]
     manifest = {
         "baseline": baseline,
         "structured": structured,
         "zigexec_commit": output("git", "rev-parse", "HEAD"),
-        "zigexec_diff": output("git", "diff", "--", "src", "examples/async_echo.zig", "build.zig", "build.zig.zon"),
-        "zigexec_untracked_sources": {p: (ROOT / p).read_text() for p in output("git", "ls-files", "--others", "--exclude-standard", "--", "src", "examples/async_echo.zig", "build.zig", "build.zig.zon").splitlines()},
+        "zigexec_diff": output("git", "diff", "--", "src", *echo_sources, "build.zig", "build.zig.zon"),
+        "zigexec_untracked_sources": {p: (ROOT / p).read_text() for p in output("git", "ls-files", "--others", "--exclude-standard", "--", "src", *echo_sources, "build.zig", "build.zig.zon").splitlines()},
         "dependencies": {name: {"url": url, "commit": commit} for name, (url, commit) in PINS.items()},
         "compilers": {"zigexec": output(zig, "version"), **({} if args.zigexec_only else {"libxev": output(str(zig16), "version"), "zio": output(zig, "version")}), "client": output("gcc", "--version").splitlines()[0]},
         "commands": commands,

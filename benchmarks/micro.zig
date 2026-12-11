@@ -109,7 +109,7 @@ fn poolFanOut(pool: *ex.ThreadPool, n: usize) !void {
     var counters: [8]usize = @splat(per);
     const s = pool.getScheduler();
     const Loop = struct {
-        fn make(scheduler: ex.ThreadPool.Scheduler, counter: *usize) ex.RepeatUntil(ex.Then(ex.Schedule(ex.ThreadPool.Scheduler), Countdown)) {
+        fn make(scheduler: ex.ThreadPool.Scheduler, counter: *usize) ex.RepeatUntil(ex.Then(ex.Schedule(ex.ThreadPool.Scheduler), Countdown, .{})) {
             return ex.schedule(scheduler).then(Countdown, .{counter}).repeatUntil();
         }
     };
@@ -135,7 +135,7 @@ fn uringScheduleSerial(context: *ex.IoUring, n: usize) !void {
 fn Lanes(comptime stoppable: bool) type {
     return struct {
         const lane_count = 256;
-        const Base = ex.RepeatUntil(ex.Then(Io.ScheduleNop, Countdown));
+        const Base = ex.RepeatUntil(ex.Then(Io.ScheduleNop, Countdown, .{}));
         const Loop = if (stoppable) ex.WithStopToken(Base) else Base;
         const Lane = struct {
             group: *Group,

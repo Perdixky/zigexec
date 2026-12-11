@@ -71,7 +71,7 @@ fn ResolveImpl(comptime C: type) type {
 
         pub fn Operation(comptime R: type) type {
             return struct {
-                const Collect = Job.Then(SaveAddresses);
+                const Collect = Job.Then(SaveAddresses, .{});
                 const Timed = ex.time.WithOptionalDeadline(C, Collect);
                 sender: Self,
                 receiver: ex.TypedReceiver(Values, R),
@@ -105,7 +105,10 @@ fn ResolveImpl(comptime C: type) type {
                     if (self.child_connected) ex.cleanupOperation(&self.child, continuation) else continuation.run();
                 }
                 fn save(self: *Op, addresses: []const Address) void {
-                    const allocator = self.getEnv().allocator orelse std.heap.page_allocator;
+                    const allocator = self.getEnv().getAllocator() catch |err| {
+                        self.releaseAddresses();
+                        return self.receiver.setError(err);
+                    };
                     const items = allocator.dupe(Address, addresses);
                     self.releaseAddresses();
                     self.slot.value = .{

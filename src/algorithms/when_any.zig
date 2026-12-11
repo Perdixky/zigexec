@@ -58,6 +58,7 @@ pub fn WhenAny(comptime Senders: type) type {
         senders: Senders,
         pub const Values = SuccessValues(Senders);
         pub const can_error = traits.anyCanError(Senders);
+        pub const one_shot = traits.anyOneShot(Senders);
         pub fn Operation(comptime R: type) type {
             return struct {
                 receiver: c.TypedReceiver(Values, R),

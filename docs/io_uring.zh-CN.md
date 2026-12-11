@@ -15,7 +15,7 @@ defer ctx.deinit();
 const Io = ex.io.For(*ex.IoUring);
 ```
 
-一个 context 拥有一个 reactor 线程。 `entries` 是提交队列大小，至少为 2 且须是 2 的幂。可选的 `completion_entries` 也是 2 的幂，且不得小于 `entries`。省略时，由内核决定完成队列大小。内核还可能施加其他限制。队列容量与服务允许接纳的连接数分别通过队列选项和 `ServeOptions.max_connections` 配置。
+一个 context 拥有一个 reactor 线程。 `entries` 是提交队列大小，至少为 2 且须是 2 的幂。可选的 `completion_entries` 也是 2 的幂，且不得小于 `entries`。省略时，由内核决定完成队列大小。内核还可能施加其他限制。内核队列容量通过上述选项配置，会话并发上限则按需用 `ex.sync.Semaphore` 控制。
 
 Context 优先使用内核支持的延迟任务执行。内核拒绝这些初始化选项时，可以回退到普通 ring。初始化要求 `IORING_FEAT_NODROP` 并探测批量取消能力，后者由 Linux 5.19 引入。提供缓冲区与 multishot 的支持条件单独检查。
 
@@ -40,7 +40,7 @@ Context 优先使用内核支持的延迟任务执行。内核拒绝这些初始
 
 ## 使用提供缓冲区接收
 
-TCP 服务可通过 `.provided_buffers = .{ .group = 1, .count = 512 }` 请求由服务管理的缓冲池。自行提供池时，要在所属 reactor 注册，并保持到订阅完成。每项占用一个缓冲区直到 handler 确认。即使 handler 在其他调度器完成，缓冲区也由 reactor 归还。
+TCP 服务可通过 `.provided_buffers = .{ .group = 1, .count = 512 }` 请求由服务管理的缓冲池。自行提供池时，要在所属 reactor 注册，并保持到源 sender 完成。每个缓冲区借用到对应交付及清理完成。即使 handler 在其他调度器完成，缓冲区也由 reactor 归还。
 
 成功 CQE 带有 `F_MORE` 时，同一个 multishot SQE 可以交付多次接收。当前请求结束后，后端可以提交新的接收。池耗尽时可使用私有降级缓冲，数量由 `private_buffer_limit` 限制。该预算与 CQ 容量可以分别调整，参见 [CQ 容量对照](../benchmarks/results/2026-12-06-recv-sequence.md)。
 

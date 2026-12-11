@@ -24,7 +24,17 @@ const Capture = struct {
     }
 };
 
-test "associate is eager association lazy execution and allocation free" {
+fn addOne(value: i64) i64 {
+    return value + 1;
+}
+
+fn makeAssociatedTask(scope: *ex.CountingScope) ex.Associated(ex.Just(.{i64}), ex.CountingScope.Token).Then(addOne, .{}) {
+    var assoc = ex.associate(ex.just(@as(i64, 41)), scope.getToken());
+    defer assoc.deinit();
+    return assoc.move().then(addOne, .{});
+}
+
+test "associate is eager association, lazy execution, and directly composable by value" {
     var scope: ex.SimpleCountingScope = .{};
     defer scope.deinit();
     var count: usize = 0;
@@ -35,52 +45,115 @@ test "associate is eager association lazy execution and allocation free" {
             return 42;
         }
     };
-    var owner = ex.associate(ex.just(.{}).then(Work, .{&count}), scope.getToken());
-    defer owner.deinit();
-    try t.expect(owner.isEngaged());
+    var first = ex.associate(ex.just(.{}).then(Work, .{&count}), scope.getToken());
+    errdefer first.deinit();
+    try t.expect(first.isEngaged());
     try t.expectEqual(0, count);
-    var clone = owner.clone();
-    clone.deinit();
-    try t.expectEqual(42, (try owner.sender().syncWait(.{})).?[0]);
-    try t.expectEqual(42, (try owner.sender().syncWait(.{})).?[0]);
-    try t.expectEqual(2, count);
+
+    var second = first.clone();
+    errdefer second.deinit();
+    var unused = first.clone();
+    unused.deinit();
+
     var capture: Capture = .{};
     var join: ex.Connection(@TypeOf(scope.join()), @TypeOf(&capture)) = undefined;
     ex.connectInto(&join, scope.join(), &capture);
     join.start();
-    try t.expect(!capture.finished); // Sender owner still holds an association.
-    owner.deinit();
+    try t.expect(!capture.finished);
+
+    try t.expectEqual(42, (try first.syncWait(.{})).?[0]);
+    try t.expect(!capture.finished); // `second` still holds an association.
+    try t.expectEqual(42, (try second.syncWait(.{})).?[0]);
+    try t.expectEqual(2, count);
     try t.expect(capture.finished);
 }
 
-test "associate refusal stops without executing and transfer survives close" {
+test "associate can be composed and returned by value from helper functions" {
     var scope: ex.CountingScope = .{};
     defer scope.deinit();
-    var owner = ex.associate(ex.just(.{42}), scope.getToken());
-    defer owner.deinit();
-    scope.close();
-    var rejected = owner.clone();
-    defer rejected.deinit();
-    try t.expect(!rejected.isEngaged());
-    try t.expectEqual(null, try rejected.sender().syncWait(.{}));
-    try t.expectEqual(null, try owner.sender().syncWait(.{}));
-    try t.expectEqual(42, (try owner.takeSender().syncWait(.{})).?[0]);
-    try t.expect(!owner.isEngaged());
-    try t.expectEqual(null, try owner.takeSender().syncWait(.{}));
+    const task = makeAssociatedTask(&scope);
+    try t.expectEqual(42, (try task.syncWait(.{})).?[0]);
     _ = try scope.join().syncWait(.{});
 }
 
-test "associated operation retains input resources across downstream scheduling" {
+test "associate refusal skips connecting child and stops; pre-close association survives close" {
+    const ConnectProbe = struct {
+        connected: *usize,
+        started: *usize,
+        pub const Values = ex.Values(.{i64});
+        pub const can_error = false;
+        pub fn Operation(comptime R: type) type {
+            return struct {
+                started: *usize,
+                receiver: ex.TypedReceiver(Values, R),
+                output: Values = .{42},
+                pub fn start(self: *@This()) void {
+                    self.started.* += 1;
+                    self.receiver.setValue(&self.output);
+                }
+            };
+        }
+        pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
+            self.connected.* += 1;
+            out.* = .{ .started = self.started, .receiver = .init(receiver) };
+        }
+    };
+
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    var connected: usize = 0;
+    var started: usize = 0;
+
+    var pre_close = ex.associate(ex.asSender(ConnectProbe{ .connected = &connected, .started = &started }), scope.getToken());
+    errdefer pre_close.deinit();
+    scope.close();
+
+    var rejected = pre_close.clone();
+    defer rejected.deinit();
+    try t.expect(!rejected.isEngaged());
+    try t.expectEqual(null, try rejected.syncWait(.{}));
+    // P3149: disengaged associate must not connect or start the child sender.
+    try t.expectEqual(0, connected);
+    try t.expectEqual(0, started);
+
+    var direct_rejected = ex.associate(ex.asSender(ConnectProbe{ .connected = &connected, .started = &started }), scope.getToken());
+    try t.expect(!direct_rejected.isEngaged());
+    try t.expectEqual(null, try direct_rejected.syncWait(.{}));
+    try t.expectEqual(0, connected);
+
+    // Pre-close association still connects and runs after close().
+    try t.expectEqual(42, (try pre_close.syncWait(.{})).?[0]);
+    try t.expectEqual(1, connected);
+    try t.expectEqual(1, started);
+    _ = try scope.join().syncWait(.{});
+}
+
+test "associated operation retains association across downstream scheduling until cleanup" {
     var scope: ex.SimpleCountingScope = .{};
     defer scope.deinit();
-    var owner = ex.associate(ex.just(.{}), scope.getToken());
-    defer owner.deinit();
+    const associated = ex.associate(ex.just(.{}), scope.getToken());
     var loop: ex.RunLoop = .{};
-    var work_capture: Capture = .{};
-    var work: ex.Connection(@TypeOf(owner.takeSender().continuesOn(loop.getScheduler())), @TypeOf(&work_capture)) = undefined;
-    ex.connectInto(&work, owner.takeSender().continuesOn(loop.getScheduler()), &work_capture);
+    const task = associated.continuesOn(loop.getScheduler());
+    const CleanupRoot = struct {
+        finished: bool = false,
+        cleaned: bool = false,
+        pub fn getEnv(_: *@This()) ex.Env {
+            return .{ .start_scheduler = ex.StartScheduler.init(&inline_scheduler) };
+        }
+        pub fn setValue(self: *@This(), _: *const Empty) void {
+            self.finished = true;
+        }
+        pub fn setError(_: *@This(), _: anyerror) void {
+            @panic("unexpected error");
+        }
+        pub fn setStopped(_: *@This()) void {
+            @panic("unexpected stop");
+        }
+    };
+    var work_capture: CleanupRoot = .{};
+    var work: ex.Connection(@TypeOf(task), @TypeOf(&work_capture)) = undefined;
+    ex.connectInto(&work, task, &work_capture);
     work.start();
-    try t.expect(!owner.isEngaged());
     var joined: Capture = .{};
     var join: ex.Connection(@TypeOf(scope.join()), @TypeOf(&joined)) = undefined;
     ex.connectInto(&join, scope.join(), &joined);
@@ -88,249 +161,138 @@ test "associated operation retains input resources across downstream scheduling"
     try t.expect(!joined.finished);
     loop.finish();
     loop.run();
-    try t.expect(work_capture.finished and joined.finished);
-}
-
-test "association releases only after root receiver destroys operation allocation" {
-    var scope: ex.SimpleCountingScope = .{};
-    defer scope.deinit();
-    var owner = ex.associate(ex.just(.{}), scope.getToken());
-    defer owner.deinit();
-    const S = @TypeOf(owner.takeSender());
-    const Root = struct {
-        const Connection = ex.Connection(S, *@This());
-        op: *Connection,
-        freed: *bool,
-        pub fn getEnv(_: *@This()) ex.Env {
-            return .{};
-        }
-        pub fn setValue(self: *@This(), _: *const Empty) void {
-            defer self.completeOwnership();
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("error");
-        }
-        pub fn setStopped(self: *@This()) void {
-            defer self.completeOwnership();
-            @panic("stop");
-        }
-        fn completeOwnership(self: *@This()) void {
-            t.allocator.destroy(self.op);
-            self.freed.* = true;
+    try t.expect(work_capture.finished);
+    try t.expect(!joined.finished); // Association held until cleanup runs.
+    const After = struct {
+        cleaned: *bool,
+        pub fn run(self: @This()) void {
+            self.cleaned.* = true;
         }
     };
-    const Connection = Root.Connection;
-    const Check = struct {
-        freed: *bool,
-        pub fn call(self: @This()) void {
-            std.debug.assert(self.freed.*);
-        }
-    };
-    var freed = false;
-    var capture: Capture = .{};
-    var join: ex.Connection(@TypeOf(scope.join().then(Check, .{&freed})), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, scope.join().then(Check, .{&freed}), &capture);
-    join.start();
-    const op = try t.allocator.create(Connection);
-    var root: Root = .{ .op = op, .freed = &freed };
-    ex.connectInto(op, owner.takeSender(), &root);
-    op.start();
-    try t.expect(freed and capture.finished);
+    ex.cleanupOperation(&work, After{ .cleaned = &work_capture.cleaned });
+    try t.expect(work_capture.cleaned and joined.finished);
 }
 
-test "associated sender cancellation errors and repeat iteration retirement" {
+test "associated sender preserves can_error=false and supports cancellation and errors" {
     var scope: ex.CountingScope = .{};
     defer scope.deinit();
-    var failed = ex.associate(ex.justError(Empty, error.Failed), scope.getToken());
-    defer failed.deinit();
-    try t.expectError(error.Failed, failed.takeSender().syncWait(.{}));
-    var stop: ex.StopSource = .{};
-    defer stop.deinit();
-    _ = scope.requestStop();
-    var stopped = ex.associate(ex.schedule(inline_scheduler), scope.getToken());
-    defer stopped.deinit();
-    try t.expectEqual(null, try stopped.takeSender().syncWait(.{}));
+    const Infallible = ex.Associated(ex.Just(.{}), ex.CountingScope.Token);
+    try t.expect(!Infallible.can_error);
+    try t.expect(Infallible.one_shot);
+
+    // Direct spawn without needing a bogus uponError wrapper.
+    try ex.spawn(ex.associate(ex.just(.{}), scope.getToken()), scope.getToken(), .{ .allocator = t.allocator });
+
+    const failed = ex.associate(ex.justError(Empty, error.Failed), scope.getToken());
+    try t.expectError(error.Failed, failed.syncWait(.{}));
+
+    scope.requestStop();
+    const stopped = ex.associate(ex.schedule(inline_scheduler), scope.getToken());
+    try t.expectEqual(null, try stopped.syncWait(.{}));
+    _ = try scope.join().syncWait(.{});
+}
+
+test "multiple associated branches compose with whenAll and whenAny" {
+    var a: ex.SimpleCountingScope = .{};
+    defer a.deinit();
+    var b: ex.SimpleCountingScope = .{};
+    defer b.deinit();
+    const task = ex.whenAll(.{
+        ex.associate(ex.just(@as(i64, 10)), a.getToken()),
+        ex.associate(ex.just(@as(i64, 20)), b.getToken()),
+    });
+    const result = (try task.syncWait(.{})).?;
+    try t.expectEqual(10, result[0]);
+    try t.expectEqual(20, result[1]);
+    _ = try a.join().syncWait(.{});
+    _ = try b.join().syncWait(.{});
+
+    var c_scope: ex.SimpleCountingScope = .{};
+    defer c_scope.deinit();
+    const any_task = ex.whenAny(.{ .winner = ex.associate(ex.just(@as(i64, 7)), c_scope.getToken()) });
+    try t.expectEqual(7, (try any_task.syncWait(.{})).?[0]);
+    _ = try c_scope.join().syncWait(.{});
+}
+
+test "repeat factory can associate fresh senders each round" {
+    var scope: ex.SimpleCountingScope = .{};
+    defer scope.deinit();
     var rounds: usize = 0;
-    const Until = struct {
+    const Tick = struct {
         rounds: *usize,
         pub fn call(self: @This()) bool {
             self.rounds.* += 1;
             return self.rounds.* == 100;
         }
     };
-    var simple: ex.SimpleCountingScope = .{};
-    defer simple.deinit();
-    var reusable = ex.associate(ex.just(.{}).then(Until, .{&rounds}), simple.getToken());
-    defer reusable.deinit();
-    _ = try reusable.sender().repeatUntil().syncWait(.{});
-    reusable.deinit();
-    _ = try simple.join().syncWait(.{});
+    const MakeRound = struct {
+        token: ex.SimpleCountingScope.Token,
+        rounds: *usize,
+        pub fn call(self: @This()) ex.Associated(ex.Just(.{}).Then(Tick, .{}), ex.SimpleCountingScope.Token) {
+            return ex.associate(ex.just(.{}).then(Tick, .{self.rounds}), self.token);
+        }
+    };
+    _ = try ex.just(.{}).letValue(MakeRound, .{ scope.getToken(), &rounds }).repeatUntil().syncWait(.{});
     _ = try scope.join().syncWait(.{});
     try t.expectEqual(100, rounds);
 }
 
-test "multiple associated branches retire safely when root storage is freed" {
-    var a: ex.SimpleCountingScope = .{};
-    defer a.deinit();
-    var b: ex.SimpleCountingScope = .{};
-    defer b.deinit();
-    var first = ex.associate(ex.just(.{10}), a.getToken());
-    defer first.deinit();
-    var second = ex.associate(ex.just(.{20}), b.getToken());
-    defer second.deinit();
-    const task = ex.whenAll(.{ first.takeSender(), second.takeSender() });
-    const Root = struct {
-        const Op = ex.Connection(@TypeOf(task), *@This());
-        op: *Op,
-        pub fn getEnv(_: *@This()) ex.Env {
-            return .{};
+test "custom minimal P3815 scope_token and scope_association work with associate and spawn" {
+    const CustomScope = struct {
+        active: std.atomic.Value(usize) = .init(0),
+        closed: std.atomic.Value(bool) = .init(false),
+        const Scope = @This();
+
+        const Assoc = struct {
+            scope: ?*Scope = null,
+            pub fn isEngaged(self: @This()) bool {
+                return self.scope != null;
+            }
+            pub fn tryAssociate(self: @This()) @This() {
+                const s = self.scope orelse return .{};
+                return s.tryAssociate();
+            }
+            pub fn take(self: *@This()) @This() {
+                const moved = self.*;
+                self.* = .{};
+                return moved;
+            }
+            pub fn deinit(self: *@This()) void {
+                const s = self.scope orelse return;
+                self.scope = null;
+                _ = s.active.fetchSub(1, .acq_rel);
+            }
+        };
+
+        const Token = struct {
+            scope: *Scope,
+            pub fn tryAssociate(self: @This()) Assoc {
+                return self.scope.tryAssociate();
+            }
+            pub fn wrap(_: @This(), sender: anytype) @TypeOf(sender) {
+                return sender;
+            }
+        };
+
+        fn tryAssociate(self: *Scope) Assoc {
+            if (self.closed.load(.acquire)) return .{};
+            _ = self.active.fetchAdd(1, .acq_rel);
+            return .{ .scope = self };
         }
-        pub fn setValue(self: *@This(), values: *const @TypeOf(task).Values) void {
-            defer self.completeOwnership();
-            std.debug.assert(values[0] == 10 and values[1] == 20);
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("error");
-        }
-        pub fn setStopped(self: *@This()) void {
-            defer self.completeOwnership();
-            @panic("stop");
-        }
-        fn completeOwnership(self: *@This()) void {
-            t.allocator.destroy(self.op);
+        fn getToken(self: *Scope) Token {
+            return .{ .scope = self };
         }
     };
-    const Op = Root.Op;
-    const op = try t.allocator.create(Op);
-    var root: Root = .{ .op = op };
-    ex.connectInto(op, task, &root);
-    op.start();
-    _ = try a.join().syncWait(.{});
-    _ = try b.join().syncWait(.{});
-}
 
-test "unused association views do not acquire and take empties the owner" {
-    var scope: ex.SimpleCountingScope = .{};
-    defer scope.deinit();
-    var original: ex.Associated(ex.Just(.{}), ex.SimpleCountingScope.Token) = ex.just(.{}).associate(scope.getToken());
-    var moved = original.take();
-    defer moved.deinit();
-    try t.expect(!original.isEngaged());
-    _ = moved.sender();
-    _ = moved.takeSender();
-    var capture: Capture = .{};
-    var unstarted: ex.Connection(@TypeOf(moved.sender()), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&unstarted, moved.sender(), &capture); // Never started, no operation lease.
-    moved.deinit();
-    _ = try scope.join().syncWait(.{});
-}
+    try t.expect(ex.meta.isScopeAssociation(CustomScope.Assoc));
+    try t.expect(ex.meta.isScopeToken(CustomScope.Token));
 
-test "whenAny keeps winning association across asynchronous downstream borrowing" {
-    var scope: ex.SimpleCountingScope = .{};
-    defer scope.deinit();
-    var owner = ex.associate(ex.just(.{}), scope.getToken());
-    defer owner.deinit();
-    var loop: ex.RunLoop = .{};
-    const task = ex.whenAny(.{ .winner = owner.takeSender() })
-        .continuesOn(loop.getScheduler());
-    var capture: Capture = .{};
-    var op: ex.Connection(@TypeOf(task), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&op, task, &capture);
-    op.start();
-    var joined: Capture = .{};
-    var join: ex.Connection(@TypeOf(scope.join()), @TypeOf(&joined)) = undefined;
-    ex.connectInto(&join, scope.join(), &joined);
-    join.start();
-    const early = joined.finished;
-    loop.finish();
-    loop.run();
-    try t.expect(!early);
-    try t.expect(capture.finished and joined.finished);
-}
+    var custom: CustomScope = .{};
+    const task = ex.associate(ex.just(@as(i64, 99)), custom.getToken());
+    try t.expectEqual(1, custom.active.load(.acquire));
+    try t.expectEqual(99, (try task.syncWait(.{})).?[0]);
+    try t.expectEqual(0, custom.active.load(.acquire));
 
-test "parallel repeats clean associated children while preserving enclosing associations" {
-    const pool = try ex.ThreadPool.init(t.allocator, 4);
-    defer pool.deinit();
-    var scope: ex.SimpleCountingScope = .{};
-    defer scope.deinit();
-    var outer = ex.associate(ex.just(.{}), scope.getToken());
-    defer outer.deinit();
-    var first = ex.associate(ex.just(.{}), scope.getToken());
-    defer first.deinit();
-    var second = ex.associate(ex.just(.{}), scope.getToken());
-    defer second.deinit();
-    const Tick = struct {
-        count: *usize,
-        pub fn call(self: @This()) bool {
-            self.count.* += 1;
-            return self.count.* == 1000;
-        }
-    };
-    var a: usize = 0;
-    var b: usize = 0;
-    const task = outer.takeSender().letValue(ex.whenAll(.{
-        ex.just(.{}).letValue(first.sender(), .{}).continuesOn(pool.getScheduler()).then(Tick, .{&a}).repeatUntil(),
-        ex.just(.{}).letValue(second.sender(), .{}).continuesOn(pool.getScheduler()).then(Tick, .{&b}).repeatUntil(),
-    }), .{});
-    _ = try task.syncWait(.{});
-    first.deinit();
-    second.deinit();
-    _ = try scope.join().syncWait(.{});
-    try t.expectEqual(1000, a);
-    try t.expectEqual(1000, b);
-}
-
-test "repeat cleans all associated fan-in branches before reusing their storage" {
-    var scope: ex.SimpleCountingScope = .{};
-    defer scope.deinit();
-    var first = ex.associate(ex.just(.{}), scope.getToken());
-    defer first.deinit();
-    var second = ex.associate(ex.just(.{}), scope.getToken());
-    defer second.deinit();
-    const Tick = struct {
-        count: *usize,
-        pub fn call(self: @This(), _: anytype) bool {
-            self.count.* += 1;
-            return self.count.* == 100;
-        }
-    };
-    const all = ex.whenAll(.{ first.sender(), second.sender() });
-    const any = ex.whenAny(.{ first.sender(), second.sender() });
-    inline for (.{ all, any }) |joined| {
-        var count: usize = 0;
-        const task = joined.letValue(ex.just(@as(usize, 1)), .{})
-            .then(Tick, .{&count}).repeatUntil();
-        _ = try task.syncWait(.{});
-        try t.expectEqual(100, count);
-    }
-    first.deinit();
-    second.deinit();
-    _ = try scope.join().syncWait(.{});
-}
-
-test "repeat cleanup skips a dependent child when its factory fails" {
-    var scope: ex.SimpleCountingScope = .{};
-    defer scope.deinit();
-    var input = ex.associate(ex.just(.{}), scope.getToken());
-    defer input.deinit();
-    var output = ex.associate(ex.just(false), scope.getToken());
-    defer output.deinit();
-    const Factory = struct {
-        sender: @TypeOf(output.sender()),
-        calls: *usize,
-        pub fn call(self: @This()) error{Finished}!@TypeOf(output.sender()) {
-            self.calls.* += 1;
-            if (self.calls.* == 10) return error.Finished;
-            return self.sender;
-        }
-    };
-    var calls: usize = 0;
-    const task = input.sender().letValue(Factory, .{ output.sender(), &calls }).repeatUntil();
-    try t.expectError(error.Finished, task.syncWait(.{}));
-    input.deinit();
-    output.deinit();
-    _ = try scope.join().syncWait(.{});
-    try t.expectEqual(10, calls);
+    try ex.spawn(ex.just(.{}), custom.getToken(), .{ .allocator = t.allocator });
+    try t.expectEqual(0, custom.active.load(.acquire));
 }

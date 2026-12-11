@@ -23,6 +23,7 @@ pub fn Transform(comptime S: type, comptime F: type, comptime channel: Channel) 
         callback: F,
         pub const Values = V;
         pub const can_error = (channel != .err and traits.canError(S)) or traits.fallible(c.CheckedResult(F, Args, stage));
+        pub const one_shot = traits.isOneShot(S);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {

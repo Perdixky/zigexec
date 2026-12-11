@@ -184,6 +184,6 @@ if __name__ == "__main__":
     binary = sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/zigexec-async-echo"
     opts = sys.argv[2:]
     main(binary, opts)
-    if "--multishot" in opts:
+    if "--multishot" in opts and "--queued" not in opts:
         multishot_pressure(binary)
         print("Multishot pressure passed: observed ENOBUFS, drained half-close, responsive peer alongside slow reader")

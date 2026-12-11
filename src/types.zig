@@ -4,6 +4,7 @@ const fluent = @import("execution/sender.zig");
 const meta = @import("meta.zig");
 const Transform = @import("algorithms/transform.zig").Transform;
 const Let = @import("algorithms/let.zig").Let;
+const cb = @import("callbacks/init.zig");
 
 pub const Sender = fluent.Sender;
 pub fn Immediate(comptime Values: type) type {
@@ -21,33 +22,40 @@ pub fn JustStopped(comptime value_types: anytype) type {
 pub const ReadEnv = Sender(@import("senders/read_env.zig").ReadEnv);
 pub const ReadAllocator = Sender(@import("senders/read_allocator.zig").ReadAllocator);
 
-pub fn Then(comptime S: type, comptime F: type) type {
-    return Sender(Transform(S, F, .value));
+pub fn Then(comptime S: type, comptime F: anytype, comptime arg_types: anytype) type {
+    return Sender(Transform(S, cb.Type(F, arg_types), .value));
 }
-pub fn UponError(comptime S: type, comptime F: type) type {
-    return Sender(Transform(S, F, .err));
+pub fn UponError(comptime S: type, comptime F: anytype, comptime arg_types: anytype) type {
+    return Sender(Transform(S, cb.Type(F, arg_types), .err));
 }
-pub fn UponStopped(comptime S: type, comptime F: type) type {
-    return Sender(Transform(S, F, .stopped));
+pub fn UponStopped(comptime S: type, comptime F: anytype, comptime arg_types: anytype) type {
+    return Sender(Transform(S, cb.Type(F, arg_types), .stopped));
 }
-/// Target is a factory callback type, a sender type, or a deferred subchain type.
-pub fn LetValue(comptime S: type, comptime Target: type) type {
-    return Sender(@import("algorithms/let_value.zig").LetValue(S, Target));
+/// Target is a factory callback type/function, a sender type, or a deferred subchain type.
+/// `arg_types` lists bound prefix types for a function (`.{}` for none, structs, or senders).
+pub fn LetValue(comptime S: type, comptime Target: anytype, comptime arg_types: anytype) type {
+    return Sender(@import("algorithms/let_value.zig").LetValue(S, Target, arg_types));
 }
-pub fn LetError(comptime S: type, comptime F: type) type {
-    return Sender(Let(S, F, .err));
+pub fn LetError(comptime S: type, comptime F: anytype, comptime arg_types: anytype) type {
+    return Sender(Let(S, cb.Type(F, arg_types), .err));
 }
-pub fn LetStopped(comptime S: type, comptime F: type) type {
-    return Sender(Let(S, F, .stopped));
+pub fn LetStopped(comptime S: type, comptime F: anytype, comptime arg_types: anytype) type {
+    return Sender(Let(S, cb.Type(F, arg_types), .stopped));
 }
 pub fn WhenAll(comptime sender_types: anytype) type {
     return Sender(@import("algorithms/when_all.zig").WhenAll(meta.Values(sender_types)));
 }
-pub fn Bulk(comptime S: type, comptime F: type) type {
-    return Sender(@import("algorithms/bulk.zig").Bulk(S, F));
+pub fn Bulk(comptime S: type, comptime F: anytype, comptime arg_types: anytype) type {
+    return Sender(@import("algorithms/bulk.zig").Bulk(S, cb.Type(F, arg_types)));
 }
 pub fn WithStopToken(comptime S: type) type {
     return Sender(@import("algorithms/with_stop_token.zig").WithStopToken(S));
+}
+pub fn Retire(comptime S: type) type {
+    return Sender(@import("algorithms/retire.zig").Retire(S));
+}
+pub fn FinishWith(comptime Input: type, comptime Output: type) type {
+    return Sender(@import("algorithms/finish_with.zig").FinishWith(Input, Output));
 }
 pub fn Schedule(comptime Scheduler: type) type {
     return Sender(@TypeOf(@as(Scheduler, undefined).schedule()));
@@ -70,3 +78,4 @@ pub fn WhenAny(comptime Senders: type) type {
 }
 pub const Shared = @import("algorithms/split.zig").Shared;
 pub const Associated = @import("algorithms/associate.zig").Associated;
+pub const SpawnFuture = @import("consumers/spawn_future.zig").SpawnFuture;

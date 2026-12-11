@@ -465,7 +465,7 @@ test "task scope producer failure cancels and retires pending kernel receives" {
     const producer = context.getScheduler().scheduleNop().letValue(ex.justError(ex.Values(.{}), error.AcceptFailed), .{});
     try t.expectError(error.AcceptFailed, producer.syncWait(.{}));
     scope.close();
-    _ = scope.requestStop();
+    scope.requestStop();
     _ = try scope.join().syncWait(.{});
 }
 

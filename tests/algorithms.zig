@@ -26,13 +26,13 @@ test "then supports multi values, void, error unions and runtime function pointe
         fn voidSuccess() error{Broken}!void {}
     };
     const pointer: *const fn (i64) i64 = &double;
-    const result = try ex.just(.{ @as(i32, 20), @as(u8, 1) }).then(ex.Fn(Callbacks.add), .{}).then(ex.Fn(pointer), .{}).syncWait(.{ .allocator = std.testing.allocator });
+    const result = try ex.just(.{ @as(i32, 20), @as(u8, 1) }).then(Callbacks.add, .{}).then(pointer, .{}).syncWait(.{ .allocator = std.testing.allocator });
     try testing.expectEqual(42, result.?[0]);
-    try testing.expect((try ex.just(.{1}).then(ex.Fn(Callbacks.discard), .{}).syncWait(.{ .allocator = std.testing.allocator })) != null);
-    try testing.expectEqual(2, (try ex.just(.{1}).then(ex.Fn(Callbacks.succeed), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
-    try testing.expectError(error.Broken, ex.just(.{1}).then(ex.Fn(Callbacks.fail), .{}).syncWait(.{ .allocator = std.testing.allocator }));
-    try testing.expectError(error.Broken, ex.just(.{}).then(ex.Fn(Callbacks.voidFail), .{}).syncWait(.{ .allocator = std.testing.allocator }));
-    try testing.expect((try ex.just(.{}).then(ex.Fn(Callbacks.voidSuccess), .{}).syncWait(.{ .allocator = std.testing.allocator })) != null);
+    try testing.expect((try ex.just(.{1}).then(Callbacks.discard, .{}).syncWait(.{ .allocator = std.testing.allocator })) != null);
+    try testing.expectEqual(2, (try ex.just(.{1}).then(Callbacks.succeed, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    try testing.expectError(error.Broken, ex.just(.{1}).then(Callbacks.fail, .{}).syncWait(.{ .allocator = std.testing.allocator }));
+    try testing.expectError(error.Broken, ex.just(.{}).then(Callbacks.voidFail, .{}).syncWait(.{ .allocator = std.testing.allocator }));
+    try testing.expect((try ex.just(.{}).then(Callbacks.voidSuccess, .{}).syncWait(.{ .allocator = std.testing.allocator })) != null);
 }
 
 test "error and stopped bypass then and letValue" {
@@ -44,8 +44,8 @@ test "error and stopped bypass then and letValue" {
             @panic("letValue must not run");
         }
     };
-    try testing.expectError(error.Broken, ex.justError(Ints, error.Broken).then(ex.Fn(Never.transform), .{}).letValue(ex.Fn(Never.chain), .{}).syncWait(.{ .allocator = std.testing.allocator }));
-    try testing.expectEqual(null, try ex.justStopped(Ints).then(ex.Fn(Never.transform), .{}).letValue(ex.Fn(Never.chain), .{}).syncWait(.{ .allocator = std.testing.allocator }));
+    try testing.expectError(error.Broken, ex.justError(Ints, error.Broken).then(Never.transform, .{}).letValue(Never.chain, .{}).syncWait(.{ .allocator = std.testing.allocator }));
+    try testing.expectEqual(null, try ex.justStopped(Ints).then(Never.transform, .{}).letValue(Never.chain, .{}).syncWait(.{ .allocator = std.testing.allocator }));
 }
 
 test "recovery callbacks and asynchronous recovery senders" {
@@ -66,12 +66,12 @@ test "recovery callbacks and asynchronous recovery senders" {
             return error.RecoveryFailed;
         }
     };
-    try testing.expectEqual(42, (try ex.justError(Ints, error.Broken).uponError(ex.Fn(Callbacks.recover), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
-    try testing.expectEqual(7, (try ex.justStopped(Ints).uponStopped(ex.Fn(Callbacks.cancel), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
-    try testing.expectEqual(42, (try ex.justError(Ints, error.Broken).letError(ex.Fn(Callbacks.recoverSender), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
-    try testing.expectEqual(7, (try ex.justStopped(Ints).letStopped(ex.Fn(Callbacks.stoppedSender), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
-    try testing.expectError(error.RecoveryFailed, ex.justError(Ints, error.Broken).uponError(ex.Fn(Callbacks.failedRecovery), .{}).syncWait(.{ .allocator = std.testing.allocator }));
-    try testing.expectEqual(1, (try ex.just(.{1}).uponError(ex.Fn(Callbacks.recover), .{}).uponStopped(ex.Fn(Callbacks.cancel), .{}).letError(ex.Fn(Callbacks.recoverSender), .{}).letStopped(ex.Fn(Callbacks.stoppedSender), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    try testing.expectEqual(42, (try ex.justError(Ints, error.Broken).uponError(Callbacks.recover, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    try testing.expectEqual(7, (try ex.justStopped(Ints).uponStopped(Callbacks.cancel, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    try testing.expectEqual(42, (try ex.justError(Ints, error.Broken).letError(Callbacks.recoverSender, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    try testing.expectEqual(7, (try ex.justStopped(Ints).letStopped(Callbacks.stoppedSender, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    try testing.expectError(error.RecoveryFailed, ex.justError(Ints, error.Broken).uponError(Callbacks.failedRecovery, .{}).syncWait(.{ .allocator = std.testing.allocator }));
+    try testing.expectEqual(1, (try ex.just(.{1}).uponError(Callbacks.recover, .{}).uponStopped(Callbacks.cancel, .{}).letError(Callbacks.recoverSender, .{}).letStopped(Callbacks.stoppedSender, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
 }
 
 test "letValue starts dependent asynchronous work and reports factory errors" {
@@ -89,7 +89,7 @@ test "letValue starts dependent asynchronous work and reports factory errors" {
     };
     const work = ex.just(.{21}).startsOn(pool.getScheduler()).letValue(Chain, .{ .scheduler = pool.getScheduler() });
     try testing.expectEqual(42, (try work.syncWait(.{ .allocator = std.testing.allocator })).?[0]);
-    try testing.expectError(error.FactoryFailed, ex.just(.{1}).letValue(ex.Fn(Chain.fail), .{}).syncWait(.{ .allocator = std.testing.allocator }));
+    try testing.expectError(error.FactoryFailed, ex.just(.{1}).letValue(Chain.fail, .{}).syncWait(.{ .allocator = std.testing.allocator }));
 }
 
 test "whenAll flattens heterogeneous tuples in input order and supports zero children" {
@@ -118,10 +118,10 @@ test "bulk processes indices, preserves values and stops on errors" {
             array[index] += 1;
         }
     };
-    const result = (try ex.just(.{ &data, @as(i64, 3) }).bulk(4, ex.Fn(Fill.call), .{}).syncWait(.{ .allocator = std.testing.allocator })).?;
+    const result = (try ex.just(.{ &data, @as(i64, 3) }).bulk(4, Fill.call, .{}).syncWait(.{ .allocator = std.testing.allocator })).?;
     try testing.expectEqual(&data, result[0]);
     try testing.expectEqualSlices(i64, &.{ 0, 3, 6, 9 }, &data);
-    try testing.expectError(error.Broken, ex.just(.{&data}).bulk(4, ex.Fn(Fill.fail), .{}).syncWait(.{ .allocator = std.testing.allocator }));
+    try testing.expectError(error.Broken, ex.just(.{&data}).bulk(4, Fill.fail, .{}).syncWait(.{ .allocator = std.testing.allocator }));
     try testing.expectEqualSlices(i64, &.{ 1, 4, 6, 9 }, &data);
 }
 
@@ -143,7 +143,7 @@ test "letError can recover asynchronously with multiple success values" {
 
 test "completion may destroy the connection including inline whenAll parent" {
     const sender = ex.whenAll(.{
-        ex.just(.{21}).then(ex.Fn(double), .{}),
+        ex.just(.{21}).then(double, .{}),
         ex.just(.{}).startsOn(ex.InlineScheduler{}),
     });
     const Destroy = struct {
@@ -215,16 +215,16 @@ test "whenAll passes separate arguments to then letValue and upstream subchains"
             return ex.just(left + right);
         }
     };
-    const TupleAdd = struct {
-        pub fn callTuple(_: @This(), values: ex.Values(.{ i64, i64 })) i64 {
-            return values[0] + values[1];
+    const addFn = struct {
+        fn run(left: i64, right: i64) i64 {
+            return left + right;
         }
-    };
+    }.run;
     const task = ex.whenAll(.{ ex.just(@as(i64, 20)), ex.just(@as(i64, 22)) });
     try testing.expectEqual(42, (try task.then(Add, .{}).syncWait(.{})).?[0]);
     try testing.expectEqual(42, (try task.letValue(Factory, .{}).syncWait(.{})).?[0]);
     try testing.expectEqual(42, (try task.letValue(ex.upstream().then(Add, .{}), .{}).syncWait(.{})).?[0]);
-    try testing.expectEqual(42, (try task.then(TupleAdd, .{}).syncWait(.{})).?[0]);
+    try testing.expectEqual(42, (try task.then(addFn, .{}).syncWait(.{})).?[0]);
 }
 
 test "whenAll preserves tuple valued arguments and syncWait packages mixed arity results" {

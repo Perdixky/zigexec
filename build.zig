@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(internal_tests).step);
 
     const error_tests = b.step("test-errors", "Verify compile-time API diagnostics");
-    const let_value_operand_error = "zigexec.letValue: expected a sender factory type, a sender value, or an upstream() subchain (sender values require Values, Operation(R), and connectInto)";
+    const let_value_operand_error = "zigexec.letValue: expected a function, a factory struct type declaring pub fn call(self, ...), a sender value (Values, Operation(R), connectInto), or an upstream() subchain";
     const diagnostic_cases = .{
         .{ "when_any_empty", "zigexec.whenAny: requires at least one sender" },
         .{ "when_any_container", "zigexec.whenAny: expected a tuple or named struct of senders" },
@@ -54,26 +54,39 @@ pub fn build(b: *std.Build) void {
         .{ "wrong_input", "upstream argument 0: expected []const u8, got i64" },
         .{ "deferred_input", "upstream argument 0: expected []const u8, got i64" },
         .{ "wrong_arity", "expects 2 upstream value(s), but upstream provides 1" },
-        .{ "missing_call", "must declare pub fn call(self, ...) or callTuple(self, args)" },
-        .{ "wrong_self", "self must be Callback, *Callback, or *const Callback" },
+        .{ "missing_call", "must declare pub fn call(self, ...)" },
+        .{ "wrong_self", ".call first parameter (self) must be Callback, *Callback, or *const Callback; got usize" },
         .{ "capture_type", ".offset: expected i64, got bool" },
         .{ "capture_missing", "missing field offset" },
         .{ "capture_unknown", "has no field typo" },
         .{ "capture_count", "positional state must supply every field; use a named initializer for defaults" },
         .{ "not_sender", "must return a sender or !sender (Values, Operation(R), connectInto); got i64" },
-        .{ "not_body", let_value_operand_error },
-        .{ "legacy_sender_operand", let_value_operand_error },
+        .{ "not_body", let_value_operand_error ++ "; got comptime_int" },
+        .{ "legacy_sender_operand", let_value_operand_error ++ "; got legacy_sender_operand.Legacy" },
         .{ "sender_captures", "zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks" },
         .{ "expression_captures", "zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks" },
         .{ "sender_invalid_args", "zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks" },
         .{ "factory_instance", "zigexec.letValue: pass the factory type as the first argument and its captures as the second" },
         .{ "sender_type", "zigexec.letValue: pass a constructed sender/subchain value; only a factory callback is passed as a type" },
-        .{ "sequence_ack_error", "setNext must return a sender with empty success and no error channel" },
-        .{ "sequence_ack_value", "setNext must return a sender with empty success and no error channel" },
+        .{ "pipeline_source", "source must declare pull() or Item and feed(consumer)" },
+        .{ "port_direction", "zigexec.sender: expected a pull port (source), got a push port (sink)" },
+        .{ "pipeline_sink", "sink.push must return a sender with empty success values" },
+        .{ "pipeline_pipe", "pipe must declare State(Input) and init(Input)" },
+        .{ "pipeline_borrowed_finish", "sink.finish success values must survive sink cleanup; take borrowed results in the sink" },
+        .{ "pipeline_chunk_borrow", "map borrowed inputs to independent values before batching" },
+        .{ "pipeline_owned_metadata", "messagesOwned requires metadata with independent value storage" },
+        .{ "channel_writer_borrow", "use independent or transferable items, or explicitly use borrowedWriter" },
         .{ "repeat_values", "zigexec.repeat: expected an empty completion tuple; use then to discard values" },
         .{ "repeat_condition", "zigexec.repeatUntil: expected one bool completion value; true finishes, false repeats" },
+        .{ "repeat_one_shot", "zigexec.repeat: cannot repeat a one-shot resource-owning sender" },
+        .{ "invalid_scope_token", "must declare pub fn tryAssociate(self) Assoc" },
+        .{ "invalid_scope_association", "must satisfy P3815 scope_association (default-initializable, isEngaged, tryAssociate, take, deinit)" },
         .{ "receiver_env", "zigexec.receiver: provide getEnv() returning an Env" },
         .{ "receiver_value", "zigexec.receiver: setValue must accept *const Values; copy values.* only when retaining an owned result" },
+        .{ "retire_borrowed", "zigexec.retire: completion values must survive cleanup; consume borrowed views before retiring" },
+        .{ "listen_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
+        .{ "accept_pending_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
+        .{ "permit_ticket_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
     };
     inline for (diagnostic_cases) |case| {
         const check = b.addTest(.{ .root_module = b.createModule(.{
@@ -157,24 +170,35 @@ pub fn build(b: *std.Build) void {
     echo_test.addArtifactArg(echo_example);
     const test_echo = b.step("test-echo", "Test the TCP echo example on loopback (requires Python 3)");
     test_echo.dependOn(&echo_test.step);
+    const queued_echo_test = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
+    queued_echo_test.addArtifactArg(echo_example);
+    queued_echo_test.addArg("--queued");
+    test_echo.dependOn(&queued_echo_test.step);
+    const pipe_echo_test = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
+    pipe_echo_test.addArtifactArg(echo_example);
+    pipe_echo_test.addArg("--pipe-accept");
+    test_echo.dependOn(&pipe_echo_test.step);
     const test_provided = b.step("test-echo-multishot", "Test provided-buffer echo and buffer exhaustion on Linux 6.0+");
-    const sequence_tests = b.addTest(.{
+    const receive_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/recv_sequence.zig"),
+            .root_source_file = b.path("tests/recv_source.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "zigexec", .module = mod }},
         }),
     });
-    enableNewElfLinker(sequence_tests);
-    const run_sequence_tests = b.addRunArtifact(sequence_tests);
-    test_provided.dependOn(&run_sequence_tests.step);
-    all_tests.dependOn(&run_sequence_tests.step);
+    enableNewElfLinker(receive_tests);
+    const run_receive_tests = b.addRunArtifact(receive_tests);
+    test_provided.dependOn(&run_receive_tests.step);
+    all_tests.dependOn(&run_receive_tests.step);
     for ([_][]const u8{ "--provided-single", "--multishot" }) |mode| {
-        const run_provided = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
-        run_provided.addArtifactArg(echo_example);
-        run_provided.addArg(mode);
-        test_provided.dependOn(&run_provided.step);
+        for ([_]bool{ false, true }) |queued| {
+            const run_provided = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
+            run_provided.addArtifactArg(echo_example);
+            run_provided.addArg(mode);
+            if (queued) run_provided.addArg("--queued");
+            test_provided.dependOn(&run_provided.step);
+        }
     }
 
     const test_tls = b.step("test-tls", "Test OpenSSL transport with an ephemeral local CA");

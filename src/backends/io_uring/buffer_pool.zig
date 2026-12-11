@@ -1,8 +1,11 @@
-//! Reactor-owned io_uring provided-buffer ring pool. Register and retire on the reactor thread.
+//! Reactor-owned io_uring provided-buffer ring pool. Calls from off-reactor
+//! threads automatically hop to the reactor thread to register and retire the ring.
 const std = @import("std");
 const linux = std.os.linux;
 const Ring = linux.IoUring;
 const Allocator = std.mem.Allocator;
+const blocking = @import("../../detail/blocking.zig");
+const Task = @import("../../detail/task.zig").Task;
 const os = @import("../../os/linux.zig");
 const Context = @import("context.zig");
 
@@ -37,6 +40,35 @@ pub const Pool = struct {
 
     pub fn init(allocator: Allocator, context: *Context, group: u16, count: u16, multi: bool) !Pool {
         if (count == 0 or count > 32768 or !std.math.isPowerOfTwo(count)) return error.InvalidBufferCount;
+        if (context.isReactorThread()) return initOnReactor(allocator, context, group, count, multi);
+        const InitJob = struct {
+            task: Task = .{ .run = run },
+            allocator: Allocator,
+            context: *Context,
+            group: u16,
+            count: u16,
+            multi: bool,
+            result: anyerror!Pool = undefined,
+            done: std.Io.Event = .unset,
+            fn run(task: *Task) void {
+                const self: *@This() = @fieldParentPtr("task", task);
+                self.result = initOnReactor(self.allocator, self.context, self.group, self.count, self.multi);
+                self.done.set(blocking.io);
+            }
+        };
+        var job: InitJob = .{
+            .allocator = allocator,
+            .context = context,
+            .group = group,
+            .count = count,
+            .multi = multi,
+        };
+        try context.getScheduler().submit(&job.task);
+        job.done.waitUncancelable(blocking.io);
+        return job.result;
+    }
+
+    fn initOnReactor(allocator: Allocator, context: *Context, group: u16, count: u16, multi: bool) !Pool {
         std.debug.assert(context.isReactorThread());
         if (context.provided_buffer_ring == .unavailable) return error.OperationNotSupported;
         const slots = try allocator.alloc(Slot, count);
@@ -75,6 +107,26 @@ pub const Pool = struct {
     }
 
     pub fn deinit(self: *Pool) void {
+        if (self.context.isReactorThread()) return self.deinitOnReactor();
+        const DeinitJob = struct {
+            task: Task = .{ .run = run },
+            pool: *Pool,
+            done: std.Io.Event = .unset,
+            fn run(task: *Task) void {
+                const job: *@This() = @fieldParentPtr("task", task);
+                job.pool.deinitOnReactor();
+                job.done.set(blocking.io);
+            }
+        };
+        var job: DeinitJob = .{ .pool = self };
+        self.context.getScheduler().submit(&job.task) catch {
+            self.deinitOnReactor();
+            return;
+        };
+        job.done.waitUncancelable(blocking.io);
+    }
+
+    fn deinitOnReactor(self: *Pool) void {
         std.debug.assert(self.private_buffers == 0 and self.borrowed_slots == 0);
         Ring.free_buf_ring(self.context.ring.fd, self.br, @intCast(self.slots.len), self.group);
         self.allocator.free(self.data);

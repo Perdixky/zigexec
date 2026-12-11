@@ -38,7 +38,7 @@ test "whenAll cancels pending siblings without invoking their callbacks" {
     };
     const work = ex.whenAll(.{
         ex.justError(Empty, error.Broken),
-        ex.schedule(ex.InlineScheduler{}).then(ex.Fn(Never.call), .{}),
+        ex.schedule(ex.InlineScheduler{}).then(Never.call, .{}),
     });
     try testing.expectError(error.Broken, work.syncWait(.{ .allocator = std.testing.allocator }));
 }

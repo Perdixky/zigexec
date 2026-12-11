@@ -35,6 +35,7 @@ pub fn WhenAll(comptime Senders: type) type {
         const Base = if (count == 1) @typeInfo(Senders).@"struct".field_types[0] else @import("../senders/immediate.zig").ImmediateKind(V, .value);
         pub const Values = V;
         pub const can_error = traits.canError(Base);
+        pub const one_shot = traits.isOneShot(Base);
         pub fn Operation(comptime R: type) type {
             return c.OperationOf(Base, R);
         }
@@ -47,6 +48,7 @@ pub fn WhenAll(comptime Senders: type) type {
         senders: Senders,
         pub const Values = V;
         pub const can_error = traits.anyCanError(Senders);
+        pub const one_shot = traits.anyOneShot(Senders);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {

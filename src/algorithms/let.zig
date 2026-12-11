@@ -25,6 +25,7 @@ pub fn Let(comptime S: type, comptime F: type, comptime channel: Channel) type {
         callback: F,
         pub const Values = V;
         pub const can_error = (channel != .err and traits.canError(S)) or traits.fallible(c.CheckedResult(F, Args, stage)) or traits.canError(Next);
+        pub const one_shot = traits.isOneShot(S);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {

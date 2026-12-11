@@ -22,16 +22,16 @@ pub fn main() !void {
     const ctx = try ex.IoUring.init(allocator, .{});
     defer ctx.deinit();
 
-    const task = ex.fs.withFile(ctx, ex.fs.cwd, "notes.txt", .{
+    const task = ex.fs.open(ctx, ex.fs.cwd, "notes.txt", .{
         .flags = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
         .mode = 0o600,
-    }, WriteNote{});
+    }).letValue(WriteNote, .{}).retire();
     const values = (try task.syncWait(.{})) orelse return;
     std.debug.print("wrote {d} bytes\n", .{values[0]});
 }
 ```
 
-A handler can return a pipeline. For example, use `file.writeAll(bytes).letValue(file.fsync(), .{})` if successful completion should include a flush. Opening or closing failures appear in the error channel. A handler failure remains the result if closing also fails.
+`fs.open` returns a resource-owning sender that delivers a borrowed `FileView` and asynchronously closes it during `.retire()` or outer cleanup. Chain `file.writeAll(bytes).letValue(file.fsync(), .{})` when durability must be verified before completion, or open multiple files in parallel with `ex.whenAll(.{ ex.fs.open(...), ex.fs.open(...) })`.
 
 ## Read or write at an offset
 
@@ -45,12 +45,12 @@ A partial read is normal. Exact reads return `UnexpectedEof` if they reach EOF b
 
 ## Work relative to a directory
 
-Use `fs.withDir(ctx, parent, path, handler)` and borrow the resulting `DirView`. Call `statAt`, `renameAt`, or `unlinkAt` on the view. For enumeration, call `dir.entries(.{ .worker = &worker, .scratch = &scratch })` and pass the sequence and an item sender adaptor to `seq.transformEach`. Use `seq.ignoreAllValues` to await completion. Names borrow the enumeration buffer until each handler has completed and cleaned up. The [directory test](../tests/async_io.zig) shows a complete scan with a worker and scratch storage.
+Open a directory with `fs.openDir(ctx, parent, path)` and borrow its `DirView` in `.letValue(...)` to call `statAt`, `renameAt`, or `unlinkAt`. To enumerate entries, use `ex.sender(dir.entries(.{ .worker = &worker, .scratch = &scratch }), ex.pipe.identity(), ex.sink.push(Visit, args))`. Each name borrows the enumeration buffer through its delivery and cleanup. See the [directory test](../tests/async_io.zig).
 
-`fs.openFile` is useful when the fd should outlive the current scope. Take its ticket into an `fs.File(C)` owner in a continuation. A separately opened file can be handed out of `withDir`. The directory view itself remains scoped. See [I/O handoffs](lifetimes.md#io-handoffs).
+`fs.openFile` is useful when the fd should outlive the current operation. Take its ticket into an `fs.File(C)` owner in a continuation. A separately opened file can be handed out from an `openDir` chain while the directory itself closes on cleanup. See [I/O handoffs](lifetimes.md#io-handoffs).
 
 ## Copy and poll
 
-`pipe.open(ctx, &reader, &writer, options)` initializes two fd owners at stable addresses. `io.copy(reader.view(), writer.view(), &scratch, .{ .max_bytes = 4096 })` reads into the supplied buffer and writes each portion before reading more. It returns the total byte count. Use `.{}` to copy until EOF. Close the write end of a pipe to allow its reader to see EOF once buffered data has been consumed.
+`pipe.open(ctx, options)` returns a resource-owning sender yielding `(ReadView, WriteView)` and closes any still-open ends during cleanup (use `pipe.openInto(ctx, &reader, &writer, options)` for caller-managed owners). `io.copy(reader, writer, &scratch, .{ .max_bytes = 4096 })` reads into the supplied buffer and writes each portion before reading more. It returns the total byte count. Use `.{}` to copy until EOF. Call `writer.close()` to signal EOF to the reader once buffered data has been consumed.
 
 Use `readable` and `writable` to wait for readiness. Another task may consume that readiness before you issue the I/O, so handle `WouldBlock` on nonblocking descriptors.

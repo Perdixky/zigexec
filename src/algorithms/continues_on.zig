@@ -8,6 +8,7 @@ pub fn ContinuesOn(comptime S: type, comptime Scheduler: type) type {
         scheduler: Scheduler,
         pub const Values = S.Values;
         pub const can_error = traits.canError(S) or traits.canError(ScheduledSender);
+        pub const one_shot = traits.isOneShot(S);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {

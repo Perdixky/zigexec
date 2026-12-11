@@ -12,7 +12,7 @@ test "parallel pipeline" {
     const pool = try ex.ThreadPool.init(testing.allocator, 2);
     defer pool.deinit();
     const result = (try ex.syncWait(ex.whenAll(.{
-        ex.startsOn(pool.getScheduler(), ex.then(ex.just(.{21}), ex.Fn(double), .{})),
+        ex.startsOn(pool.getScheduler(), ex.then(ex.just(.{21}), double, .{})),
         ex.startsOn(pool.getScheduler(), ex.just(.{7})),
     }), .{ .allocator = std.testing.allocator })).?;
     try testing.expectEqual(@as(i64, 42), result[0]);
@@ -55,11 +55,11 @@ test "startsOn executes upstream on destination; continuesOn moves downstream on
             return .{ upstream, std.Thread.getCurrentId() };
         }
     };
-    const ids = (try ex.just(.{}).then(ex.Fn(Ids.current), .{}).startsOn(first.getScheduler()).continuesOn(second.getScheduler()).then(ex.Fn(Ids.pair), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0];
+    const ids = (try ex.just(.{}).then(Ids.current, .{}).startsOn(first.getScheduler()).continuesOn(second.getScheduler()).then(Ids.pair, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0];
     try testing.expect(ids[0] != ids[1]);
     try testing.expect(ids[0] != std.Thread.getCurrentId());
     try testing.expect(ids[1] != std.Thread.getCurrentId());
-    const caller_ids = (try ex.just(.{}).then(ex.Fn(Ids.current), .{}).continuesOn(first.getScheduler()).then(ex.Fn(Ids.pair), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0];
+    const caller_ids = (try ex.just(.{}).then(Ids.current, .{}).continuesOn(first.getScheduler()).then(Ids.pair, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0];
     try testing.expectEqual(std.Thread.getCurrentId(), caller_ids[0]);
     try testing.expect(caller_ids[0] != caller_ids[1]);
 }
@@ -76,8 +76,8 @@ test "continuesOn forwards errors and stopped on target scheduler" {
         }
     };
     const Values = @Tuple(&.{std.Thread.Id});
-    const from_error = (try ex.justError(Values, error.Broken).continuesOn(pool.getScheduler()).uponError(ex.Fn(Ids.err), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0];
-    const from_stop = (try ex.justStopped(Values).continuesOn(pool.getScheduler()).uponStopped(ex.Fn(Ids.stopped), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0];
+    const from_error = (try ex.justError(Values, error.Broken).continuesOn(pool.getScheduler()).uponError(Ids.err, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0];
+    const from_stop = (try ex.justStopped(Values).continuesOn(pool.getScheduler()).uponStopped(Ids.stopped, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0];
     try testing.expect(from_error != std.Thread.getCurrentId());
     try testing.expectEqual(from_error, from_stop);
 }
@@ -92,7 +92,7 @@ test "runLoop executes on driver thread and rejects work after finish" {
             return std.Thread.getCurrentId();
         }
     };
-    const id = (try loop.getScheduler().schedule().then(ex.Fn(Current.call), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0];
+    const id = (try loop.getScheduler().schedule().then(Current.call, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0];
     try testing.expect(id != std.Thread.getCurrentId());
     loop.finish();
     try testing.expectError(error.SchedulerStopped, ex.schedule(loop.getScheduler()).syncWait(.{ .allocator = std.testing.allocator }));
@@ -159,18 +159,18 @@ test "custom sender and scheduler interoperate with free and fluent algorithms" 
             return ex.just(.{});
         }
     };
-    try testing.expectEqual(42, (try ex.asSender(Custom{}).then(ex.Fn(double), .{}).startsOn(CustomScheduler{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
-    try testing.expectEqual(42, (try ex.syncWait(ex.then(Custom{}, ex.Fn(double), .{}), .{ .allocator = std.testing.allocator })).?[0]);
+    try testing.expectEqual(42, (try ex.asSender(Custom{}).then(double, .{}).startsOn(CustomScheduler{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    try testing.expectEqual(42, (try ex.syncWait(ex.then(Custom{}, double, .{}), .{ .allocator = std.testing.allocator })).?[0]);
 }
 
 test "reusing immutable sender builds independent operations under contention" {
     const pool = try ex.ThreadPool.init(testing.allocator, 4);
     defer pool.deinit();
     const sender = ex.whenAll(.{
-        ex.just(.{1}).then(ex.Fn(double), .{}).startsOn(pool.getScheduler()),
-        ex.just(.{2}).then(ex.Fn(double), .{}).startsOn(pool.getScheduler()),
-        ex.just(.{3}).then(ex.Fn(double), .{}).startsOn(pool.getScheduler()),
-        ex.just(.{4}).then(ex.Fn(double), .{}).startsOn(pool.getScheduler()),
+        ex.just(.{1}).then(double, .{}).startsOn(pool.getScheduler()),
+        ex.just(.{2}).then(double, .{}).startsOn(pool.getScheduler()),
+        ex.just(.{3}).then(double, .{}).startsOn(pool.getScheduler()),
+        ex.just(.{4}).then(double, .{}).startsOn(pool.getScheduler()),
     });
     for (0..250) |_| {
         const result = (try sender.syncWait(.{ .allocator = std.testing.allocator })).?;
@@ -193,7 +193,7 @@ test "scheduler failure overrides stored completion during transfer" {
             @panic("failed scheduling must not start upstream");
         }
     };
-    try testing.expectError(error.SchedulerStopped, ex.just(.{}).then(ex.Fn(Never.call), .{}).startsOn(scheduler).syncWait(.{ .allocator = std.testing.allocator }));
+    try testing.expectError(error.SchedulerStopped, ex.just(.{}).then(Never.call, .{}).startsOn(scheduler).syncWait(.{ .allocator = std.testing.allocator }));
 }
 
 test "finish drains jobs queued before run and closes further submissions" {
@@ -263,5 +263,5 @@ test "startsOn propagates start_scheduler into child environment" {
         }
     };
     var custom_ptr: ScheduleOnly = .{};
-    try testing.expectEqual(@as(i64, 42), (try ex.just(.{@as(i64, 21)}).then(ex.Fn(double), .{}).startsOn(&custom_ptr).syncWait(.{})).?[0]);
+    try testing.expectEqual(@as(i64, 42), (try ex.just(.{@as(i64, 21)}).then(double, .{}).startsOn(&custom_ptr).syncWait(.{})).?[0]);
 }

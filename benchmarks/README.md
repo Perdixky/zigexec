@@ -48,3 +48,14 @@ python3 benchmarks/run.py --libraries baseline,zigexec --server-arg=--tcp-nodela
 `--framed` 在客户端按同一线协议向两版发送大端长度前缀。新服务解码并重编码，旧服务回显原始字节。历史源码布局或后端消融脚本从各报告对应的 Git 提交运行。
 
 [网络 API 切换验收数据](results/2026-12-07-network-api.md)包含旧手写服务、旧结构化服务、新消息服务及 TLS 的对照。
+
+## 串行与排队回显
+
+[2026-12-10 实测结果](results/2026-12-10-sender-pipeline.md)
+
+```sh
+python3 benchmarks/build.py --zigexec-only
+python3 benchmarks/run.py --pipeline-compare --framed --scenarios 4096:32 --output benchmarks/results/pipeline-echo.json
+```
+
+`--pipeline-compare` 使用同一可执行文件交错测量串行借用与显式排队模式，报告吞吐、累计分配次数、服务端分配器的存活字节峰值，以及单个会话队列的条数峰值。分配指标覆盖启动、预热、测量和退出，包含用于读取进程统计的一个空闲会话。

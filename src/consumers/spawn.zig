@@ -1,12 +1,14 @@
 const std = @import("std");
 const ex = @import("../root.zig");
 const traits = @import("../detail/completion_traits.zig");
+const diagnostics = @import("../detail/diagnostics.zig");
 const Empty = ex.Values(.{});
 
 /// Eager, independently owned work. Explicit Env supplies allocation; scope
 /// token supplies association/cancellation. Failure means sender never started.
 /// ScopeClosed is a Zig extension to make rejected resource transfers visible.
 pub fn spawn(sender: anytype, token: anytype, env: anytype) !void {
+    comptime diagnostics.requireScopeToken(@TypeOf(token), "spawn");
     const E = @import("../execution/environment.zig").Normalize(@TypeOf(env));
     const normalized = @import("../execution/environment.zig").normalize(env);
     const wrapped = token.wrap(sender);
@@ -52,9 +54,7 @@ pub fn spawn(sender: anytype, token: anytype, env: anytype) !void {
     errdefer association.deinit();
     const allocator = try normalized.getAllocator();
     const node = try allocator.create(Node);
-    var child_env = normalized;
-    child_env.scope = null;
-    node.* = .{ .allocator = allocator, .env = child_env, .association = association.take() };
+    node.* = .{ .allocator = allocator, .env = normalized, .association = association.take() };
     ex.connectInto(&node.operation, wrapped, node);
     node.operation.start(); // May reclaim node inline.
 }

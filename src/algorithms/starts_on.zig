@@ -17,6 +17,7 @@ pub fn StartsOn(comptime Scheduler: type, comptime S: type) type {
         sender: S,
         pub const Values = S.Values;
         pub const can_error = canError(S) or canError(Scheduled);
+        pub const one_shot = @import("../detail/completion_traits.zig").isOneShot(S);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {

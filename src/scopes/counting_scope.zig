@@ -37,11 +37,10 @@ pub fn join(self: *Self) Join {
     return self.core.join();
 }
 
-pub fn requestStop(self: *Self) bool {
+pub fn requestStop(self: *Self) void {
     self.core.beginDispatch();
-    const requested = self.stop.requestStop();
+    _ = self.stop.requestStop();
     self.core.endDispatch(); // Last access; a join may destroy this scope.
-    return requested;
 }
 
 pub fn deinit(self: *Self) void {

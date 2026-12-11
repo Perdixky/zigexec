@@ -7,8 +7,8 @@ const framing = @import("framing.zig");
 const tls = @import("tls.zig");
 const owner = @import("owner.zig");
 const linux = std.os.linux;
-const Pull = @import("../seq/pull.zig").Pull;
-const Guarded = @import("../io/guarded_sequence.zig").Guarded;
+const FromPull = ex.source.FromPull;
+const Guarded = ex.source.Guarded;
 const PooledSource = @import("pooled_source.zig").PooledSource;
 const Address = @import("endpoint.zig").Address;
 const Empty = ex.Values(.{});
@@ -27,7 +27,7 @@ pub fn Connection(comptime C: type, comptime F: type) type {
         const Self = @This();
         pub const Outgoing = if (custom_encoder) F.Outgoing else []const u8;
         pub const Frame = message.Message(F.Metadata);
-        pub const MessageSlot = message.Slot(F.Metadata);
+        pub const Received = message.Received(F.Metadata);
         const Frames = ex.Values(.{?Frame});
         const Owner = owner.Slot(C, Data);
         pub const Close = Owner.Close;
@@ -121,25 +121,15 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             }
         };
 
-        pub fn context(self: *const Self) C {
-            return self.slot.context();
-        }
-        pub fn reserve(self: *Self) !void {
-            return self.slot.reserve();
-        }
-        pub fn abandon(self: *Self) void {
-            self.slot.abandon();
-        }
-        pub fn install(self: *Self, ctx: C, fd: i32, config: F, allocator: std.mem.Allocator, session: ?tls.Session, connected: bool) void {
+        /// Adopt an already-connected socket descriptor into this owner.
+        pub fn adopt(self: *Self, ctx: C, fd: i32, config: F, allocator: std.mem.Allocator) !void {
+            try self.slot.reserve();
             self.slot.publish(ctx, fd, .{
                 .config = config,
                 .allocator = allocator,
-                .session = if (comptime has_tls) session else {},
-                .connected = connected,
+                .session = if (comptime has_tls) null else {},
+                .connected = true,
             });
-        }
-        pub fn needsCloseNotify(self: *Self) bool {
-            return self.slot.data.hasSession();
         }
         pub fn setReceivePool(self: *Self, pool: ?*ex.IoUring.ProvidedBufferPool) void {
             if (comptime has_pool) self.slot.data.pool = pool;
@@ -160,11 +150,21 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             const V = View;
             pub const ConnectionOwner = Self;
             pub const Receive = Protected(ex.Sender(ReceiveInto));
-            pub const Messages = Guarded(if (has_pool) Source else Pull(Producer));
+            pub const Messages = Guarded(if (has_pool) Source else FromPull(Producer));
+            pub const MessagesOwned = message.OwnedSource(Messages, F.Metadata);
+            pub const MessageSink = struct {
+                view: V,
+                pub fn push(self: *const @This(), output: if (stream) Outgoing else Frame) Send {
+                    return if (stream) self.view.send(output, .{}) else self.view.send(output.payload, output.context);
+                }
+                pub fn finish(_: *const @This()) ex.Just(.{}) {
+                    return ex.just(.{});
+                }
+            };
             pub const Send = Protected(ex.Sender(Write));
             pub const ShutdownWrite = if (stream) Protected(ex.Sender(ShutdownWriteOp)) else void;
             pub const Message = Frame;
-            pub const Slot = MessageSlot;
+            pub const Received = Self.Received;
 
             pub fn localEndpoint(self: V) !Address {
                 return self.owner.localEndpoint();
@@ -172,11 +172,17 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             pub fn remoteEndpoint(self: V) !Address {
                 return self.owner.slot.peerEndpoint();
             }
-            pub fn receive(self: V, output: *MessageSlot, options: message.ReceiveOptions) Receive {
-                return resource.guard(self.owner.slot.control(), ex.asSender(ReceiveInto{ .owner = self.owner, .output = output, .options = options }));
+            pub fn receive(self: V, storage: []u8, options: message.ReceiveOptions) Receive {
+                return resource.guard(self.owner.slot.control(), ex.asSender(ReceiveInto{ .owner = self.owner, .storage = storage, .options = options }));
             }
             pub fn messages(self: V, options: message.ReceiveOptions) Messages {
-                return .{ .control = self.owner.slot.control(), .sequence = if (has_pool) .{ .owner = self.owner, .options = options } else .{ .producer = .{ .owner = self.owner, .options = options } } };
+                return .{ .control = self.owner.slot.control(), .source = if (has_pool) .{ .owner = self.owner, .options = options } else .{ .producer = .{ .owner = self.owner, .options = options } } };
+            }
+            pub fn messagesOwned(self: V, options: message.ReceiveOptions) MessagesOwned {
+                return .{ .source = self.messages(options), .allocator = &self.owner.slot.data.allocator };
+            }
+            pub fn messageSink(self: V) MessageSink {
+                return .{ .view = self };
             }
             pub fn send(self: V, payload: Outgoing, ctx: message.Context) Send {
                 return resource.guard(self.owner.slot.control(), ex.asSender(Write{
@@ -188,17 +194,23 @@ pub fn Connection(comptime C: type, comptime F: type) type {
         };
 
         const StreamView = struct {
+            pub const borrowed_result = true;
             owner: *Self,
             pub const ConnectionOwner = Self;
             pub const Message = Frame;
-            pub const Slot = MessageSlot;
+            pub const Received = Self.Received;
             pub const Send = CommonView.Send;
             pub const Receive = CommonView.Receive;
             pub const Messages = CommonView.Messages;
+            pub const MessagesOwned = CommonView.MessagesOwned;
+            pub const OwnedMessage = message.OwnedMessage(F.Metadata);
+            pub const MessageSink = CommonView.MessageSink;
             pub const ShutdownWrite = CommonView.ShutdownWrite;
             pub const send = CommonView.send;
             pub const receive = CommonView.receive;
             pub const messages = CommonView.messages;
+            pub const messagesOwned = CommonView.messagesOwned;
+            pub const messageSink = CommonView.messageSink;
             pub const localEndpoint = CommonView.localEndpoint;
             pub const remoteEndpoint = CommonView.remoteEndpoint;
             pub fn shutdownWrite(self: View) ShutdownWrite {
@@ -207,17 +219,23 @@ pub fn Connection(comptime C: type, comptime F: type) type {
         };
 
         const BytesView = struct {
+            pub const borrowed_result = true;
             owner: *Self,
             pub const ConnectionOwner = Self;
             pub const Message = Frame;
-            pub const Slot = MessageSlot;
+            pub const Received = Self.Received;
             pub const Send = CommonView.Send;
             pub const Receive = CommonView.Receive;
             pub const Messages = CommonView.Messages;
+            pub const MessagesOwned = CommonView.MessagesOwned;
+            pub const OwnedMessage = message.OwnedMessage(F.Metadata);
+            pub const MessageSink = CommonView.MessageSink;
             pub const ShutdownWrite = CommonView.ShutdownWrite;
             pub const send = CommonView.send;
             pub const receive = CommonView.receive;
             pub const messages = CommonView.messages;
+            pub const messagesOwned = CommonView.messagesOwned;
+            pub const messageSink = CommonView.messageSink;
             pub const localEndpoint = CommonView.localEndpoint;
             pub const remoteEndpoint = CommonView.remoteEndpoint;
             pub const shutdownWrite = StreamView.shutdownWrite;
@@ -237,7 +255,7 @@ pub fn Connection(comptime C: type, comptime F: type) type {
                         return self.count;
                     }
                 };
-                pub const WriteAll = Send.Then(CountSent);
+                pub const WriteAll = Send.Then(CountSent, .{});
                 pub fn writeAll(self: Writer, bytes: []const u8) WriteAll {
                     return self.view.send(bytes, .{}).then(CountSent, .{bytes.len});
                 }
@@ -257,7 +275,6 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             pub fn Operation(comptime R: type) type {
                 return struct {
                     sender: ReadBytes,
-                    slot: MessageSlot = undefined,
                     receiver: ex.TypedReceiver(Count, R),
                     child: ex.meta.OperationOf(ex.Sender(Read), *@This()) = undefined,
                     result: Count = undefined,
@@ -267,8 +284,7 @@ pub fn Connection(comptime C: type, comptime F: type) type {
                     }
                     pub fn start(self: *Op) void {
                         if (self.sender.buffer.len == 0) return self.setValue(&.{null});
-                        self.slot = .{ .storage = self.sender.buffer };
-                        core.connectChild(&self.child, ex.asSender(Read{ .owner = self.sender.owner, .options = .{}, .output = &self.slot }), self);
+                        core.connectChild(&self.child, ex.asSender(Read{ .owner = self.sender.owner, .options = .{}, .storage = self.sender.buffer }), self);
                         self.child.start();
                     }
                     pub fn setValue(self: *Op, values: *const Frames) void {
@@ -289,16 +305,22 @@ pub fn Connection(comptime C: type, comptime F: type) type {
         };
 
         const DatagramView = struct {
+            pub const borrowed_result = true;
             owner: *Self,
             pub const ConnectionOwner = Self;
             pub const Message = Frame;
-            pub const Slot = MessageSlot;
+            pub const Received = Self.Received;
             pub const Send = CommonView.Send;
             pub const Receive = CommonView.Receive;
             pub const Messages = CommonView.Messages;
+            pub const MessagesOwned = CommonView.MessagesOwned;
+            pub const OwnedMessage = message.OwnedMessage(F.Metadata);
+            pub const MessageSink = CommonView.MessageSink;
             pub const send = CommonView.send;
             pub const receive = CommonView.receive;
             pub const messages = CommonView.messages;
+            pub const messagesOwned = CommonView.messagesOwned;
+            pub const messageSink = CommonView.messageSink;
             pub const localEndpoint = CommonView.localEndpoint;
             pub const remoteEndpoint = CommonView.remoteEndpoint;
         };
@@ -344,9 +366,9 @@ pub fn Connection(comptime C: type, comptime F: type) type {
 
         const ReceiveInto = struct {
             owner: *Self,
-            output: *MessageSlot,
+            storage: []u8,
             options: message.ReceiveOptions,
-            pub const Values = ex.Values(.{message.ReceiveResult});
+            pub const Values = ex.Values(.{Received});
             pub fn Operation(comptime R: type) type {
                 return struct {
                     sender: ReceiveInto,
@@ -359,11 +381,14 @@ pub fn Connection(comptime C: type, comptime F: type) type {
                     }
                     pub fn start(self: *Op) void {
                         const s = self.sender;
-                        core.connectChild(&self.child, ex.asSender(Read{ .owner = s.owner, .output = s.output, .options = s.options }), self);
+                        core.connectChild(&self.child, ex.asSender(Read{ .owner = s.owner, .storage = s.storage, .options = s.options }), self);
                         self.child.start();
                     }
                     pub fn setValue(self: *Op, value: *const Frames) void {
-                        self.result = .{if (value[0]) |frame| if (frame.context.end_of_message and frame.context.message_id == null) .message else .fragment else .eof};
+                        self.result = .{if (value[0]) |frame|
+                            if (frame.context.end_of_message and frame.context.message_id == null) .{ .message = frame } else .{ .fragment = frame }
+                        else
+                            .eof};
                         self.receiver.setValue(&self.result);
                     }
                     pub fn setError(self: *Op, err: anyerror) void {
@@ -382,7 +407,7 @@ pub fn Connection(comptime C: type, comptime F: type) type {
         const Read = struct {
             owner: *Self,
             options: message.ReceiveOptions,
-            output: ?*MessageSlot = null,
+            storage: ?[]u8 = null,
             held: ?*bool = null,
             chunk: ?*[]const u8 = null,
             pending: ?*?Consumed = null,
@@ -431,11 +456,11 @@ pub fn Connection(comptime C: type, comptime F: type) type {
                             const input = if (direct) self.sender.chunk.?.* else pending;
                             const partial = self.sender.options.partial or state.fragmenting;
                             var config = data.config;
-                            if (F == framing.ByteStream) if (self.sender.output) |output| {
-                                if (output.storage.len == 0) return self.finish(.{ .err = error.MessageBufferTooSmall });
-                                config.chunk_bytes = @intCast(@min(config.chunk_bytes, output.storage.len));
+                            if (F == framing.ByteStream) if (self.sender.storage) |storage| {
+                                if (storage.len == 0) return self.finish(.{ .err = error.MessageBufferTooSmall });
+                                config.chunk_bytes = @intCast(@min(config.chunk_bytes, storage.len));
                             };
-                            const capacity = if (self.sender.output) |output| output.storage.len else std.math.maxInt(usize);
+                            const capacity = if (self.sender.storage) |storage| storage.len else std.math.maxInt(usize);
                             const decode_options: framing.DecodeOptions = .{ .max_fragment = if (partial) capacity else null };
                             const progress = decoder.decode(config, input, decode_options) catch |err| {
                                 if (err == error.MessageBufferTooSmall) return self.finish(.{ .err = err });
@@ -451,11 +476,10 @@ pub fn Connection(comptime C: type, comptime F: type) type {
                                         frame.context.message_id = state.message_id;
                                         frame.context.end_of_message = item.end_of_message;
                                     }
-                                    if (self.sender.output) |output| {
-                                        if (frame.payload.len > output.storage.len) return self.finish(.{ .err = error.MessageBufferTooSmall });
-                                        @memcpy(output.storage[0..frame.payload.len], frame.payload);
-                                        frame.payload = output.storage[0..frame.payload.len];
-                                        output.message = frame;
+                                    if (self.sender.storage) |storage| {
+                                        if (frame.payload.len > storage.len) return self.finish(.{ .err = error.MessageBufferTooSmall });
+                                        @memcpy(storage[0..frame.payload.len], frame.payload);
+                                        frame.payload = storage[0..frame.payload.len];
                                     }
                                     const consumed: Consumed = .{ .decoder = decoder, .count = item.consumed, .end = item.end_of_message, .direct = direct };
                                     if (self.sender.pending) |pending_item| pending_item.* = consumed else consumed.commit(state, self.sender.chunk);
@@ -476,16 +500,15 @@ pub fn Connection(comptime C: type, comptime F: type) type {
                             }
                             if (state.eof) {
                                 decoder.eof(input.len) catch |err| return self.failStream(err);
-                                if (self.sender.output) |output| output.message = .{ .payload = output.storage[0..0] };
                                 return self.finish(.{ .value = .{null} });
                             }
                             const size = @min(config.readSize(), config.limit() -| input.len);
                             if (size == 0) return self.failStream(error.FramerNoProgress);
                             if (F == framing.ByteStream and input.len == 0) {
-                                if (self.sender.output) |output| {
+                                if (self.sender.storage) |storage| {
                                     // Direct zero-copy receive into caller-provided buffer.
                                     self.direct_output = true;
-                                    self.target = output.storage[0..@min(output.storage.len, size)];
+                                    self.target = storage[0..@min(storage.len, size)];
                                 } else {
                                     self.direct_output = false;
                                     self.target = state.readSpace(data.allocator, size) catch |err| return self.finish(.{ .err = err });
@@ -513,17 +536,16 @@ pub fn Connection(comptime C: type, comptime F: type) type {
                         const data = &self.sender.owner.slot.data;
                         if (data.pending_datagram) |retained| {
                             var frame = retained;
-                            if (self.sender.output) |output| {
-                                const count = @min(output.storage.len, retained.payload.len);
-                                @memcpy(output.storage[0..count], retained.payload[0..count]);
-                                frame.payload = output.storage[0..count];
+                            if (self.sender.storage) |storage| {
+                                const count = @min(storage.len, retained.payload.len);
+                                @memcpy(storage[0..count], retained.payload[0..count]);
+                                frame.payload = storage[0..count];
                                 frame.context.truncated = retained.context.truncated or count != retained.payload.len;
-                                output.message = frame;
                                 data.pending_datagram = null;
                             }
                             return self.finish(.{ .value = .{frame} });
                         }
-                        self.target = if (self.sender.output) |output| output.storage[0..@min(output.storage.len, data.config.max_message_bytes)] else blk: {
+                        self.target = if (self.sender.storage) |storage| storage[0..@min(storage.len, data.config.max_message_bytes)] else blk: {
                             data.receive.resize(data.allocator, data.config.max_message_bytes) catch |err| return self.finish(.{ .err = err });
                             break :blk data.receive.items;
                         };
@@ -538,14 +560,11 @@ pub fn Connection(comptime C: type, comptime F: type) type {
                         if (stream) {
                             const state = &self.sender.owner.slot.data.receive;
                             if (F == framing.ByteStream and self.direct_output) {
-                                const output = self.sender.output.?;
                                 if (count == 0) {
                                     state.eof = true;
-                                    output.message = .{ .payload = output.storage[0..0] };
                                     return self.finish(.{ .value = .{null} });
                                 }
                                 const frame: Frame = .{ .payload = self.target[0..count], .context = .{ .end_of_message = false } };
-                                output.message = frame;
                                 state.advanceFrame(true);
                                 return self.finish(.{ .value = .{frame} });
                             }
@@ -556,9 +575,7 @@ pub fn Connection(comptime C: type, comptime F: type) type {
                         self.address.len = self.header.namelen;
                         const peer = if (self.address.len == 0) null else Address.decode(&self.address) catch |err| return self.finish(.{ .err = err });
                         const frame: Frame = .{ .payload = self.target[0..@min(count, self.target.len)], .context = .{ .peer = peer, .truncated = self.header.flags & linux.MSG.TRUNC != 0 } };
-                        if (self.sender.output) |output| {
-                            output.message = frame;
-                        } else self.sender.owner.slot.data.pending_datagram = frame;
+                        if (self.sender.storage == null) self.sender.owner.slot.data.pending_datagram = frame;
                         self.finish(.{ .value = .{frame} });
                     }
                     fn failStream(self: *Op, err: anyerror) void {
@@ -880,4 +897,21 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             }
         };
     };
+}
+
+/// Package-internal slot helpers for Preconnection and Listener.
+pub fn reserveSlot(conn: anytype) !void {
+    return conn.slot.reserve();
+}
+pub fn abandonSlot(conn: anytype) void {
+    conn.slot.abandon();
+}
+pub fn installSlot(conn: anytype, ctx: anytype, fd: i32, config: anytype, allocator: std.mem.Allocator, session: ?tls.Session, connected: bool) void {
+    const has_session = @typeInfo(@TypeOf(conn.slot.data.session)) != .void;
+    conn.slot.publish(ctx, fd, .{
+        .config = config,
+        .allocator = allocator,
+        .session = if (comptime has_session) session else {},
+        .connected = connected,
+    });
 }

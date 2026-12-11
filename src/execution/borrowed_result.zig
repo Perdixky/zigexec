@@ -11,6 +11,7 @@ pub fn contains(comptime T: type) bool {
         },
         .optional => |info| return contains(info.child),
         .array => |info| return contains(info.child),
+        .error_union => |info| return contains(info.payload),
         else => {},
     }
     return false;

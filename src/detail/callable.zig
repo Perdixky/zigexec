@@ -11,21 +11,21 @@ pub fn Stored(comptime T: type) type {
 /// function's return_type (which is null for many useful generic callbacks).
 pub fn InvokeResult(comptime F: type, comptime Args: type) type {
     if (@typeInfo(F) == .@"struct") {
-        if (@hasDecl(F, "callTuple"))
-            return @TypeOf(@call(.auto, F.callTuple, .{ @as(SelfArgument(F, "callTuple"), undefined), @as(Args, undefined) }));
-        if (!@hasDecl(F, "call")) @compileError("callback needs pub fn call(self, ...) or callTuple(self, args)");
+        if (@hasDecl(F, "__zigexec_call_tuple"))
+            return @TypeOf(@call(.auto, F.__zigexec_call_tuple, .{ @as(F, undefined), @as(Args, undefined) }));
+        if (!@hasDecl(F, "call")) @compileError("zigexec: " ++ @typeName(F) ++ " must declare pub fn call(self, ...)");
         return @TypeOf(@call(.auto, F.call, .{@as(SelfArgument(F, "call"), undefined)} ++ @as(Args, undefined)));
     }
     const Function = switch (@typeInfo(F)) {
         .pointer => |p| p.child,
         .@"fn" => F,
-        else => @compileError("callback must be a function or callable struct"),
+        else => @compileError("zigexec: expected a function or a callback struct type declaring pub fn call(self, ...); got " ++ @typeName(F)),
     };
     if (@typeInfo(Function) != .@"fn") @compileError("callback pointer must point to a function");
     if (@typeInfo(Function).@"fn".is_generic)
-        @compileError("generic functions require their comptime identity: use ex.Fn(function)");
+        @compileError("generic functions require their comptime value (pass the function directly rather than @TypeOf(fn))");
     return @typeInfo(Function).@"fn".return_type orelse
-        @compileError("callback return type requires specialization; use ex.Fn(function)");
+        @compileError("callback return type requires specialization; pass the function directly rather than @TypeOf(fn)");
 }
 
 /// Dispatch against operation-owned storage, so a factory with pointer self
@@ -42,9 +42,8 @@ fn SelfArgument(comptime F: type, comptime method: []const u8) type {
 pub fn invokeStored(callback: anytype, args: anytype) InvokeResult(@typeInfo(@TypeOf(callback)).pointer.child, @TypeOf(args)) {
     const F = @typeInfo(@TypeOf(callback)).pointer.child;
     if (@typeInfo(F) == .@"struct") {
-        if (@hasDecl(F, "callTuple")) {
-            const receiver = if (comptime SelfArgument(F, "callTuple") == F) callback.* else callback;
-            return @call(.auto, F.callTuple, .{ receiver, args });
+        if (@hasDecl(F, "__zigexec_call_tuple")) {
+            return @call(.auto, F.__zigexec_call_tuple, .{ callback.*, args });
         }
         const receiver = if (comptime SelfArgument(F, "call") == F) callback.* else callback;
         return @call(.auto, F.call, .{receiver} ++ args);

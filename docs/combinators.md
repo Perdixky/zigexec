@@ -17,9 +17,9 @@ A sender describes one execution. Its completion carries a success tuple, an err
 | `uponError` / `uponStopped` | Recover through a callback on the corresponding completion channel. |
 | `letError` / `letStopped` | Recover through a sender returned by a factory. |
 
-A callback struct declares `pub fn call(self, ...)` or `callTuple(self, args)`. The second argument to `then` or `letValue` initializes its captured fields. The completion tuple supplies the remaining arguments. Use `ex.Fn(function)` for a plain function and `ex.bind(function, captures)` to bind leading arguments. Callbacks run after start.
+A callback is either a plain/generic function or a callback struct declaring `pub fn call(self, ...)`. The second argument to `then` or `letValue` supplies leading arguments for a function (`.{}` for none) or initializes a callback struct's captured fields; the completion tuple supplies the remaining arguments. Type-level combinators mirror the same explicit 2-argument form: pass `.{ArgTypes...}` for captured function arguments, or `.{}` for unbound functions, callback structs, senders, and expressions (for example `.Then(spawnOne, .{ *ex.CountingScope, ex.Env })` or `.LetValue(Double, .{})`). Callbacks run after start.
 
-Use local inference for expressions. Sender types such as `ex.Just(.{i64}).Then(Double)` fit return declarations and fields. `ex.meta.ValuesOf`, `OperationOf`, and `ReturnOf` can inspect concrete types at compile time. See [type examples](../tests/type_api.zig) and the [parallel pipeline](../examples/pipeline.zig).
+Use local inference for expressions. Sender types such as `ex.Just(.{i64}).Then(Double, .{})` fit return declarations and fields. `ex.meta.ValuesOf`, `OperationOf`, and `ReturnOf` can inspect concrete types at compile time. See [type examples](../tests/type_api.zig) and the [parallel pipeline](../examples/pipeline.zig).
 
 ## Scheduling and concurrency
 
@@ -54,7 +54,7 @@ const DoubleLater = struct {
         return ex.just(input * 2);
     }
 };
-const Body = ex.Upstream.LetValue(DoubleLater).Then(Add);
+const Body = ex.Upstream.LetValue(DoubleLater, .{}).Then(Add, .{});
 const body: Body = ex.upstream().letValue(DoubleLater, .{}).then(Add, .{1});
 const result = (try ex.just(20).letValue(body, .{}).syncWait(.{})).?[0];
 ```

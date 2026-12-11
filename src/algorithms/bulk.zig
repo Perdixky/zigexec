@@ -10,6 +10,7 @@ pub fn Bulk(comptime S: type, comptime F: type) type {
         callback: F,
         pub const Values = S.Values;
         pub const can_error = traits.canError(S) or traits.fallible(c.CheckedResult(F, Args, "bulk"));
+        pub const one_shot = traits.isOneShot(S);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {

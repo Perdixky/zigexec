@@ -11,5 +11,5 @@ pub const Acquired = scoped_mod.Acquired;
 pub const Ticket = scoped_mod.Ticket;
 pub const Expose = scoped_mod.Expose;
 pub const expose = scoped_mod.expose;
-pub const Scoped = scoped_mod.Scoped;
-pub const scoped = scoped_mod.scoped;
+pub const Owned = scoped_mod.Owned;
+pub const owned = scoped_mod.owned;

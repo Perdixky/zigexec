@@ -33,9 +33,14 @@ const AlpnBox = struct {
     bytes: [255]u8 = undefined,
 };
 
-pub const Context = struct {
+const SharedContext = struct {
     handle: *anyopaque,
-    alpn: ?*AlpnBox = null,
+    alpn: ?AlpnBox = null,
+    refs: std.atomic.Value(usize) = .init(1),
+};
+
+pub const Context = struct {
+    state: if (enabled) *SharedContext else void = undefined,
 
     fn init() !Context {
         if (comptime !enabled) return error.TlsUnavailable;
@@ -43,7 +48,9 @@ pub const Context = struct {
         errdefer ssl.SSL_CTX_free(handle);
         if (ssl.SSL_CTX_set_min_proto_version(handle, ssl.TLS1_2_VERSION) != 1) return error.TlsUnavailable;
         _ = ssl.SSL_CTX_set_options(handle, ssl.zigexec_ssl_op_no_renegotiation());
-        return .{ .handle = handle };
+        const state = std.heap.c_allocator.create(SharedContext) catch return error.OutOfMemory;
+        state.* = .{ .handle = handle };
+        return .{ .state = state };
     }
 
     pub fn client(config: Client) !Context {
@@ -51,7 +58,7 @@ pub const Context = struct {
         try validateAlpn(config.alpn);
         var self = try init();
         errdefer self.deinit();
-        const handle: *ssl.SSL_CTX = @ptrCast(self.handle);
+        const handle: *ssl.SSL_CTX = @ptrCast(self.state.handle);
         ssl.SSL_CTX_set_verify(handle, ssl.SSL_VERIFY_PEER, null);
         if (config.ca_file) |file| {
             if (ssl.SSL_CTX_load_verify_locations(handle, file.ptr, null) != 1) return error.TlsTrustConfiguration;
@@ -64,25 +71,33 @@ pub const Context = struct {
         try validateAlpn(config.alpn);
         var self = try init();
         errdefer self.deinit();
-        const handle: *ssl.SSL_CTX = @ptrCast(self.handle);
+        const handle: *ssl.SSL_CTX = @ptrCast(self.state.handle);
         if (ssl.SSL_CTX_use_certificate_chain_file(handle, config.certificate.ptr) != 1 or
             ssl.SSL_CTX_use_PrivateKey_file(handle, config.private_key.ptr, ssl.SSL_FILETYPE_PEM) != 1 or
             ssl.SSL_CTX_check_private_key(handle) != 1) return error.TlsCredentials;
         if (config.alpn) |protocol| {
-            const box = std.heap.c_allocator.create(AlpnBox) catch return error.OutOfMemory;
-            box.len = @intCast(protocol.len);
-            @memcpy(box.bytes[0..protocol.len], protocol);
-            self.alpn = box;
-            ssl.SSL_CTX_set_alpn_select_cb(handle, selectAlpn, box);
+            self.state.alpn = .{ .len = @intCast(protocol.len) };
+            @memcpy(self.state.alpn.?.bytes[0..protocol.len], protocol);
+            ssl.SSL_CTX_set_alpn_select_cb(handle, selectAlpn, &self.state.alpn.?);
         }
         return self;
     }
 
+    pub fn retain(self: Context) Context {
+        if (comptime enabled) _ = self.state.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn hasAlpn(self: Context) bool {
+        return if (comptime enabled) self.state.alpn != null else false;
+    }
+
     pub fn deinit(self: *Context) void {
-        if (comptime enabled) ssl.SSL_CTX_free(@ptrCast(self.handle));
-        if (self.alpn) |box| {
-            std.heap.c_allocator.destroy(box);
-            self.alpn = null;
+        if (comptime enabled) {
+            if (self.state.refs.fetchSub(1, .acq_rel) == 1) {
+                ssl.SSL_CTX_free(@ptrCast(self.state.handle));
+                std.heap.c_allocator.destroy(self.state);
+            }
         }
     }
 };
@@ -187,7 +202,7 @@ pub const Session = struct {
     pub fn init(context: Context, fd: i32, peer: ?endpoint.Endpoint, alpn: ?[]const u8) !Session {
         if (comptime !enabled) return error.TlsUnavailable;
         const method = try getBioMethod();
-        const handle = ssl.SSL_new(@ptrCast(context.handle)) orelse return error.TlsUnavailable;
+        const handle = ssl.SSL_new(@ptrCast(context.state.handle)) orelse return error.TlsUnavailable;
         errdefer ssl.SSL_free(handle);
         const bio = ssl.BIO_new(method) orelse return error.TlsUnavailable;
         ssl.BIO_set_data(bio, @ptrFromInt(@as(usize, @intCast(fd)) + 1));
@@ -220,7 +235,8 @@ pub const Session = struct {
                 if (ssl.SSL_set_alpn_protos(handle, &encoded, @intCast(protocol.len + 1)) != 0) return error.InvalidAlpn;
             }
         } else ssl.SSL_set_accept_state(handle);
-        return .{ .handle = handle, .fd = fd, .verify_peer = peer != null, .require_alpn = alpn != null };
+        const require_alpn = if (peer != null) alpn != null else context.hasAlpn();
+        return .{ .handle = handle, .fd = fd, .verify_peer = peer != null, .require_alpn = require_alpn };
     }
 
     pub fn deinit(self: *Session) void {

@@ -10,7 +10,9 @@ pub fn Bind(comptime function: anytype, comptime prefix_types: anytype) type {
 fn Bound(comptime function: anytype, comptime Prefix: type) type {
     return struct {
         prefix: Prefix,
-        pub fn callTuple(self: @This(), args: anytype) @TypeOf(@call(.auto, function, self.prefix ++ args)) {
+        pub const __zigexec_function = function;
+        pub const __zigexec_prefix = Prefix;
+        pub fn __zigexec_call_tuple(self: @This(), args: anytype) @TypeOf(@call(.auto, function, self.prefix ++ args)) {
             return @call(.auto, function, self.prefix ++ args);
         }
     };

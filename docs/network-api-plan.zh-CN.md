@@ -1,5 +1,7 @@
 # zigexec 网络 API 替换计划
 
+连续消息交付接口已由[数据流水线提案](sender-pipeline-proposal.zh-CN.md)取代。
+
 设计基线为 `8034378`。交付目标是一次破坏兼容的 `ex.net` 替换。用户用预连接描述端点、传输、安全和分帧需求，通过普通 sender 建连和执行单次操作，通过 stdexec sequence 消费连续交付。本文是实施计划，文中的 Zig 签名和错误名是目标接口。
 
 参考 P3482R1 的预连接、默认安全、按能力区分连接角色以及消息化 I/O。该提案仍在 SG4 讨论，分帧器的具体接口和部分接收形式尚未定稿。下述 Zig 类型、所有权、并发限制和资源预算属于本库设计。[P3482R1](https://open-std.org/JTC1/SC22/WG21/docs/papers/2025/p3482r1.html) · [WG21 跟踪](https://github.com/cplusplus/papers/issues/2151) · [RFC 9622](https://www.rfc-editor.org/rfc/rfc9622.html) · [RFC 9623](https://www.rfc-editor.org/rfc/rfc9623.html)

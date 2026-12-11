@@ -16,10 +16,10 @@ fn printLayout(comptime label: []const u8, comptime S: type) void {
     std.debug.print("{s}: sender={d}, operation={d}\n", .{ label, @sizeOf(S), @sizeOf(S.Operation(*LayoutReceiver)) });
 }
 pub fn main() void {
-    const A = Io.Schedule.LetValue(Echo);
-    const B = A.Then(Close);
-    const C = B.UponError(CloseError);
-    const D = C.LetStopped(CloseStopped);
+    const A = Io.Schedule.LetValue(Echo, .{});
+    const B = A.Then(Close, .{});
+    const C = B.UponError(CloseError, .{});
+    const D = C.LetStopped(CloseStopped, .{});
     const Token = @TypeOf(@as(*ex.CountingScope, undefined).getToken());
     const Wrapped = @TypeOf(@as(Token, undefined).wrap(@as(D, undefined)));
     const Association = @TypeOf(@as(Token, undefined).tryAssociate());

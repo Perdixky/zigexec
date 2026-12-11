@@ -1,9 +1,10 @@
 const std = @import("std");
 const ex = @import("zigexec");
 const linux = std.os.linux;
-const Sequence = ex.IoUring.RecvSequence;
+const Source = ex.IoUring.RecvSource;
+const Flow = ex.source.Flow;
 
-test "a stopped next sender retires the live multishot receive before completing once" {
+test "an early successful consumer retires the live multishot receive before completing once" {
     const Receiver = struct {
         offers: usize = 0,
         value_completions: usize = 0,
@@ -14,22 +15,25 @@ test "a stopped next sender retires the live multishot receive before completing
         pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
             return .{};
         }
-        pub fn setNext(self: *@This(), _: Sequence.Item) ex.JustStopped(.{}) {
+        pub fn push(self: *@This(), _: []const u8) ex.Just(.{Flow}) {
             self.offers += 1;
-            return ex.justStopped(ex.Values(.{}));
+            return ex.just(.{@as(Flow, .end_input)});
+        }
+        pub fn finish(_: *@This()) ex.Just(.{}) {
+            return ex.just(.{});
         }
         pub fn setValue(self: *@This(), _: *const ex.Values(.{})) void {
             self.value_completions += 1;
-            self.finish();
+            self.complete();
         }
         pub fn setError(self: *@This(), err: anyerror) void {
             self.failure = err;
-            self.finish();
+            self.complete();
         }
         pub fn setStopped(self: *@This()) void {
             self.setError(error.UnexpectedOuterStop);
         }
-        fn finish(self: *@This()) void {
+        fn complete(self: *@This()) void {
             self.pool.deinit();
             self.done.finish();
         }
@@ -41,7 +45,7 @@ test "a stopped next sender retires the live multishot receive before completing
         pool: ex.IoUring.ProvidedBufferPool = undefined,
         receiver: Receiver = undefined,
         failure: ?anyerror = null,
-        subscription: Sequence.Subscription(*Receiver) = undefined,
+        operation: ex.Connection(Source.Feed(*Receiver), *Receiver) = undefined,
         task: ex.ScheduleTask = .{ .run = run },
         fn run(task: *ex.ScheduleTask) void {
             const self: *@This() = @fieldParentPtr("task", task);
@@ -50,9 +54,9 @@ test "a stopped next sender retires the live multishot receive before completing
                 return self.done.finish();
             };
             self.receiver = .{ .pool = &self.pool, .done = &self.done };
-            const seq = Sequence{ .pool = &self.pool, .fd = self.socket };
-            seq.subscribeInto(&self.subscription, &self.receiver);
-            self.subscription.start();
+            const source = Source{ .pool = &self.pool, .fd = self.socket };
+            ex.connectInto(&self.operation, source.feed(&self.receiver), &self.receiver);
+            self.operation.start();
         }
     };
     const context = try ex.IoUring.init(std.testing.allocator, .{ .entries = 8 });
@@ -61,7 +65,7 @@ test "a stopped next sender retires the live multishot receive before completing
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)));
     defer _ = linux.close(pair[0]);
     defer _ = linux.close(pair[1]);
-    // Keep the peer open. The stream can only finish through the stopped ack.
+    // Keep the peer open. The stream can only finish through the early completion.
     try std.testing.expectEqual(@as(usize, 1), linux.write(pair[1], "x", 1));
     var fixture = Fixture{ .ctx = context, .socket = pair[0] };
     try context.getScheduler().submit(&fixture.task);
@@ -84,22 +88,37 @@ test "multishot per-connection backpressure caps borrowed pool slots on a slow r
         pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
             return .{};
         }
-        pub fn setNext(self: *@This(), item: Sequence.Item) ex.sync.Semaphore.Acquire {
+        const Consumer = @This();
+        const Check = struct {
+            receiver: *Consumer,
+            item: []const u8,
+            pub fn call(self: @This()) !Flow {
+                const offset = self.receiver.total_bytes;
+                for (self.item, offset..) |byte, index| {
+                    try std.testing.expectEqual(@as(u8, @intCast('a' + index / (16 * 1024))), byte);
+                }
+                self.receiver.total_bytes += self.item.len;
+                return .more;
+            }
+        };
+        pub fn push(self: *@This(), item: []const u8) ex.sync.Semaphore.Acquire.Then(Check, .{}) {
             if (self.total_bytes == 0) self.first_offered.finish();
-            self.total_bytes += item.inner.payload[0].len;
-            return self.gate.acquire();
+            return self.gate.acquire().then(Check, .{ self, item });
+        }
+        pub fn finish(_: *@This()) ex.Just(.{}) {
+            return ex.just(.{});
         }
         pub fn setValue(self: *@This(), _: *const ex.Values(.{})) void {
-            self.finish();
+            self.complete();
         }
         pub fn setError(self: *@This(), err: anyerror) void {
             self.failure = err;
-            self.finish();
+            self.complete();
         }
         pub fn setStopped(self: *@This()) void {
             self.setError(error.UnexpectedStop);
         }
-        fn finish(self: *@This()) void {
+        fn complete(self: *@This()) void {
             self.pool.deinit();
             self.done.finish();
         }
@@ -113,7 +132,7 @@ test "multishot per-connection backpressure caps borrowed pool slots on a slow r
         pool: ex.IoUring.ProvidedBufferPool = undefined,
         receiver: Receiver = undefined,
         failure: ?anyerror = null,
-        subscription: Sequence.Subscription(*Receiver) = undefined,
+        operation: ex.Connection(Source.Feed(*Receiver), *Receiver) = undefined,
         task: ex.ScheduleTask = .{ .run = run },
         fn run(task: *ex.ScheduleTask) void {
             const self: *@This() = @fieldParentPtr("task", task);
@@ -129,9 +148,9 @@ test "multishot per-connection backpressure caps borrowed pool slots on a slow r
                 .gate = &self.gate,
                 .first_offered = &self.first_offered,
             };
-            const seq = Sequence{ .pool = &self.pool, .fd = self.socket };
-            seq.subscribeInto(&self.subscription, &self.receiver);
-            self.subscription.start();
+            const source = Source{ .pool = &self.pool, .fd = self.socket };
+            ex.connectInto(&self.operation, source.feed(&self.receiver), &self.receiver);
+            self.operation.start();
         }
     };
     const context = try ex.IoUring.init(std.testing.allocator, .{ .entries = 16 });
@@ -149,7 +168,7 @@ test "multishot per-connection backpressure caps borrowed pool slots on a slow r
     try context.getScheduler().submit(&fixture.task);
 
     // Send 8 separate 16 KiB chunks (equal to the entire 8-slot pool) while the
-    // receiver is paused on the first ack, verifying FIFO preservation and the hard cap.
+    // receiver is paused on the first delivery, verifying FIFO preservation and the hard cap.
     var chunks: [8][16 * 1024]u8 = undefined;
     for (&chunks, 0..) |*buf, i| @memset(buf, @intCast('a' + i));
     for (&chunks) |*buf| {
@@ -159,14 +178,20 @@ test "multishot per-connection backpressure caps borrowed pool slots on a slow r
 
     fixture.first_offered.run();
     if (fixture.failure) |err| return err;
-    // Allow reactor to process all queued CQEs while ack is blocked.
+    // Allow reactor to process all queued CQEs while delivery is blocked.
     _ = try context.getScheduler().scheduleNop().syncWait(.{});
     _ = try context.getScheduler().scheduleNop().syncWait(.{});
     // Excess CQEs beyond max_borrowed_per_connection (2) are spilled and immediately
     // released back to the pool, so steady borrowed_slots stays <= 2 and peak <= 3.
-    try std.testing.expect(fixture.pool.borrowed_slots <= 2);
-    try std.testing.expect(fixture.pool.peak_borrowed_slots <= 3);
-    // Unblock all acks so the stream resumes and drains all 8 chunks completely.
+    const Snapshot = struct {
+        pool: *ex.IoUring.ProvidedBufferPool,
+        pub fn call(self: @This()) !void {
+            try std.testing.expect(self.pool.borrowed_slots <= 2);
+            try std.testing.expect(self.pool.peak_borrowed_slots <= 3);
+        }
+    };
+    _ = try context.getScheduler().schedule().then(Snapshot, .{&fixture.pool}).syncWait(.{});
+    // Unblock all deliveries so the stream resumes and drains all 8 chunks completely.
     for (0..32) |_| try fixture.gate.release();
     fixture.done.run();
     if (fixture.receiver.failure) |err| return err;

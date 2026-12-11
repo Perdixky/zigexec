@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".bench-cache"
 LIBRARIES = ["zigexec", "libxev", "zio"]
+PIPELINE_MODES = ["zigexec-serial", "zigexec-queued"]
 SCENARIOS = [(64, 1), (64, 32), (64, 256), (4096, 1), (4096, 32), (16384, 32)]
 
 
@@ -52,8 +53,10 @@ def stop(process):
 
 @contextlib.contextmanager
 def server(library, cpu, server_args=()):
+    binary = "zigexec" if library in PIPELINE_MODES else library
+    mode_args = ["--queued"] if library == "zigexec-queued" else []
     process = subprocess.Popen(
-        ["taskset", "-c", str(cpu), str(CACHE / f"{library}-echo"), "0", *server_args],
+        ["taskset", "-c", str(cpu), str(CACHE / f"{binary}-echo"), "0", *mode_args, *server_args],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     try:
@@ -157,9 +160,14 @@ def trial(library, size, connections, args):
     clients = []
     framed = getattr(args, "framed", False)
     options = list(getattr(args, "server_arg", ()))
-    if framed and library == "zigexec":
+    if framed and library in ("zigexec", *PIPELINE_MODES):
         options.append("--length-prefixed")
+    pipeline_metrics = library in PIPELINE_MODES
+    if pipeline_metrics:
+        options.extend(("--pipeline-metrics", "--sessions", str(connections + 1)))
     with server(library, args.server_cpu, options) as (process, port):
+        # An idle session keeps /proc available while the last load clients exit.
+        idle = socket.create_connection(("127.0.0.1", port), timeout=3) if pipeline_metrics else None
         try:
             workers = min(connections, len(args.client_cpus))
             for i in range(workers):
@@ -190,6 +198,18 @@ def trial(library, size, connections, args):
                 outputs.append(json.loads(out))
             if process.poll() is not None:
                 raise RuntimeError("server exited during benchmark")
+            metrics = {}
+            if idle is not None:
+                idle.close()
+                if process.wait(timeout=15) != 0:
+                    raise RuntimeError("server failed to drain pipeline sessions")
+                match = re.search(
+                    r"pipeline_metrics allocations=(\d+) peak_live_bytes=(\d+) peak_queue_items=(\d+)",
+                    process.stdout.read(),
+                )
+                if match is None:
+                    raise RuntimeError("server did not report pipeline metrics")
+                metrics = dict(zip(("allocations", "peak_live_bytes", "peak_queue_items"), map(int, match.groups())))
             histogram = Counter()
             for result in outputs:
                 histogram.update(dict(result["histogram_us"]))
@@ -215,8 +235,11 @@ def trial(library, size, connections, args):
                 "client_cpu_percent": 100 * sum(r["cpu_seconds"] for r in outputs) / args.seconds,
                 "client_cpu_percent_per_worker": [100 * r["cpu_seconds"] / args.seconds for r in outputs],
                 "client_results": outputs,
+                **metrics,
             }
         finally:
+            if idle is not None:
+                idle.close()
             for client in clients:
                 stop(client)
 
@@ -230,6 +253,21 @@ def report(data):
         def median(key):
             return statistics.median(r[key] for r in rows)
         lines.append(f"| {size} | {connections} | {library} | {median('rps'):,.0f} | {min(r['rps'] for r in rows):,.0f}–{max(r['rps'] for r in rows):,.0f} | {median('payload_mib_s'):.1f} | {median('p50_us'):.0f} | {median('p99_us'):.0f} | {median('server_cpu_percent'):.1f} | {median('server_cpu_us_per_echo'):.2f} | {median('server_rss_kib') / 1024:.1f} |")
+    if any(library in PIPELINE_MODES for _, _, library in groups):
+        lines.extend([
+            "",
+            "Allocator metrics cover startup, warmup, measured traffic and drain, including one idle session. "
+            "Peak live bytes counts allocations through the server allocator. "
+            "Peak queued items is the high-water mark of a single session's queue.",
+            "",
+            "| Bytes | Connections | Mode | Allocations | Peak live bytes | Peak queued items |",
+            "|---:|---:|---|---:|---:|---:|",
+        ])
+        for (size, connections, library), rows in sorted(groups.items()):
+            if library not in PIPELINE_MODES:
+                continue
+            metrics = [statistics.median(row[key] for row in rows) for key in ("allocations", "peak_live_bytes", "peak_queue_items")]
+            lines.append(f"| {size} | {connections} | {library} | " + " | ".join(f"{metric:,.0f}" for metric in metrics) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -245,11 +283,12 @@ def main():
     parser.add_argument("--scenarios", help="Comma-separated bytes:connections; default includes six cases")
     parser.add_argument("--server-arg", action="append", default=[], help="Pass an argument to each server, for example --server-arg=--tcp-nodelay")
     parser.add_argument("--framed", action="store_true", help="Send identical u32 big-endian length-prefixed traffic to each server")
+    parser.add_argument("--pipeline-compare", action="store_true", help="Compare serial and queued zigexec echo with allocator and queue metrics")
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--output", type=Path, default=ROOT / "benchmarks/results/latest.json")
     args = parser.parse_args()
     args.client_cpus = [int(cpu) for cpu in args.client_cpus.split(",")]
-    libraries = args.libraries.split(",")
+    libraries = PIPELINE_MODES if args.pipeline_compare else args.libraries.split(",")
     scenarios = [tuple(map(int, item.split(":"))) for item in args.scenarios.split(",")] if args.scenarios else SCENARIOS
     if args.seconds <= 0 or args.warmup <= 0 or args.repetitions < 1:
         parser.error("duration, warmup and repetitions must be positive")
@@ -257,7 +296,7 @@ def main():
         parser.error("server and client CPUs must be distinct")
     if not set([args.server_cpu, *args.client_cpus]) <= os.sched_getaffinity(0):
         parser.error("requested CPU is outside process affinity")
-    if not libraries or not set(libraries) <= set([*LIBRARIES, "baseline", "structured"]):
+    if not libraries or not set(libraries) <= set([*LIBRARIES, *PIPELINE_MODES, "baseline", "structured"]):
         parser.error("unknown library")
     if any(len(s) != 2 or not 8 <= s[0] <= 1048576 or not 1 <= s[1] <= 65536 for s in scenarios):
         parser.error("invalid bytes:connections")
@@ -270,10 +309,11 @@ def main():
         if hashlib.sha256((CACHE / binary).read_bytes()).hexdigest() != digest:
             raise RuntimeError(f"binary changed since build: {binary}")
     for library in libraries:
-        if f"{library}-echo" not in manifest["binary_sha256"]:
+        binary = "zigexec" if library in PIPELINE_MODES else library
+        if f"{binary}-echo" not in manifest["binary_sha256"]:
             parser.error(f"{library} was not built; use build.py --baseline-ref for a baseline")
         if args.framed:
-            options = [*args.server_arg, *(["--length-prefixed"] if library == "zigexec" else [])]
+            options = [*args.server_arg, *(["--length-prefixed"] if library in ("zigexec", *PIPELINE_MODES) else [])]
             with server(library, args.server_cpu, options) as (_, port):
                 with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
                     message = bytes(range(256)) * 65

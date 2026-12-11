@@ -8,12 +8,10 @@ const c = @import("../execution/protocol.zig");
 const fluent = @import("../execution/sender.zig");
 const Empty = @Tuple(&.{});
 
-const check_lifetime = std.debug.runtime_safety;
-
 pub fn Core(comptime has_dispatch_guard: bool) type {
     return struct {
         const Self = @This();
-        pub const State = enum { unused, open, closed, open_and_joining, closed_and_joining, unused_and_closed, joined };
+        const State = enum { unused, open, closed, open_and_joining, closed_and_joining, unused_and_closed, joined };
         pub const max_associations = std.math.maxInt(usize);
 
         mutex: blocking.Mutex = .{},
@@ -23,12 +21,12 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
         waiters: std.SinglyLinkedList = .{},
 
         pub fn deinit(self: *Self) void {
-            if (!check_lifetime) return;
             self.mutex.lock();
             defer self.mutex.unlock();
             const no_dispatches = if (comptime has_dispatch_guard) self.dispatches == 0 else true;
-            std.debug.assert(self.count == 0 and no_dispatches and self.waiters.first == null);
-            std.debug.assert(self.state == .unused or self.state == .unused_and_closed or self.state == .joined);
+            const destructible = self.count == 0 and no_dispatches and self.waiters.first == null and
+                (self.state == .unused or self.state == .unused_and_closed or self.state == .joined);
+            if (!destructible) @panic("zigexec: counting scope destroyed while still active or unjoined");
         }
 
         pub const Association = struct {
@@ -44,16 +42,6 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
             }
             pub fn tryAssociate(self: @This()) @This() {
                 return if (self.scope) |scope| scope.tryAssociate() else .{};
-            }
-            /// Transfer to a release action usable after operation storage is freed.
-            pub fn takeReleaseAction(self: *@This()) c.Scope.ReleaseAction {
-                const scope = self.scope orelse return .{};
-                self.scope = null;
-                return .{ .context = scope, .release_fn = releaseErased };
-            }
-            fn releaseErased(context: *anyopaque) void {
-                const scope: *Self = @ptrCast(@alignCast(context));
-                scope.release();
             }
             pub fn deinit(self: *@This()) void {
                 const scope = self.scope orelse return;
@@ -156,7 +144,7 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
                         self.started.begin();
                         const scope = self.scope;
                         scope.mutex.lock();
-                        if (scope.isIdleLocked()) {
+                        if (scope.state == .joined or scope.isIdleLocked()) {
                             scope.state = .joined;
                             scope.mutex.unlock();
                             const receiver = self.receiver;
@@ -165,7 +153,7 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
                             scope.state = switch (scope.state) {
                                 .unused, .open, .open_and_joining => .open_and_joining,
                                 .unused_and_closed, .closed, .closed_and_joining => .closed_and_joining,
-                                .joined => if (comptime has_dispatch_guard) .closed_and_joining else unreachable,
+                                .joined => unreachable,
                             };
                             scope.waiters.prepend(&self.waiter.link);
                             scope.mutex.unlock();

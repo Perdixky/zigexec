@@ -1,5 +1,10 @@
 //! Public compile-time queries. These analyze types; they never execute work.
 const c = @import("detail/callable.zig");
+const diagnostics = @import("detail/diagnostics.zig");
+
+pub const isSender = diagnostics.isSender;
+pub const isScopeAssociation = diagnostics.isScopeAssociation;
+pub const isScopeToken = diagnostics.isScopeToken;
 
 /// Build a success/argument tuple from a list of types: Values(.{i64, bool}).
 pub fn Values(comptime types: anytype) type {
@@ -37,7 +42,8 @@ pub fn ReturnOf(comptime function: anytype, comptime argument_types: anytype) ty
     return @TypeOf(@call(.auto, function, @as(Values(argument_types), undefined)));
 }
 
-/// Infer an ordinary/callable-struct callback using a tuple of argument types.
-pub fn CallResult(comptime Callback: type, comptime Args: type) type {
-    return c.InvokeResult(c.Stored(Callback), Args);
+/// Infer an ordinary/callable-struct callback or function using a tuple of argument types.
+pub fn CallResult(comptime Callback: anytype, comptime Args: type) type {
+    const F = @import("callbacks/init.zig").Type(Callback, .{});
+    return c.InvokeResult(c.Stored(F), Args);
 }

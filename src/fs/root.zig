@@ -1,13 +1,12 @@
 //! Borrowed, position-aware file and directory operations.
 const std = @import("std");
 const ex = @import("../root.zig");
-const PullSequence = @import("../seq/pull.zig").Pull;
+const FromPull = @import("../pipeline/source.zig").FromPull;
 const linux = std.os.linux;
 const os = @import("../os/linux.zig");
 const res = @import("../io/resource.zig");
 const prep = @import("../io/prepared.zig");
-const Guarded = @import("../io/guarded_sequence.zig").Guarded;
-const callable = @import("../detail/callable.zig");
+const Guarded = @import("../io/guarded_source.zig").Guarded;
 pub const cwd = linux.AT.FDCWD;
 
 pub const OpenOptions = struct { flags: linux.O = .{}, mode: linux.mode_t = 0 };
@@ -20,8 +19,10 @@ pub fn File(comptime C: type) type {
 pub fn Dir(comptime C: type) type {
     return res.Owner(DirView(C), C);
 }
+
 pub fn FileView(comptime C: type) type {
     return struct {
+        pub const borrowed_result = true;
         context: C,
         fd: i32,
         control: ?*res.Control = null,
@@ -92,10 +93,10 @@ fn directoryControl(dir: anytype) ?*res.Control {
 }
 
 fn OpenLeaf(comptime C: type) type {
-    return ex.Sender(res.Guard(ex.io.OpenAt(C).Then(Associate(C))));
+    return ex.Sender(res.Guard(ex.io.OpenAt(C).Then(Associate(C), .{})));
 }
 
-fn open(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions) OpenLeaf(@TypeOf(context)) {
+fn openLeaf(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions) OpenLeaf(@TypeOf(context)) {
     const C = @TypeOf(context);
     var flags = options.flags;
     flags.CLOEXEC = true;
@@ -103,26 +104,29 @@ fn open(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions
     return res.guard(directoryControl(dir), sender);
 }
 
-pub fn WithFile(comptime C: type, comptime Handler: type) type {
-    return ex.Sender(res.Scoped(C, FileView(C), OpenLeaf(C), callable.Stored(Handler)));
+/// Resource-owning sender yielding a borrowed FileView; closes asynchronously on cleanup.
+pub fn Open(comptime C: type) type {
+    return ex.Sender(res.Owned(C, FileView(C), OpenLeaf(C)));
 }
-pub fn withFile(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions, handler: anytype) WithFile(@TypeOf(context), @TypeOf(handler)) {
+pub fn open(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions) Open(@TypeOf(context)) {
     const C = @TypeOf(context);
-    return res.scoped(C, FileView(C), open(context, dir, path, options), handler);
+    return res.owned(C, FileView(C), openLeaf(context, dir, path, options));
 }
+/// Resource-owning sender yielding a borrowed DirView; closes asynchronously on cleanup.
+pub fn OpenDir(comptime C: type) type {
+    return ex.Sender(res.Owned(C, DirView(C), OpenLeaf(C)));
+}
+pub fn openDir(context: anytype, dir: anytype, path: [:0]const u8) OpenDir(@TypeOf(context)) {
+    const C = @TypeOf(context);
+    return res.owned(C, DirView(C), openLeaf(context, dir, path, .{ .flags = .{ .DIRECTORY = true } }));
+}
+/// Escape hatch yielding a one-shot Ticket for transferring ownership to an external fs.File(C).
 pub fn OpenFile(comptime C: type) type {
     return ex.Sender(res.Expose(C, FileView(C), void, OpenLeaf(C)));
 }
 pub fn openFile(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOptions) OpenFile(@TypeOf(context)) {
     const C = @TypeOf(context);
-    return res.expose(C, FileView(C), void, open(context, dir, path, options));
-}
-pub fn WithDir(comptime C: type, comptime Handler: type) type {
-    return ex.Sender(res.Scoped(C, DirView(C), OpenLeaf(C), callable.Stored(Handler)));
-}
-pub fn withDir(context: anytype, dir: anytype, path: [:0]const u8, handler: anytype) WithDir(@TypeOf(context), @TypeOf(handler)) {
-    const C = @TypeOf(context);
-    return res.scoped(C, DirView(C), open(context, dir, path, .{ .flags = .{ .DIRECTORY = true } }), handler);
+    return res.expose(C, FileView(C), void, openLeaf(context, dir, path, options));
 }
 
 const Stat = struct {
@@ -195,6 +199,7 @@ fn Directory(comptime C: type) type {
 
 pub fn DirView(comptime C: type) type {
     return struct {
+        pub const borrowed_result = true;
         context: C,
         fd: i32,
         control: ?*res.Control = null,
@@ -204,7 +209,7 @@ pub fn DirView(comptime C: type) type {
         pub const RenameAt = ex.Sender(res.Guard(ex.Sender(res.Guard(ex.io.RenameAt(C)))));
         pub const UnlinkAt = ex.Sender(res.Guard(ex.io.UnlinkAt(C)));
         pub const Fsync = FileView(C).Fsync;
-        pub const Entries = Guarded(PullSequence(Directory(C)));
+        pub const Entries = Guarded(FromPull(Directory(C)));
 
         pub fn statAt(self: Self, path: [:0]const u8, options: StatOptions) StatAt {
             return res.guard(self.control, prep.make(.statx, self.context, Stat{ .fd = self.fd, .path = path, .options = options }));
@@ -220,7 +225,7 @@ pub fn DirView(comptime C: type) type {
             return res.guard(self.control, ex.io.fsync(self.context, self.fd));
         }
         pub fn entries(self: Self, options: EntriesOptions) Entries {
-            return .{ .sequence = .{ .producer = .{ .dir = self, .options = options } }, .control = self.control };
+            return .{ .source = .{ .producer = .{ .dir = self, .options = options } }, .control = self.control };
         }
     };
 }

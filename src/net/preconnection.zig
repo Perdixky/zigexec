@@ -3,6 +3,7 @@ const ex = @import("../root.zig");
 const core = @import("../execution/protocol.zig");
 const os = @import("../os/linux.zig");
 const candidates = @import("candidates.zig");
+const connection = @import("connection.zig");
 const framing = @import("framing.zig");
 const listener = @import("listener.zig");
 const tls = @import("tls.zig");
@@ -35,11 +36,7 @@ pub const ListenOptions = struct {
     handshake_timeout_ns: ?u64 = 10 * std.time.ns_per_s,
 };
 
-pub fn preconnection(options: Options, framer: anytype) Preconnection(*ex.IoUring, @TypeOf(framer)) {
-    return forContext(*ex.IoUring, options, framer);
-}
-
-pub fn forContext(comptime C: type, options: Options, framer: anytype) Preconnection(C, @TypeOf(framer)) {
+pub fn preconnection(options: Options, framer: anytype) Preconnection(@TypeOf(framer)) {
     return .{ .options = options, .framer = framer };
 }
 
@@ -51,28 +48,60 @@ fn compatible(preference: Preference, present: bool) bool {
     };
 }
 
-pub fn Preconnection(comptime C: type, comptime F: type) type {
+pub fn Preconnection(comptime F: type) type {
     const stream = F.transport == .reliable_stream;
     const has_tls = stream and tls.available();
-    const Conn = @import("connection.zig").Connection(C, F);
     return struct {
         options: Options,
         framer: F,
         const Self = @This();
-        pub const Connection = Conn;
-        pub const Listener = if (stream) listener.StreamListener(C, F) else listener.DatagramListener(C, F);
-        pub const Resolve = candidates.Resolve(C);
-        pub const Initiate = ex.Sender(Open(false));
-        pub const Listen = ex.Sender(Open(true));
 
-        pub fn resolve(self: Self, context: C, options: candidates.Options) Resolve {
+        pub fn Connection(comptime C: type) type {
+            return connection.Connection(C, F);
+        }
+        pub fn Listener(comptime C: type) type {
+            return if (stream) listener.StreamListener(C, F) else listener.DatagramListener(C, F);
+        }
+        pub fn ConnectionView(comptime C: type) type {
+            return Connection(C).View;
+        }
+        pub fn ListenerView(comptime C: type) type {
+            return Listener(C).View;
+        }
+        pub fn Resolve(comptime C: type) type {
+            return candidates.Resolve(C);
+        }
+        pub fn Initiate(comptime C: type) type {
+            return ex.Sender(Open(C, false, true));
+        }
+        pub fn Listen(comptime C: type) type {
+            return ex.Sender(Open(C, true, true));
+        }
+        pub fn InitiateInto(comptime C: type) type {
+            return ex.Sender(Open(C, false, false));
+        }
+        pub fn ListenInto(comptime C: type) type {
+            return ex.Sender(Open(C, true, false));
+        }
+
+        pub fn resolve(self: Self, context: anytype, options: candidates.Options) Resolve(@TypeOf(context)) {
             return candidates.resolve(context, self.options.remote orelse self.options.local, options);
         }
-        pub fn initiate(self: Self, context: C, output: *Connection, options: InitiateOptions) Initiate {
-            return ex.asSender(Open(false){ .config = self, .context = context, .output = output, .options = options });
+        /// Resource-owning sender yielding a borrowed ConnectionView; closes asynchronously on cleanup.
+        pub fn initiate(self: Self, context: anytype, options: InitiateOptions) Initiate(@TypeOf(context)) {
+            return ex.asSender(Open(@TypeOf(context), false, true){ .config = self, .context = context, .output = {}, .options = options });
         }
-        pub fn listen(self: Self, context: C, output: *Listener, options: ListenOptions) Listen {
-            return ex.asSender(Open(true){ .config = self, .context = context, .output = output, .options = options });
+        /// Resource-owning sender yielding a borrowed ListenerView; closes asynchronously on cleanup.
+        pub fn listen(self: Self, context: anytype, options: ListenOptions) Listen(@TypeOf(context)) {
+            return ex.asSender(Open(@TypeOf(context), true, true){ .config = self, .context = context, .output = {}, .options = options });
+        }
+        /// Escape hatch: initiate into a caller-managed Connection owner.
+        pub fn initiateInto(self: Self, context: anytype, output: *Connection(@TypeOf(context)), options: InitiateOptions) InitiateInto(@TypeOf(context)) {
+            return ex.asSender(Open(@TypeOf(context), false, false){ .config = self, .context = context, .output = output, .options = options });
+        }
+        /// Escape hatch: listen into a caller-managed Listener owner.
+        pub fn listenInto(self: Self, context: anytype, output: *Listener(@TypeOf(context)), options: ListenOptions) ListenInto(@TypeOf(context)) {
+            return ex.asSender(Open(@TypeOf(context), true, false){ .config = self, .context = context, .output = output, .options = options });
         }
 
         fn validate(self: Self, listening: bool, target: Endpoint) !void {
@@ -92,26 +121,35 @@ pub fn Preconnection(comptime C: type, comptime F: type) type {
             }
         }
 
-        fn Open(comptime listening: bool) type {
+        fn Open(comptime C: type, comptime listening: bool, comptime owned: bool) type {
+            const Owner = if (listening) Listener(C) else Connection(C);
+            const View = Owner.View;
+            const ResultValues = if (owned) ex.Values(.{View}) else Empty;
             const Binding = union(enum) { next_remote, bind: ?Address };
             return struct {
                 config: Self,
                 context: C,
-                output: if (listening) *Listener else *Connection,
+                output: if (owned) void else *Owner,
                 options: if (listening) ListenOptions else InitiateOptions,
-                pub const Values = Empty;
+                pub const Values = ResultValues;
                 const Sender = @This();
 
                 pub fn Operation(comptime R: type) type {
+                    const ResolveOp = Resolve(C);
                     const Connect = ex.time.WithOptionalDeadline(C, ex.io.Connect(C));
                     const Handshake = ex.time.WithOptionalDeadline(C, tls.Drive(C));
                     return struct {
                         sender: Sender,
-                        receiver: ex.TypedReceiver(Empty, R),
+                        receiver: ex.TypedReceiver(ResultValues, R),
+                        owner: if (owned) Owner else void = if (owned) .{} else {},
+                        opened: if (owned) bool else void = if (owned) false else {},
+                        result: if (owned) ResultValues else void = undefined,
+                        close_after: if (owned) core.CleanupBox(128) else void = undefined,
                         child: union {
-                            resolver: ex.meta.OperationOf(Resolve, ResolveReceiver),
+                            resolver: ex.meta.OperationOf(ResolveOp, ResolveReceiver),
                             connect: if (!listening) ex.meta.OperationOf(Connect, ConnectReceiver) else void,
                             handshake: if (!listening and has_tls) ex.meta.OperationOf(Handshake, HandshakeReceiver) else void,
+                            close: if (owned) ex.meta.OperationOf(Owner.Close, CloseReceiver) else void,
                         } = undefined,
                         list: ?candidates.Addresses = null,
                         local_list: if (!listening) ?candidates.Addresses else void = if (!listening) null else {},
@@ -128,6 +166,9 @@ pub fn Preconnection(comptime C: type, comptime F: type) type {
                         eligible: bool = false,
                         const Op = @This();
 
+                        fn targetOwner(self: *Op) *Owner {
+                            return if (comptime owned) &self.owner else self.sender.output;
+                        }
                         pub fn getEnv(self: *Op) ex.EnvOf(R) {
                             return self.receiver.getEnv();
                         }
@@ -137,7 +178,13 @@ pub fn Preconnection(comptime C: type, comptime F: type) type {
                             const options = s.config.options;
                             self.target = (if (listening) options.local else options.remote) orelse return self.receiver.setError(error.MissingEndpoint);
                             s.config.validate(listening, self.target) catch |err| return self.receiver.setError(err);
-                            s.output.reserve() catch |err| return self.receiver.setError(err);
+                            if (comptime !owned) {
+                                if (comptime listening) {
+                                    listener.reserveSlot(s.output) catch |err| return self.receiver.setError(err);
+                                } else {
+                                    connection.reserveSlot(s.output) catch |err| return self.receiver.setError(err);
+                                }
+                            }
                             if (self.expired()) return self.finish(.{ .err = error.TimedOut });
                             if (comptime has_tls) switch (options.security) {
                                 .plaintext => {},
@@ -152,6 +199,15 @@ pub fn Preconnection(comptime C: type, comptime F: type) type {
                                 }
                             };
                             self.remoteReady();
+                        }
+                        pub fn cleanup(self: *Op, continuation: anytype) void {
+                            if (comptime !owned) return continuation.run();
+                            if (!self.opened) return continuation.run();
+                            self.opened = false;
+                            self.close_after = .init(continuation);
+                            self.child = .{ .close = undefined };
+                            core.connectChild(&self.child.close, self.owner.close(), CloseReceiver{ .op = self });
+                            self.child.close.start();
                         }
                         fn remoteReady(self: *Op) void {
                             if (self.target == .address) {
@@ -258,17 +314,26 @@ pub fn Preconnection(comptime C: type, comptime F: type) type {
                             if (self.getEnv().stop_token.stopRequested()) return self.finish(.stopped);
                             if (self.expired()) return self.finish(.{ .err = error.TimedOut });
                             const s = self.sender;
-                            const allocator = self.getEnv().allocator orelse std.heap.page_allocator;
+                            const out_owner = self.targetOwner();
                             if (comptime listening and stream) {
-                                const alpn = if (s.config.options.security == .tls_server) s.config.options.security.tls_server.alpn else null;
-                                s.output.install(s.context, self.fd, s.config.framer, if (comptime has_tls) self.secure else null, alpn, s.options.handshake_timeout_ns);
+                                listener.installStreamSlot(out_owner, s.context, self.fd, s.config.framer, if (comptime has_tls) self.secure else null, s.options.handshake_timeout_ns);
                                 if (comptime has_tls) self.secure = null;
                             } else {
-                                s.output.install(s.context, self.fd, s.config.framer, allocator, if (comptime !listening and has_tls) self.session else null, !listening);
-                                if (comptime !listening and has_tls) self.session = null;
+                                const allocator = self.getEnv().getAllocator() catch |err| return self.finish(.{ .err = err });
+                                if (comptime listening) {
+                                    listener.installDatagramSlot(out_owner, s.context, self.fd, s.config.framer, allocator);
+                                } else {
+                                    connection.installSlot(out_owner, s.context, self.fd, s.config.framer, allocator, if (comptime has_tls) self.session else null, true);
+                                    if (comptime has_tls) self.session = null;
+                                }
                             }
                             self.fd = -1;
-                            self.finish(.{ .value = .{} });
+                            if (comptime owned) {
+                                self.opened = true;
+                                self.finish(.{ .value = .{self.owner.view()} });
+                            } else {
+                                self.finish(.{ .value = .{} });
+                            }
                         }
                         fn closeCandidate(self: *Op) void {
                             if (comptime !listening and has_tls) {
@@ -278,12 +343,22 @@ pub fn Preconnection(comptime C: type, comptime F: type) type {
                             if (self.fd >= 0) os.close(self.fd) catch {};
                             self.fd = -1;
                         }
-                        fn finish(self: *Op, result: ex.Completion(Empty)) void {
+                        fn finish(self: *Op, result: ex.Completion(ResultValues)) void {
                             self.closeCandidate();
                             if (comptime has_tls) if (self.secure) |*secure| secure.deinit();
                             if (self.list) |*list| list.deinit();
                             if (comptime !listening) if (self.local_list) |*list| list.deinit();
-                            if (result != .value) self.sender.output.abandon();
+                            if (comptime !owned) {
+                                if (result != .value) {
+                                    if (comptime listening) listener.abandonSlot(self.sender.output) else connection.abandonSlot(self.sender.output);
+                                }
+                            }
+                            if (comptime owned) {
+                                if (result == .value) {
+                                    self.result = result.value;
+                                    return self.receiver.setValue(&self.result);
+                                }
+                            }
                             self.receiver.complete(&result);
                         }
                         fn fatal(err: anyerror) bool {
@@ -292,12 +367,29 @@ pub fn Preconnection(comptime C: type, comptime F: type) type {
                                 else => false,
                             };
                         }
+                        const CloseReceiver = if (!owned) void else struct {
+                            op: *Op,
+                            pub fn getEnv(_: @This()) core.UnstoppableEnv {
+                                return .{};
+                            }
+                            pub fn setValue(self: @This(), _: *const Empty) void {
+                                const after = self.op.close_after;
+                                after.run();
+                            }
+                            pub fn setError(self: @This(), _: anyerror) void {
+                                const after = self.op.close_after;
+                                after.run();
+                            }
+                            pub fn setStopped(_: @This()) void {
+                                unreachable;
+                            }
+                        };
                         const ResolveReceiver = struct {
                             op: *Op,
                             pub fn getEnv(self: @This()) ex.EnvOf(R) {
                                 return self.op.getEnv();
                             }
-                            pub fn setValue(self: @This(), values: *const Resolve.Values) void {
+                            pub fn setValue(self: @This(), values: *const ResolveOp.Values) void {
                                 const addresses = values[0].take() catch unreachable;
                                 if (comptime !listening) {
                                     if (self.op.resolving_local) self.op.local_list = addresses else self.op.list = addresses;
@@ -317,7 +409,11 @@ pub fn Preconnection(comptime C: type, comptime F: type) type {
                             op: *Op,
                             result: ex.Completion(Empty),
                             pub fn run(self: @This()) void {
-                                if (self.result != .value) return self.op.finish(self.result);
+                                if (self.result != .value) return self.op.finish(switch (self.result) {
+                                    .err => |err| .{ .err = err },
+                                    .stopped => .stopped,
+                                    .value => unreachable,
+                                });
                                 if (comptime !listening) if (self.op.resolving_local) {
                                     self.op.resolving_local = false;
                                     return self.op.remoteReady();
@@ -380,7 +476,11 @@ pub fn Preconnection(comptime C: type, comptime F: type) type {
                             op: *Op,
                             result: ex.Completion(Empty),
                             pub fn run(self: @This()) void {
-                                if (self.result == .value) self.op.promote() else self.op.finish(self.result);
+                                switch (self.result) {
+                                    .value => self.op.promote(),
+                                    .err => |err| self.op.finish(.{ .err = err }),
+                                    .stopped => self.op.finish(.stopped),
+                                }
                             }
                         };
                     };

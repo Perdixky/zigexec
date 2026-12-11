@@ -1,14 +1,140 @@
+//! Operation-owned POSIX pipes and explicit external-owner escape hatch.
 const std = @import("std");
 const ex = @import("../root.zig");
+const core = @import("../execution/protocol.zig");
 const os = @import("../os/linux.zig");
 const linux = std.os.linux;
+const FileView = @import("../fs/root.zig").FileView;
+const Empty = ex.Values(.{});
+
 pub const ReadEnd = @import("../fs/root.zig").File;
 pub const WriteEnd = ReadEnd;
+pub const ReadView = FileView;
 
 pub const Options = struct { nonblocking: bool = false };
 
-/// Initialize both independent owners at their final addresses.
-pub fn open(context: anytype, reader: *ReadEnd(@TypeOf(context)), writer: *WriteEnd(@TypeOf(context)), options: Options) !void {
+/// Borrowed write end of a pipe. Supports explicit early close to signal EOF
+/// to the peer while the enclosing operation remains alive.
+pub fn WriteView(comptime C: type) type {
+    return struct {
+        pub const borrowed_result = true;
+        file: FileView(C),
+        owner: *WriteEnd(C),
+        const Self = @This();
+
+        pub const WriteSome = FileView(C).WriteSome;
+        pub const WriteAll = FileView(C).WriteAll;
+        pub const Writable = FileView(C).Writable;
+        pub const Close = WriteEnd(C).Close;
+
+        pub fn writeSome(self: Self, data: []const u8) WriteSome {
+            return self.file.writeSome(data);
+        }
+        pub fn writeAll(self: Self, data: []const u8) WriteAll {
+            return self.file.writeAll(data);
+        }
+        pub fn writable(self: Self) Self.Writable {
+            return self.file.writable();
+        }
+        pub fn close(self: Self) Close {
+            return self.owner.close();
+        }
+    };
+}
+
+pub fn Open(comptime C: type) type {
+    return ex.Sender(OpenImpl(C));
+}
+
+/// Resource-owning sender yielding `(ReadView(C), WriteView(C))`. Both ends
+/// are asynchronously closed during cleanup (idempotent if closed early).
+pub fn open(context: anytype, options: Options) Open(@TypeOf(context)) {
+    return ex.asSender(OpenImpl(@TypeOf(context)){ .context = context, .options = options });
+}
+
+fn OpenImpl(comptime C: type) type {
+    return struct {
+        context: C,
+        options: Options,
+        pub const Values = ex.Values(.{ ReadView(C), WriteView(C) });
+        const Self = @This();
+
+        pub fn Operation(comptime R: type) type {
+            return struct {
+                sender: Self,
+                reader: ReadEnd(C) = .{},
+                writer: WriteEnd(C) = .{},
+                close_op: core.OperationOf(ReadEnd(C).Close, CloseReceiver) = undefined,
+                close_after: core.CleanupBox(128) = undefined,
+                close_stage: enum(u8) { idle, writer, reader } = .idle,
+                opened: bool = false,
+                receiver: core.TypedReceiver(Values, R),
+                output: Values = undefined,
+                const Op = @This();
+
+                pub fn getEnv(self: *Op) core.EnvOf(R) {
+                    return self.receiver.getEnv();
+                }
+                pub fn start(self: *Op) void {
+                    if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
+                    var fds: [2]i32 = undefined;
+                    _ = os.checked(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = self.sender.options.nonblocking })) catch |err| {
+                        return self.receiver.setError(err);
+                    };
+                    self.reader.adopt(self.sender.context, fds[0]);
+                    self.writer.adopt(self.sender.context, fds[1]);
+                    self.opened = true;
+                    self.output = .{
+                        self.reader.view(),
+                        .{ .file = self.writer.view(), .owner = &self.writer },
+                    };
+                    self.receiver.setValue(&self.output);
+                }
+                pub fn cleanup(self: *Op, continuation: anytype) void {
+                    if (!self.opened) return continuation.run();
+                    self.opened = false;
+                    self.close_after = .init(continuation);
+                    self.close_stage = .writer;
+                    core.connectChild(&self.close_op, self.writer.close(), CloseReceiver{ .op = self });
+                    self.close_op.start();
+                }
+                const CloseReceiver = struct {
+                    op: *Op,
+                    pub fn getEnv(_: @This()) core.UnstoppableEnv {
+                        return .{};
+                    }
+                    pub fn setValue(self: @This(), _: *const Empty) void {
+                        self.advance();
+                    }
+                    pub fn setError(self: @This(), _: anyerror) void {
+                        self.advance();
+                    }
+                    pub fn setStopped(_: @This()) void {
+                        unreachable;
+                    }
+                    fn advance(self: @This()) void {
+                        const op = self.op;
+                        if (op.close_stage == .writer) {
+                            op.close_stage = .reader;
+                            core.connectChild(&op.close_op, op.reader.close(), CloseReceiver{ .op = op });
+                            return op.close_op.start();
+                        }
+                        op.close_stage = .idle;
+                        const after = op.close_after;
+                        after.run();
+                    }
+                };
+            };
+        }
+
+        pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
+            out.* = .{ .sender = self, .receiver = .init(receiver) };
+        }
+    };
+}
+
+/// Escape hatch: initialize both independent owners at caller-managed stable addresses.
+pub fn openInto(context: anytype, reader: *ReadEnd(@TypeOf(context)), writer: *WriteEnd(@TypeOf(context)), options: Options) !void {
     if (reader == writer) return error.InvalidPipeEnds;
     if (!reader.tryReserve()) return error.ResourceBusy;
     errdefer reader.cancelReserve();
@@ -19,6 +145,7 @@ pub fn open(context: anytype, reader: *ReadEnd(@TypeOf(context)), writer: *Write
     reader.commitAdopt(context, fds[0]);
     writer.commitAdopt(context, fds[1]);
 }
+
 pub const Readable = ex.io.Readable;
 pub const Writable = ex.io.Writable;
 pub const Copy = ex.io.Copy;

@@ -28,15 +28,16 @@ operation.start();
 
 - `split(allocator)` 在第一个订阅启动时执行一次上游，并向各订阅者交付缓存结果。借用的 sender 启动前须有一个共享 owner 存活。额外 owner 通过 `clone()` 取得，每个 owner 调用一次 `deinit()`。任一订阅者都可以请求停止共享上游。
 - 最后一个引用释放时清理上游。成功交付 I/O 交接槽的订阅会持有共享状态直到订阅清理。所有订阅只能取走同一资源一次。 `splitWithScheduler` 为上游提供启动调度器，该调度器须存活到上游清理。
-- `SimpleCountingScope` 统计关联任务，`CountingScope` 同时支持协作式停止。 `close()` 停止接纳新任务，`requestStop()` 请求取消，`join()` 等待关联任务收尾。挂起的 join 使用环境中的启动调度器。环境缺少调度器时，`syncWait` 会提供一个。
+- `SimpleCountingScope` 统计关联任务，`CountingScope` 同时支持协作式停止（遵循 P3149 + P3815）。`close()` 停止接纳新任务，`requestStop()` 请求取消，`join()` 等待关联任务收尾。挂起的 join 使用环境中的启动调度器。环境缺少调度器时，`syncWait` 会提供一个。
 - `spawn(sender, scope.getToken(), env)` 启动独立拥有的任务。提供分配器，并在 spawn 前处理子任务的错误与成功值。
-- `associate` 为惰性任务显式建立作用域关联。用 `sender()` 借用关联，或用 `takeSender()` 在启动时转移关联。
+- `spawnFuture(sender, scope.getToken(), env)` 立即在作用域内启动后台任务，并返回可直接组合的值所有权一次性 sender 来观测结果（支持 `move()` 移交所有权，以及未消费时通过 `deinit()` 取消并放弃）。
+- `associate(sender, scope.getToken())` 立即建立作用域关联并返回可直接组合的值所有权一次性 sender（支持 `move()`、`clone()`、`isEngaged()`，以及未连接时的 `deinit()`）。自定义 scope token 与 association 由 `meta.isScopeToken` 与 `meta.isScopeAssociation` 在编译期校验。
 
 参见[计数作用域示例与测试](../tests/counting_scope.zig)、[共享任务测试](../tests/shared.zig)和[公开接口](../src/root.zig)。
 
 ## I/O 资源交接
 
-如果整个操作能写在一个 handler 里，用 `fs.withFile` 或 `net.withConnection` 等作用域接口。Handler 借用视图，返回的值须能脱离视图。独立取得的资源可以作为交接槽留给下游取用。
+普通场景优先使用资源拥有型 sender（`fs.open`、`fs.openDir`、`pipe.open`、`pc.listen`、`pc.initiate`、`listener.accept`、`sync.channel`）：它们在值通道交付标记了 `borrowed_result` 的借用视图，并在 `.retire()` 或外层清理时异步关闭，编译期禁止视图逃逸出 `syncWait` 或 `retire`。独立取得的资源可以作为交接槽留给下游取用。
 
 `fs.openFile` 等显式获取接口通过一次性交接槽传递所有权。在后续操作中取走它。 `syncWait` 在编译期检查返回值是否还含有 I/O 交接槽。这个示例中的 owner 在 `syncWait` 返回后仍然存活。
 

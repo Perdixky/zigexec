@@ -17,25 +17,18 @@ pub fn Environment(comptime Token: type) type {
         allocator: ?std.mem.Allocator = null,
         start_scheduler: ?@import("../schedulers/start_scheduler.zig") = null,
         stop_token: Token = .{},
-        /// Optional cleanup registry for resource associations; never a work counter.
-        scope: ?*@import("scope.zig").Scope = null,
         const Self = @This();
         pub fn getStartScheduler(self: Self) error{MissingStartScheduler}!@import("../schedulers/start_scheduler.zig") {
             return self.start_scheduler orelse error.MissingStartScheduler;
-        }
-        pub fn withScope(self: Self, scope: *@import("scope.zig").Scope) Self {
-            var result = self;
-            result.scope = scope;
-            return result;
         }
         pub fn getAllocator(self: Self) error{MissingAllocator}!std.mem.Allocator {
             return self.allocator orelse error.MissingAllocator;
         }
         pub fn withStopToken(self: Self, token: anytype) Environment(if (@TypeOf(token) == NeverStopToken) NeverStopToken else StopToken) {
-            return .{ .allocator = self.allocator, .start_scheduler = self.start_scheduler, .stop_token = canonicalToken(token), .scope = self.scope };
+            return .{ .allocator = self.allocator, .start_scheduler = self.start_scheduler, .stop_token = canonicalToken(token) };
         }
         pub fn toDynamic(self: Self) Env {
-            return .{ .allocator = self.allocator, .start_scheduler = self.start_scheduler, .stop_token = if (Token == NeverStopToken) .{} else self.stop_token, .scope = self.scope };
+            return .{ .allocator = self.allocator, .start_scheduler = self.start_scheduler, .stop_token = if (Token == NeverStopToken) .{} else self.stop_token };
         }
     };
 }

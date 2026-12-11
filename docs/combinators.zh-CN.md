@@ -17,9 +17,9 @@ Sender 描述一次执行。完成时会交付成功元组、错误或 stopped �
 | `uponError` / `uponStopped` | 在对应完成通道调用回调来恢复执行。 |
 | `letError` / `letStopped` | 用工厂返回的 sender 恢复执行。 |
 
-回调结构体声明 `pub fn call(self, ...)` 或 `callTuple(self, args)`。 `then` 或 `letValue` 的第二个参数初始化捕获字段，完成元组提供剩余参数。普通函数用 `ex.Fn(function)` 适配，也可通过 `ex.bind(function, captures)` 绑定前置参数。回调在启动后执行。
+回调可以是普通/泛型函数，或声明了 `pub fn call(self, ...)` 的回调结构体。`then` 或 `letValue` 的第二个参数用于给函数绑定前置参数（无捕获传 `.{}`）或初始化结构体捕获字段，完成元组提供剩余参数。类型级组合子采用完全一致的显式双参数形式：函数带前置捕获时传入 `.{ArgTypes...}`，无捕获函数、回调结构体、sender 或表达式传 `.{}`（例如 `.Then(spawnOne, .{ *ex.CountingScope, ex.Env })` 或 `.LetValue(Double, .{})`）。回调在启动后执行。
 
-局部变量可以推导类型。函数返回值和结构体字段可使用 `ex.Just(.{i64}).Then(Double)` 等命名类型。 `ex.meta.ValuesOf`、`OperationOf` 与 `ReturnOf` 可在编译期查询具体类型。参见[类型示例](../tests/type_api.zig)和[并行任务示例](../examples/pipeline.zig)。
+局部变量可以推导类型。函数返回值和结构体字段可使用 `ex.Just(.{i64}).Then(Double, .{})` 等命名类型。 `ex.meta.ValuesOf`、`OperationOf` 与 `ReturnOf` 可在编译期查询具体类型。参见[类型示例](../tests/type_api.zig)和[并行任务示例](../examples/pipeline.zig)。
 
 ## 调度与并发
 
@@ -54,7 +54,7 @@ const DoubleLater = struct {
         return ex.just(input * 2);
     }
 };
-const Body = ex.Upstream.LetValue(DoubleLater).Then(Add);
+const Body = ex.Upstream.LetValue(DoubleLater, .{}).Then(Add, .{});
 const body: Body = ex.upstream().letValue(DoubleLater, .{}).then(Add, .{1});
 const result = (try ex.just(20).letValue(body, .{}).syncWait(.{})).?[0];
 ```

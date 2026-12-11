@@ -5,6 +5,8 @@ const t = std.testing;
 const C = *ex.IoUring;
 const Empty = ex.Values(.{});
 
+const inline_scheduler: ex.InlineScheduler = .{};
+
 const Terminal = struct {
     loop: ex.RunLoop = .{},
     token: ex.StopToken = .{},
@@ -12,7 +14,11 @@ const Terminal = struct {
     stopped: bool = false,
 
     pub fn getEnv(self: *@This()) ex.Env {
-        return .{ .allocator = t.allocator, .stop_token = self.token };
+        return .{
+            .allocator = t.allocator,
+            .stop_token = self.token,
+            .start_scheduler = ex.StartScheduler.init(&inline_scheduler),
+        };
     }
     pub fn setValue(self: *@This(), _: *const Empty) void {
         self.loop.finish();
@@ -47,26 +53,86 @@ fn echoRound(fd: i32) !void {
     try t.expectEqualStrings("x", &result);
 }
 
-test "serve admits only a bounded number of sessions and cancellation leaves another service alive" {
+test "acceptPending + spawn + CountingScope bounds sessions and cancellation leaves another service alive" {
     const context = try ex.IoUring.init(t.allocator, .{ .entries = 4 });
     defer context.deinit();
-    const P = @TypeOf(ex.net.preconnection(.{}, ex.net.framing.byteStream(.{})));
-    const Stream = P.Connection.View;
-    const Handler = struct {
+    const format = ex.net.framing.byteStream(.{});
+    const P = @TypeOf(ex.net.preconnection(.{}, format));
+    const Stream = P.ConnectionView(C);
+    const Pool = ex.IoUring.ProvidedBufferPool;
+    var pool = try Pool.init(t.allocator, context, 9, 2, true);
+    defer pool.deinit();
+
+    const Service = struct {
+        sessions: ex.CountingScope = .{},
+        permits: ex.sync.Semaphore,
         count: *std.atomic.Value(usize),
+        pool: ?*Pool = null,
+
+        const Self = @This();
         const Consume = struct {
             stream: Stream,
             pub fn call(self: @This(), frame: Stream.Message) Stream.Send {
                 return self.stream.send(frame.payload, .{});
             }
         };
-        pub fn call(self: @This(), stream: Stream) ex.seq.IgnoreAllValues(ex.seq.TransformEach(Stream.Messages, ex.Upstream.LetValue(Consume))) {
-            _ = self.count.fetchAdd(1, .release);
-            return stream.messages(.{}).transformEach(ex.upstream().letValue(Consume, .{ .stream = stream })).ignoreAllValues();
+        fn handle(count: *std.atomic.Value(usize), stream: Stream) ex.Pipeline(Stream.Messages, ex.pipe.Identity, ex.sink.Push(Consume, .{})) {
+            _ = count.fetchAdd(1, .release);
+            return ex.sender(stream.messages(.{}), ex.pipe.identity(), ex.sink.push(Consume, .{ .stream = stream }));
+        }
+        fn printError(err: anyerror) void {
+            std.debug.print("session error: {s}\n", .{@errorName(err)});
+        }
+        const Listener = P.ListenerView(C);
+        const PermitTicket = ex.sync.Semaphore.PermitTicket;
+
+        fn admit(self: *Self, listener: Listener) ex.sync.Semaphore.AcquirePermit.LetValue(acceptOne, .{ *Self, Listener }) {
+            return self.permits.acquirePermit().letValue(acceptOne, .{ self, listener });
+        }
+        fn acceptOne(self: *Self, listener: Listener, permit: PermitTicket) Listener.AcceptPending.Then(spawnOne, .{ *Self, PermitTicket }) {
+            return listener.acceptPending().then(spawnOne, .{ self, permit });
+        }
+        fn spawnOne(self: *Self, permit_ticket: PermitTicket, ticket: Listener.PendingTicket) !void {
+            var permit = try permit_ticket.take();
+            errdefer permit.release();
+            var pending = try ticket.take();
+            errdefer pending.deinit();
+            if (self.pool) |p| pending.setReceivePool(p);
+            const session = permit.hold()
+                .letValue(pending.open(), .{})
+                .letValue(handle, .{self.count})
+                .uponError(printError, .{});
+            try ex.spawn(session, self.sessions.getToken(), .{ .allocator = t.allocator });
+        }
+        fn swallowJoinStopped() void {}
+        fn closeAndJoin(self: *Self) ex.CountingScope.Join {
+            self.sessions.close();
+            return self.sessions.join();
+        }
+        fn cancelAndJoinError(self: *Self, err: anyerror) ex.CountingScope.Join
+            .UponStopped(swallowJoinStopped, .{})
+            .LetValue(ex.JustError(.{}), .{}) {
+            self.sessions.close();
+            self.sessions.requestStop();
+            return self.sessions.join()
+                .uponStopped(swallowJoinStopped, .{})
+                .letValue(ex.justError(ex.Values(.{}), err), .{});
+        }
+        fn cancelAndJoinStopped(self: *Self) ex.CountingScope.Join
+            .LetValue(ex.JustStopped(.{}), .{}) {
+            self.sessions.close();
+            self.sessions.requestStop();
+            return self.sessions.join().letValue(ex.justStopped(ex.Values(.{})), .{});
         }
     };
+
     var first_count: std.atomic.Value(usize) = .init(0);
     var second_count: std.atomic.Value(usize) = .init(0);
+    var svc_a: Service = .{ .permits = try ex.sync.Semaphore.init(1, 1), .count = &first_count, .pool = &pool };
+    defer svc_a.sessions.deinit();
+    var svc_b: Service = .{ .permits = try ex.sync.Semaphore.init(2, 2), .count = &second_count };
+    defer svc_b.sessions.deinit();
+
     var stop_first: ex.StopSource = .{};
     defer stop_first.deinit();
     var stop_second: ex.StopSource = .{};
@@ -76,14 +142,26 @@ test "serve admits only a bounded number of sessions and cancellation leaves ano
     var name_buffer: [2][64]u8 = undefined;
     const a = try ex.net.Endpoint.unixAbstract(try std.fmt.bufPrint(&name_buffer[0], "zigexec-serve-a-{d}", .{linux.getpid()}));
     const b = try ex.net.Endpoint.unixAbstract(try std.fmt.bufPrint(&name_buffer[1], "zigexec-serve-b-{d}", .{linux.getpid()}));
-    var listener_a: P.Listener = .{};
-    var listener_b: P.Listener = .{};
-    _ = try ex.net.preconnection(.{ .local = a, .security = .plaintext }, ex.net.framing.byteStream(.{})).listen(context, &listener_a, .{}).syncWait(.{});
-    defer _ = listener_a.close().syncWait(.{}) catch unreachable;
-    _ = try ex.net.preconnection(.{ .local = b, .security = .plaintext }, ex.net.framing.byteStream(.{})).listen(context, &listener_b, .{}).syncWait(.{});
-    defer _ = listener_b.close().syncWait(.{}) catch unreachable;
-    const left = ex.net.serve(listener_a.view(), .{ .max_connections = 1, .provided_buffers = .{ .group = 9, .count = 2 } }, Handler{ .count = &first_count });
-    const right = ex.net.serve(listener_b.view(), .{ .max_connections = 2 }, Handler{ .count = &second_count });
+    const accept_a = ex.upstream()
+        .letValue(Service.admit, .{&svc_a})
+        .repeat()
+        .letValue(Service.closeAndJoin, .{&svc_a})
+        .letError(Service.cancelAndJoinError, .{&svc_a})
+        .letStopped(Service.cancelAndJoinStopped, .{&svc_a});
+    const accept_b = ex.upstream()
+        .letValue(Service.admit, .{&svc_b})
+        .repeat()
+        .letValue(Service.closeAndJoin, .{&svc_b})
+        .letError(Service.cancelAndJoinError, .{&svc_b})
+        .letStopped(Service.cancelAndJoinStopped, .{&svc_b});
+    const left = ex.net.preconnection(.{ .local = a, .security = .plaintext }, format)
+        .listen(context, .{})
+        .letValue(accept_a, .{})
+        .retire();
+    const right = ex.net.preconnection(.{ .local = b, .security = .plaintext }, format)
+        .listen(context, .{})
+        .letValue(accept_b, .{})
+        .retire();
     var left_op: ex.Connection(@TypeOf(left), *Terminal) = undefined;
     var right_op: ex.Connection(@TypeOf(right), *Terminal) = undefined;
     ex.connectInto(&left_op, left, &first);
@@ -121,36 +199,23 @@ test "serve admits only a bounded number of sessions and cancellation leaves ano
     try t.expect(second.stopped);
 }
 
-test "multishot acknowledges a borrowed item off reactor and close waits for retirement" {
+test "multishot retires a borrowed item off reactor and close waits for retirement" {
     const context = try ex.IoUring.init(t.allocator, .{ .entries = 4 });
     defer context.deinit();
     const Worker = ex.ThreadPool;
     const pool_worker = try Worker.init(t.allocator, 1);
     defer pool_worker.deinit();
     const BufferPool = ex.IoUring.ProvidedBufferPool;
-    const Issue = struct {
-        context: C,
-        pub fn call(self: @This()) !BufferPool {
-            return BufferPool.init(t.allocator, self.context, 6, 2, true);
-        }
-    };
-    const RetirePool = struct {
-        pool: *BufferPool,
-        pub fn call(self: @This()) void {
-            self.pool.deinit();
-        }
-    };
-    var pool = (try context.getScheduler().schedule().then(Issue, .{context}).syncWait(.{})).?[0];
-    defer _ = context.getScheduler().schedule().then(RetirePool, .{&pool}).syncWait(.{}) catch unreachable;
+    var pool = try BufferPool.init(t.allocator, context, 6, 2, true);
+    defer pool.deinit();
 
     var sockets: [2]i32 = undefined;
     try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sockets)));
     defer _ = linux.close(sockets[1]);
     const P = @TypeOf(ex.net.preconnection(.{}, ex.net.framing.byteStream(.{})));
-    const Stream = P.Connection.View;
-    var owner: P.Connection = .{};
-    try owner.reserve();
-    owner.install(context, sockets[0], ex.net.framing.byteStream(.{}), t.allocator, null, true);
+    const Stream = P.ConnectionView(C);
+    var owner: P.Connection(C) = .{};
+    try owner.adopt(context, sockets[0], ex.net.framing.byteStream(.{}), t.allocator);
     owner.setReceivePool(&pool);
     var gate = try ex.sync.Semaphore.init(0, 1);
     var entered: ex.RunLoop = .{};
@@ -168,15 +233,15 @@ test "multishot acknowledges a borrowed item off reactor and close waits for ret
                 try t.expectEqualStrings("chunk", self.bytes);
             }
         };
-        const Body = ex.Just(.{}).Then(Work);
+        const Body = ex.Just(.{}).Then(Work, .{});
         pub fn call(self: @This(), frame: Stream.Message) ex.StartsOn(Worker.Scheduler, Body) {
             return ex.startsOn(self.worker, ex.just(.{}).then(Work, .{ frame.payload, self.entered, self.gate }));
         }
     };
-    const sequence = owner.view().messages(.{}).transformEach(ex.upstream().letValue(Handler, .{ .entered = &entered, .gate = &gate, .worker = pool_worker.getScheduler() })).ignoreAllValues();
+    const pipeline = ex.sender(owner.view().messages(.{}), ex.pipe.identity(), ex.sink.push(Handler, .{ .entered = &entered, .gate = &gate, .worker = pool_worker.getScheduler() }));
     var done: Terminal = .{};
-    var op: ex.Connection(@TypeOf(sequence), *Terminal) = undefined;
-    ex.connectInto(&op, sequence, &done);
+    var op: ex.Connection(@TypeOf(pipeline), *Terminal) = undefined;
+    ex.connectInto(&op, pipeline, &done);
     op.start();
     try t.expectEqual(5, linux.write(sockets[1], "chunk", 5));
     entered.run();
@@ -214,10 +279,10 @@ test "closing a listener cancels its waiting accept and restores the output slot
     defer context.deinit();
     const pc = ex.net.preconnection(.{ .local = ex.net.Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .security = .plaintext }, ex.net.framing.byteStream(.{}));
     const P = @TypeOf(pc);
-    var listener: P.Listener = .{};
-    var owner: P.Connection = .{};
-    _ = try pc.listen(context, &listener, .{}).syncWait(.{});
-    const accept = listener.view().accept(&owner);
+    var listener: P.Listener(C) = .{};
+    var owner: P.Connection(C) = .{};
+    _ = try pc.listenInto(context, &listener, .{}).syncWait(.{});
+    const accept = listener.view().acceptInto(&owner);
     var terminal: Terminal = .{};
     var operation: ex.Connection(@TypeOf(accept), *Terminal) = undefined;
     ex.connectInto(&operation, accept, &terminal);
@@ -227,4 +292,68 @@ test "closing a listener cancels its waiting accept and restores the output slot
     terminal.loop.run();
     try t.expect(terminal.stopped);
     try t.expectError(error.ResourceClosed, owner.close().syncWait(.{}));
+}
+
+test "a queued consumer's early success retires the next socket receive" {
+    const context = try ex.IoUring.init(t.allocator, .{ .entries = 8 });
+    defer context.deinit();
+    var sockets: [2]i32 = undefined;
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sockets)));
+    defer _ = linux.close(sockets[1]);
+
+    const format = ex.net.framing.lengthPrefixed(.{ .prefix = .u8_be, .max_message_bytes = 64 });
+    const Owner = @TypeOf(ex.net.preconnection(.{}, format)).Connection(C);
+    const Stream = Owner.View;
+    var owner: Owner = .{};
+    try owner.adopt(context, sockets[0], format, t.allocator);
+    defer _ = owner.close().syncWait(.{}) catch unreachable;
+    var queue = try ex.sync.Channel(Stream.OwnedMessage).init(t.allocator, 1);
+    defer queue.deinit();
+    defer queue.drain();
+
+    var gate = try ex.sync.Semaphore.init(0, 1);
+    var entered: ex.RunLoop = .{};
+    const Pause = struct {
+        entered: *ex.RunLoop,
+        gate: *ex.sync.Semaphore,
+        const Check = struct {
+            item: *Stream.OwnedMessage,
+            pub fn call(self: @This()) !void {
+                try t.expectEqualStrings("A", self.item.frame.payload);
+            }
+        };
+        pub fn call(self: @This(), item: *Stream.OwnedMessage) ex.sync.Semaphore.Acquire.Then(Check, .{}) {
+            self.entered.finish();
+            return self.gate.acquire().then(Check, .{item});
+        }
+    };
+    const Pending = struct {
+        context: *ex.IoUring,
+        pub fn call(self: @This()) usize {
+            return self.context.active_count;
+        }
+    };
+
+    const read = ex.sender(owner.view().messagesOwned(.{}), ex.pipe.identity(), queue.writer());
+    const write = ex.sender(queue.reader(), ex.pipe.take(1), ex.sink.push(Pause, .{ &entered, &gate }));
+    const joined = ex.finishWith(read, write);
+    var done: Terminal = .{};
+    var operation: ex.Connection(@TypeOf(joined), *Terminal) = undefined;
+    ex.connectInto(&operation, joined, &done);
+
+    try t.expectEqual(@as(usize, 2), linux.write(sockets[1], "\x01A", 2));
+    operation.start();
+    entered.run();
+    const pending = try context.getScheduler().schedule().then(Pending, .{context}).syncWait(.{});
+    try gate.release();
+    done.loop.run();
+    if (done.error_result) |err| return err;
+    try t.expect(!done.stopped);
+    try t.expectEqual(1, pending.?[0]);
+    try t.expectEqual(0, (try context.getScheduler().schedule().then(Pending, .{context}).syncWait(.{})).?[0]);
+
+    try t.expectEqual(@as(usize, 2), linux.write(sockets[1], "\x01B", 2));
+    var bytes: [1]u8 = undefined;
+    const msg = (try owner.view().receive(&bytes, .{}).syncWait(.{})).?[0].message;
+    try t.expectEqualStrings("B", msg.payload);
 }

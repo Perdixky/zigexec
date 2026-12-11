@@ -2,7 +2,6 @@
 const Core = @import("core.zig").Core(false);
 const Self = @This();
 
-pub const State = Core.State;
 pub const max_associations = Core.max_associations;
 pub const Association = Core.Association;
 pub const Join = Core.Join;

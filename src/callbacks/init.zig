@@ -1,8 +1,64 @@
-//! Explicit state construction. Positional tuples follow field declaration order;
-//! named initializers use Zig's normal coercion and default-field rules.
+//! Callback resolution and explicit state construction. Plain/generic comptime
+//! functions are automatically wrapped (zero-sized Fn for .{}, Bind for prefix
+//! tuples). Struct callbacks follow positional or named initializer rules.
 const diagnostics = @import("../detail/diagnostics.zig");
+const tuple = @import("../detail/tuple.zig");
+const Fn = @import("function.zig").Fn;
+const bind_mod = @import("bind.zig");
 
-pub fn init(comptime Callback: type, args: anytype) Callback {
+pub fn isFunction(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"fn" => true,
+        .pointer => |p| @typeInfo(p.child) == .@"fn",
+        else => false,
+    };
+}
+
+/// Normalize a callback struct type or comptime function together with its
+/// explicit capture type list (e.g. `.{}` or `.{ T1, T2 }`). Used by
+/// type-level constructors such as `Then`, `LetValue`, `Bulk`, `source.Pull`, and `sink.Push`.
+pub fn Type(comptime callback: anytype, comptime arg_types: anytype) type {
+    if (!tuple.isTuple(@TypeOf(arg_types)))
+        @compileError("zigexec: expected a tuple of capture types such as .{} or .{T}");
+    const arg_fields = @typeInfo(@TypeOf(arg_types)).@"struct".field_types;
+    if (@TypeOf(callback) == type) {
+        if (arg_fields.len != 0)
+            @compileError("zigexec: capture types belong only to function callbacks; struct/sender types require .{}");
+        return callback;
+    }
+    if (isFunction(@TypeOf(callback))) {
+        if (arg_fields.len == 0) return Fn(callback);
+        return bind_mod.Bind(callback, arg_types);
+    }
+    @compileError("zigexec: expected a function or a callback struct type declaring pub fn call(self, ...); got " ++ @typeName(@TypeOf(callback)));
+}
+
+/// Normalize a callback struct type or comptime function together with its
+/// capture arguments. Empty `.{}` on a function yields `Fn(callback)` (matching
+/// `Type(callback)`); a non-empty tuple yields `Bind(callback, ...)`.
+pub fn Resolved(comptime callback: anytype, comptime Args: type) type {
+    if (@TypeOf(callback) == type) return callback;
+    if (isFunction(@TypeOf(callback))) {
+        if (!tuple.isTuple(Args))
+            @compileError("zigexec: function captures must be a tuple literal such as .{} or .{value}");
+        const fields = @typeInfo(Args).@"struct".field_types;
+        if (fields.len == 0) return Fn(callback);
+        return bind_mod.Bind(callback, @typeInfo(tuple.RuntimeTuple(Args)).@"struct".field_types);
+    }
+    @compileError("zigexec: expected a function or a callback struct type declaring pub fn call(self, ...); got " ++ @typeName(@TypeOf(callback)));
+}
+
+pub fn init(comptime callback: anytype, args: anytype) Resolved(callback, @TypeOf(args)) {
+    const Callback = Resolved(callback, @TypeOf(args));
+    if (comptime @TypeOf(callback) != type and isFunction(@TypeOf(callback))) {
+        const fields = @typeInfo(@TypeOf(args)).@"struct".field_types;
+        if (fields.len == 0) return .{};
+        return .{ .prefix = args };
+    }
+    return initStruct(Callback, args);
+}
+
+fn initStruct(comptime Callback: type, args: anytype) Callback {
     comptime diagnostics.requireCallback(Callback, "capture");
     const A = @TypeOf(args);
     if (A == Callback) return args;

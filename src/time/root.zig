@@ -1,6 +1,6 @@
 const std = @import("std");
 const ex = @import("../root.zig");
-const PullSequence = @import("../seq/pull.zig").Pull;
+const FromPull = @import("../pipeline/source.zig").FromPull;
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const core = @import("../execution/protocol.zig");
 const raw = @import("../io/sender.zig");
@@ -39,13 +39,14 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
             return ex.justError(Target.Values, error.TimedOut);
         }
     };
-    const Branches = struct { target: Target, timer: SleepUntil(Context).LetValue(Expired) };
+    const Branches = struct { target: Target, timer: SleepUntil(Context).LetValue(Expired, .{}) };
     const Race = ex.WhenAny(Branches);
     return struct {
         context: Context,
         target: Target,
         limit: Limit,
         pub const Values = Target.Values;
+        pub const one_shot = @import("../detail/completion_traits.zig").isOneShot(Target);
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
@@ -101,6 +102,7 @@ pub fn OptionalDeadline(comptime Context: type, comptime Target: type) type {
         target: Target,
         limit: ?Limit,
         pub const Values = Target.Values;
+        pub const one_shot = @import("../detail/completion_traits.zig").isOneShot(Target);
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
@@ -198,31 +200,66 @@ fn Clock(comptime Context: type) type {
         period: u64,
         deadline: ?Instant = null,
         const Self = @This();
-        const Count = struct {
+        const Step = struct {
             clock: *Self,
-            pub fn call(self: @This()) !?Tick {
-                const clock = self.clock;
-                const scheduled = clock.deadline.?;
-                const missed = (Instant.now().nanoseconds -| scheduled.nanoseconds) / clock.period;
-                const advance = @as(u128, missed) * clock.period + clock.period;
-                const next = @as(u128, scheduled.nanoseconds) + advance;
-                if (next > std.math.maxInt(u64)) return error.TimerOverflow;
-                clock.deadline = .{ .nanoseconds = @intCast(next) };
-                return .{ .scheduled = scheduled, .missed = missed };
+            pub const Values = ex.Values(.{?Tick});
+            pub fn Operation(comptime R: type) type {
+                return struct {
+                    clock: *Self,
+                    receiver: ex.TypedReceiver(Values, R),
+                    child: ex.meta.OperationOf(SleepUntil(Context), *Op) = undefined,
+                    connected: bool = false,
+                    output: Values = undefined,
+                    const Op = @This();
+
+                    pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                        return self.receiver.getEnv();
+                    }
+                    pub fn start(self: *Op) void {
+                        if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
+                        const clock = self.clock;
+                        if (clock.period == 0) return self.receiver.setError(error.InvalidPeriod);
+                        if (clock.deadline == null) clock.deadline = Instant.now().add(clock.period);
+                        core.connectChild(&self.child, sleepUntil(clock.context, clock.deadline.?), self);
+                        self.connected = true;
+                        self.child.start();
+                    }
+                    pub fn cleanup(self: *Op, continuation: anytype) void {
+                        if (self.connected) ex.cleanupOperation(&self.child, continuation) else continuation.run();
+                    }
+                    pub fn setValue(self: *Op, _: *const ex.Values(.{})) void {
+                        const clock = self.clock;
+                        const scheduled = clock.deadline.?;
+                        const missed = (Instant.now().nanoseconds -| scheduled.nanoseconds) / clock.period;
+                        const advance = @as(u128, missed) * clock.period + clock.period;
+                        const next = @as(u128, scheduled.nanoseconds) + advance;
+                        if (next > std.math.maxInt(u64)) return self.receiver.setError(error.TimerOverflow);
+                        clock.deadline = .{ .nanoseconds = @intCast(next) };
+                        self.output = .{.{ .scheduled = scheduled, .missed = missed }};
+                        self.receiver.setValue(&self.output);
+                    }
+                    pub fn setError(self: *Op, err: anyerror) void {
+                        self.receiver.setError(err);
+                    }
+                    pub fn setStopped(self: *Op) void {
+                        self.receiver.setStopped();
+                    }
+                };
+            }
+            pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
+                out.* = .{ .clock = self.clock, .receiver = .init(receiver) };
             }
         };
-        pub fn pull(self: *Self) SleepUntil(Context).Then(Count) {
-            if (self.deadline == null) self.deadline = Instant.now().add(self.period);
-            return sleepUntil(self.context, self.deadline.?).then(Count, .{self});
+        pub fn pull(self: *Self) ex.Sender(Step) {
+            return ex.asSender(Step{ .clock = self });
         }
     };
 }
 
 pub fn Ticks(comptime Context: type) type {
-    return PullSequence(Clock(Context));
+    return FromPull(Clock(Context));
 }
 
-pub fn ticks(context: anytype, period: u64) !Ticks(@TypeOf(context)) {
-    if (period == 0) return error.InvalidPeriod;
+pub fn ticks(context: anytype, period: u64) Ticks(@TypeOf(context)) {
     return .{ .producer = .{ .context = context, .period = period } };
 }

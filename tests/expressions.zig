@@ -22,7 +22,7 @@ test "scoped expression infers the entire graph and captures runtime state" {
     const task = ex.just(20).letValue(body, .{});
     try t.expectEqual(43, (try task.syncWait(.{ .allocator = std.testing.allocator })).?[0]);
     try t.expectEqual(ex.Values(.{i64}), @TypeOf(task).Values);
-    try t.expectEqual(@TypeOf(task), ex.LetValue(ex.Just(.{i64}), @TypeOf(body)));
+    try t.expectEqual(@TypeOf(task), ex.LetValue(ex.Just(.{i64}), @TypeOf(body), .{}));
     // A body can be reused for different upstream types without repeating it.
     try t.expectEqual(13, (try ex.just(@as(u16, 5)).letValue(body, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
 }
@@ -71,23 +71,30 @@ test "capture initialization supports positional named and defaulted fields" {
     try t.expectEqual(44, (try ex.just(40).then(WithDefault, .{ .offset = 4 }).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
 }
 
-test "scoped inputs support empty and multiple completion values and generic callTuple" {
-    const Sum = struct {
-        pub fn callTuple(_: @This(), args: anytype) i64 {
-            var n: i64 = 0;
-            inline for (args) |arg| n += arg;
-            return n;
+test "scoped inputs support empty and multiple completion values" {
+    const Zero = struct {
+        pub fn call(_: @This()) i64 {
+            return 0;
         }
     };
-    const body = ex.upstream().then(Sum, .{});
-    try t.expectEqual(0, (try ex.just(.{}).letValue(body, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
-    try t.expectEqual(42, (try ex.just(.{ 12, 30 }).letValue(body, .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    const Add2 = struct {
+        pub fn call(_: @This(), a: i64, b: i64) i64 {
+            return a + b;
+        }
+    };
+    const Sum3 = struct {
+        pub fn call(_: @This(), a: i64, b: i64, c: i64) i64 {
+            return a + b + c;
+        }
+    };
+    try t.expectEqual(0, (try ex.just(.{}).letValue(ex.upstream().then(Zero, .{}), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    try t.expectEqual(42, (try ex.just(.{ 12, 30 }).letValue(ex.upstream().then(Add2, .{}), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
     const Triple = struct {
         pub fn call(_: @This(), n: i64) ex.Just(.{ i64, i64, i64 }) {
             return ex.just(.{ n, n, n });
         }
     };
-    try t.expectEqual(42, (try ex.just(14).letValue(ex.upstream().letValue(Triple, .{}).then(Sum, .{}), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    try t.expectEqual(42, (try ex.just(14).letValue(ex.upstream().letValue(Triple, .{}).then(Sum3, .{}), .{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
 }
 
 test "scope bypasses its body on error and stopped; factory failures use error channel" {
@@ -275,7 +282,7 @@ test "generic comptime functions specialize without runtime function pointers" {
             return n * 2;
         }
     };
-    const task = ex.just(@as(u16, 21)).letValue(ex.upstream().then(ex.Fn(Generic.twice), .{}), .{});
+    const task = ex.just(@as(u16, 21)).letValue(ex.upstream().then(Generic.twice, .{}), .{});
     try t.expectEqual(u16, ex.meta.ValueOf(@TypeOf(task)));
     try t.expectEqual(42, (try task.syncWait(.{ .allocator = std.testing.allocator })).?[0]);
 }
@@ -284,8 +291,8 @@ test "letValue accepts a concrete sender with its own inputs" {
     const child = ex.just(@as(u16, 7));
     const task = ex.just(.{ 10, true }).letValue(child, .{});
     try t.expectEqual(ex.Values(.{u16}), @TypeOf(task).Values);
-    try t.expectEqual(@TypeOf(task), ex.LetValue(ex.Just(.{ i64, bool }), @TypeOf(child)));
-    try t.expectEqual(@TypeOf(task), ex.Just(.{ i64, bool }).LetValue(@TypeOf(child)));
+    try t.expectEqual(@TypeOf(task), ex.LetValue(ex.Just(.{ i64, bool }), @TypeOf(child), .{}));
+    try t.expectEqual(@TypeOf(task), ex.Just(.{ i64, bool }).LetValue(@TypeOf(child), .{}));
     try t.expectEqual(@TypeOf(task), @TypeOf(ex.letValue(ex.just(.{ 10, true }), child, .{})));
     try t.expectEqual(7, (try task.syncWait(.{ .allocator = t.allocator })).?[0]);
     const body = ex.upstream().letValue(ex.just(40), .{}).then(Add, .{2});

@@ -8,61 +8,117 @@ fn done(sender: anytype) !void {
     try t.expect((try sender.syncWait(.{ .allocator = t.allocator })) != null);
 }
 
-test "preconnection stream publishes into stable owners and frames receive" {
+test "preconnection stream chains listen, initiate, and accept as pure S/R senders" {
     const context = try ex.IoUring.init(t.allocator, .{});
     defer context.deinit();
     const format = net.framing.lengthPrefixed(.{ .max_message_bytes = 64 });
     const listening = net.preconnection(.{ .local = Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .security = .plaintext }, format);
     const P = @TypeOf(listening);
-    var listener: P.Listener = .{};
-    try done(listening.listen(context, &listener, .{}));
+    const ListenerView = P.ListenerView(*ex.IoUring);
+    const ConnView = P.ConnectionView(*ex.IoUring);
+
+    const ClientFlow = struct {
+        pub fn call(_: @This(), client: ConnView) ConnView.Send.LetValue(ConnView.Send, .{}).LetValue(ConnView.ShutdownWrite, .{}) {
+            return client.send("Hello", .{})
+                .letValue(client.send("", .{}), .{})
+                .letValue(client.shutdownWrite(), .{});
+        }
+    };
+    const ServerFlow = struct {
+        buffer: *[16]u8,
+        pub fn call(self: @This(), server: ConnView) ConnView.Receive.LetValue(CheckFirst, .{}) {
+            return server.receive(self.buffer, .{}).letValue(CheckFirst, .{ server, self.buffer });
+        }
+        const CheckFirst = struct {
+            server: ConnView,
+            buffer: *[16]u8,
+            pub fn call(self: @This(), event: ConnView.Received) !ConnView.Receive.LetValue(CheckSecond, .{}) {
+                try t.expectEqualStrings("Hello", event.message.payload);
+                return self.server.receive(self.buffer, .{}).letValue(CheckSecond, .{ self.server, self.buffer });
+            }
+        };
+        const CheckSecond = struct {
+            server: ConnView,
+            buffer: *[16]u8,
+            pub fn call(self: @This(), event: ConnView.Received) !ConnView.Receive.Then(CheckEof, .{}) {
+                try t.expectEqualStrings("", event.message.payload);
+                return self.server.receive(self.buffer, .{}).then(CheckEof, .{});
+            }
+        };
+        const CheckEof = struct {
+            pub fn call(_: @This(), event: ConnView.Received) !void {
+                try t.expectEqual(ConnView.Received.eof, event);
+            }
+        };
+    };
+    const Exchange = struct {
+        context: *ex.IoUring,
+        format: @TypeOf(format),
+        buffer: *[16]u8,
+        pub fn call(self: @This(), listener: ListenerView) !ex.WhenAll(.{
+            P.Initiate(*ex.IoUring).LetValue(ClientFlow, .{}),
+            ListenerView.Accept.LetValue(ServerFlow, .{}),
+        }) {
+            const dial = net.preconnection(.{ .remote = .{ .address = try listener.localEndpoint() }, .security = .plaintext }, self.format);
+            return ex.whenAll(.{
+                dial.initiate(self.context, .{}).letValue(ClientFlow, .{}),
+                listener.accept().letValue(ServerFlow, .{self.buffer}),
+            });
+        }
+    };
+
+    var buffer: [16]u8 = undefined;
+    try done(listening.listen(context, .{}).letValue(Exchange, .{ context, format, &buffer }).retire());
+
+    // Escape hatch: external owners still work and enforce slot exclusivity + buffer-too-small retry.
+    var listener: P.Listener(*ex.IoUring) = .{};
+    try done(listening.listenInto(context, &listener, .{}));
     defer done(listener.close()) catch unreachable;
-    try t.expectError(error.ResourceBusy, done(listening.listen(context, &listener, .{})));
+    try t.expectError(error.ResourceBusy, done(listening.listenInto(context, &listener, .{})));
     const connecting = net.preconnection(.{ .remote = .{ .address = try listener.localEndpoint() }, .security = .plaintext }, format);
-    var client: P.Connection = .{};
-    try done(connecting.initiate(context, &client, .{}));
+    var client: P.Connection(*ex.IoUring) = .{};
+    try done(connecting.initiateInto(context, &client, .{}));
     defer done(client.close()) catch unreachable;
-    var server: P.Connection = .{};
-    try done(listener.view().accept(&server));
+    var server: P.Connection(*ex.IoUring) = .{};
+    try done(listener.view().acceptInto(&server));
     defer done(server.close()) catch unreachable;
     try done(client.view().send("Hello", .{}));
-    try done(client.view().send("", .{}));
     try done(client.view().shutdownWrite());
-    var short: @TypeOf(server.view()).Slot = .{ .storage = &.{} };
-    try t.expectError(error.MessageBufferTooSmall, server.view().receive(&short, .{}).syncWait(.{}));
-    var buffer: [16]u8 = undefined;
-    var slot: @TypeOf(server.view()).Slot = .{ .storage = &buffer };
-    try t.expectEqual(net.ReceiveResult.message, (try server.view().receive(&slot, .{}).syncWait(.{})).?[0]);
-    try t.expectEqualStrings("Hello", slot.message.payload);
-    try t.expectEqual(net.ReceiveResult.message, (try server.view().receive(&slot, .{}).syncWait(.{})).?[0]);
-    try t.expectEqualStrings("", slot.message.payload);
-    try t.expectEqual(net.ReceiveResult.eof, (try server.view().receive(&slot, .{}).syncWait(.{})).?[0]);
+    var empty: [0]u8 = .{};
+    try t.expectError(error.MessageBufferTooSmall, server.view().receive(&empty, .{}).syncWait(.{}));
+    const msg = (try server.view().receive(&buffer, .{}).syncWait(.{})).?[0];
+    try t.expectEqualStrings("Hello", msg.message.payload);
+    try t.expectEqual(ConnView.Received.eof, (try server.view().receive(&buffer, .{}).syncWait(.{})).?[0]);
 }
 
 test "unconnected datagrams distinguish truncation from an empty message" {
     const context = try ex.IoUring.init(t.allocator, .{});
     defer context.deinit();
     const pc = net.preconnection(.{ .local = Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .transport = .datagram, .security = .plaintext }, net.framing.datagram(.{}));
-    var a: @TypeOf(pc).Listener = .{};
-    var b: @TypeOf(pc).Listener = .{};
-    try done(pc.listen(context, &a, .{}));
+    var a: @TypeOf(pc).Listener(*ex.IoUring) = .{};
+    var b: @TypeOf(pc).Listener(*ex.IoUring) = .{};
+    try done(pc.listenInto(context, &a, .{}));
     defer done(a.close()) catch unreachable;
-    try done(pc.listen(context, &b, .{}));
+    try done(pc.listenInto(context, &b, .{}));
     defer done(b.close()) catch unreachable;
     try done(a.view().send("long", .{ .peer = try b.localEndpoint() }));
     try done(a.view().send("", .{ .peer = try b.localEndpoint() }));
     var buffer: [2]u8 = undefined;
-    var slot: @TypeOf(b.view()).Slot = .{ .storage = &buffer };
-    _ = try b.view().receive(&slot, .{}).syncWait(.{});
-    try t.expect(slot.message.context.truncated);
-    try t.expectEqualStrings("lo", slot.message.payload);
-    const peer = slot.message.context.peer.?;
-    _ = try b.view().receive(&slot, .{}).syncWait(.{});
-    try t.expect(!slot.message.context.truncated);
-    try t.expectEqualStrings("", slot.message.payload);
+    const first = (try b.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    try t.expect(first.context.truncated);
+    try t.expectEqualStrings("lo", first.payload);
+    const peer = first.context.peer.?;
+    const second = (try b.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    try t.expect(!second.context.truncated);
+    try t.expectEqualStrings("", second.payload);
     try done(b.view().send("ok", .{ .peer = peer }));
-    _ = try a.view().receive(&slot, .{}).syncWait(.{});
-    try t.expectEqualStrings("ok", slot.message.payload);
+    const reply = (try a.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    try t.expectEqualStrings("ok", reply.payload);
+
+    try done(a.view().send("", .{ .peer = try b.localEndpoint() }));
+    try done(ex.sender(b.view().messages(.{}), ex.pipe.take(1), b.view().messageSink()));
+    const echoed = (try a.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    try t.expectEqualStrings("", echoed.payload);
 }
 
 test "partial frames retain the message id across receive calls" {
@@ -72,82 +128,69 @@ test "partial frames retain the message id across receive calls" {
     const linux = std.os.linux;
     try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
     const framer = net.framing.lengthPrefixed(.{ .max_message_bytes = 4 });
-    const Owner = @TypeOf(net.preconnection(.{}, framer)).Connection;
+    const Owner = @TypeOf(net.preconnection(.{}, framer)).Connection(*ex.IoUring);
     var a: Owner = .{};
     var b: Owner = .{};
-    try a.reserve();
-    try b.reserve();
-    a.install(context, fds[0], framer, t.allocator, null, true);
-    b.install(context, fds[1], framer, t.allocator, null, true);
+    try a.adopt(context, fds[0], framer, t.allocator);
+    try b.adopt(context, fds[1], framer, t.allocator);
     defer done(a.close()) catch unreachable;
     defer done(b.close()) catch unreachable;
     try done(a.view().send("ab", .{ .message_id = 4, .total_bytes = 4, .end_of_message = false }));
     try t.expectError(error.ResourceBusy, done(a.view().send("z", .{})));
     var bytes: [4]u8 = undefined;
-    var slot: Owner.MessageSlot = .{ .storage = &bytes };
-    try t.expectEqual(net.ReceiveResult.fragment, (try b.view().receive(&slot, .{ .partial = true }).syncWait(.{})).?[0]);
-    try t.expectEqualStrings("ab", slot.message.payload);
-    try t.expect(!slot.message.context.end_of_message);
-    const id = slot.message.context.message_id.?;
+    const frag1 = (try b.view().receive(&bytes, .{ .partial = true }).syncWait(.{})).?[0].fragment;
+    try t.expectEqualStrings("ab", frag1.payload);
+    try t.expect(!frag1.context.end_of_message);
+    const id = frag1.context.message_id.?;
     try done(a.view().send("cd", .{ .message_id = 4 }));
-    try t.expectEqual(net.ReceiveResult.fragment, (try b.view().receive(&slot, .{}).syncWait(.{})).?[0]);
-    try t.expectEqualStrings("cd", slot.message.payload);
-    try t.expectEqual(id, slot.message.context.message_id.?);
-    try t.expect(slot.message.context.end_of_message);
+    const frag2 = (try b.view().receive(&bytes, .{}).syncWait(.{})).?[0].fragment;
+    try t.expectEqualStrings("cd", frag2.payload);
+    try t.expectEqual(id, frag2.context.message_id.?);
+    try t.expect(frag2.context.end_of_message);
     try t.expectError(error.MessageTooBig, done(a.view().send("12345", .{})));
     try done(a.view().send("next", .{}));
-    try t.expectEqual(net.ReceiveResult.message, (try b.view().receive(&slot, .{}).syncWait(.{})).?[0]);
-    try t.expectEqualStrings("next", slot.message.payload);
+    const next_msg = (try b.view().receive(&bytes, .{}).syncWait(.{})).?[0].message;
+    try t.expectEqualStrings("next", next_msg.payload);
 }
 
-test "early acknowledgement preserves the suffix across all receive modes" {
+test "early completion preserves the suffix across all receive modes" {
     const linux = std.os.linux;
     const context = try ex.IoUring.init(t.allocator, .{});
     defer context.deinit();
     const framer = net.framing.lengthPrefixed(.{ .prefix = .u8_be, .max_message_bytes = 64 });
-    const Owner = @TypeOf(net.preconnection(.{}, framer)).Connection;
+    const Owner = @TypeOf(net.preconnection(.{}, framer)).Connection(*ex.IoUring);
     const Pool = ex.IoUring.ProvidedBufferPool;
-    const Init = struct {
-        context: *ex.IoUring,
-        multi: bool,
-        pub fn call(self: @This()) !Pool {
-            return Pool.init(t.allocator, self.context, 11, 1, self.multi);
-        }
-    };
-    const Retire = struct {
-        pool: *Pool,
-        pub fn call(self: @This()) void {
-            self.pool.deinit();
-        }
-    };
     const TakeOne = struct {
-        pub fn call(_: @This(), frame: Owner.Frame) !void {
-            try t.expectEqualStrings("ab", frame.payload);
-            return error.TookOne;
+        pub fn call(_: @This(), frame: Owner.Frame) ex.Just(.{}).Then(Check, .{}) {
+            return ex.just(.{}).then(Check, .{frame});
         }
+        const Check = struct {
+            frame: Owner.Frame,
+            pub fn call(self: @This()) !void {
+                try t.expectEqualStrings("ab", self.frame.payload);
+            }
+        };
     };
     for ([_]?bool{ null, false, true }) |multi| {
         var fds: [2]i32 = undefined;
         try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
         defer _ = linux.close(fds[1]);
         var owner: Owner = .{};
-        try owner.reserve();
-        owner.install(context, fds[0], framer, t.allocator, null, true);
-        var pool: ?Pool = if (multi) |enabled| (try context.getScheduler().schedule().then(Init, .{ context, enabled }).syncWait(.{})).?[0] else null;
-        defer if (pool) |*value| done(context.getScheduler().schedule().then(Retire, .{value})) catch unreachable;
+        try owner.adopt(context, fds[0], framer, t.allocator);
+        var pool: ?Pool = if (multi) |enabled| try Pool.init(t.allocator, context, 11, 1, enabled) else null;
+        defer if (pool) |*value| value.deinit();
         defer done(owner.close()) catch unreachable;
         if (pool) |*value| owner.setReceivePool(value);
         const wire = "\x02ab\x00\x03xyz";
         try t.expectEqual(wire.len, linux.write(fds[1], wire, wire.len));
         _ = linux.shutdown(fds[1], linux.SHUT.WR);
-        try t.expectError(error.TookOne, owner.view().messages(.{}).transformEach(ex.upstream().then(TakeOne, .{})).ignoreAllValues().syncWait(.{}));
+        try done(ex.sender(owner.view().messages(.{}), ex.pipe.take(1), ex.sink.push(TakeOne, .{})));
         var bytes: [8]u8 = undefined;
-        var slot: Owner.MessageSlot = .{ .storage = &bytes };
-        try t.expectEqual(net.ReceiveResult.message, (try owner.view().receive(&slot, .{}).syncWait(.{})).?[0]);
-        try t.expectEqualStrings("", slot.message.payload);
-        try t.expectEqual(net.ReceiveResult.message, (try owner.view().receive(&slot, .{}).syncWait(.{})).?[0]);
-        try t.expectEqualStrings("xyz", slot.message.payload);
-        try t.expectEqual(net.ReceiveResult.eof, (try owner.view().receive(&slot, .{}).syncWait(.{})).?[0]);
+        const empty_msg = (try owner.view().receive(&bytes, .{}).syncWait(.{})).?[0].message;
+        try t.expectEqualStrings("", empty_msg.payload);
+        const tail_msg = (try owner.view().receive(&bytes, .{}).syncWait(.{})).?[0].message;
+        try t.expectEqualStrings("xyz", tail_msg.payload);
+        try t.expectEqual(Owner.Received.eof, (try owner.view().receive(&bytes, .{}).syncWait(.{})).?[0]);
     }
 }
 
@@ -159,19 +202,17 @@ test "byte-stream reader and writer share connection state with io.copy" {
     try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
     defer _ = linux.close(fds[1]);
     const format = net.framing.byteStream(.{});
-    const Owner = @TypeOf(net.preconnection(.{}, format)).Connection;
+    const Owner = @TypeOf(net.preconnection(.{}, format)).Connection(*ex.IoUring);
     var connection: Owner = .{};
-    try connection.reserve();
-    connection.install(context, fds[0], format, t.allocator, null, true);
+    try connection.adopt(context, fds[0], format, t.allocator);
     defer done(connection.close()) catch unreachable;
     try t.expectEqual(6, linux.write(fds[1], "abcdef", 6));
     _ = linux.shutdown(fds[1], linux.SHUT.WR);
     const view = connection.view();
     var scratch: [2]u8 = undefined;
     try t.expectEqual(4, (try ex.io.copy(view.reader(), view.writer(), &scratch, .{ .max_bytes = 4 }).syncWait(.{})).?[0]);
-    var slot: Owner.MessageSlot = .{ .storage = &scratch };
-    try t.expectEqual(net.ReceiveResult.fragment, (try view.receive(&slot, .{}).syncWait(.{})).?[0]);
-    try t.expectEqualStrings("ef", slot.message.payload);
+    const tail = (try view.receive(&scratch, .{}).syncWait(.{})).?[0].fragment;
+    try t.expectEqualStrings("ef", tail.payload);
     var echoed: [4]u8 = undefined;
     _ = try ex.io.recvExact(context, fds[1], &echoed).syncWait(.{});
     try t.expectEqualStrings("abcd", &echoed);
@@ -183,31 +224,30 @@ test "Unix datagrams preserve abstract names and reply to independent peers" {
     const linux = std.os.linux;
     const format = net.framing.datagram(.{});
     const P = @TypeOf(net.preconnection(.{}, format));
-    var sockets: [3]P.Listener = @splat(.{});
+    var sockets: [3]P.Listener(*ex.IoUring) = @splat(.{});
     var opened: usize = 0;
     defer for (sockets[0..opened]) |*socket| done(socket.close()) catch unreachable;
     for (&sockets, 0..) |*bound, i| {
         var name: [64]u8 = undefined;
         const endpoint = try Endpoint.unixAbstract(try std.fmt.bufPrint(&name, "zigexec-udp-{d}\x00{d}", .{ linux.getpid(), i }));
         const pc = net.preconnection(.{ .local = endpoint, .transport = .datagram, .security = .plaintext }, format);
-        try done(pc.listen(context, bound, .{}));
+        try done(pc.listenInto(context, bound, .{}));
         opened += 1;
         try t.expectEqualDeep(endpoint.address, try bound.localEndpoint());
     }
     const sink = sockets[0].view();
     var buffer: [2]u8 = undefined;
-    var slot: P.Listener.View.Slot = .{ .storage = &buffer };
     for (sockets[1..]) |*sender| {
         try done(sender.view().send("hi", .{ .peer = try sink.localEndpoint() }));
     }
     for (0..2) |_| {
-        _ = try sink.receive(&slot, .{}).syncWait(.{});
-        try t.expectEqualStrings("hi", slot.message.payload);
-        try done(sink.send("ok", .{ .peer = slot.message.context.peer.? }));
+        const msg = (try sink.receive(&buffer, .{}).syncWait(.{})).?[0].message;
+        try t.expectEqualStrings("hi", msg.payload);
+        try done(sink.send("ok", .{ .peer = msg.context.peer.? }));
     }
     for (sockets[1..]) |*sender| {
-        _ = try sender.view().receive(&slot, .{}).syncWait(.{});
-        try t.expectEqualStrings("ok", slot.message.payload);
+        const msg = (try sender.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+        try t.expectEqualStrings("ok", msg.payload);
     }
 }
 
@@ -216,15 +256,15 @@ test "unsupported security and transport constraints fail without reserving outp
     defer context.deinit();
     const remote = Endpoint.ip4(.{ 127, 0, 0, 1 }, 1);
     const datagram = net.preconnection(.{ .remote = remote, .transport = .datagram }, net.framing.datagram(.{}));
-    var udp: @TypeOf(datagram).Connection = .{};
-    try t.expectError(error.UnsupportedSecurityTransport, done(datagram.initiate(context, &udp, .{})));
+    var udp: @TypeOf(datagram).Connection(*ex.IoUring) = .{};
+    try t.expectError(error.UnsupportedSecurityTransport, done(datagram.initiateInto(context, &udp, .{})));
     try t.expectError(error.ResourceClosed, done(udp.close()));
     const contradictory = net.preconnection(.{ .remote = remote, .security = .plaintext, .reliable = .prohibit }, net.framing.byteStream(.{}));
-    var stream: @TypeOf(contradictory).Connection = .{};
-    try t.expectError(error.ConflictingTransportRequirements, done(contradictory.initiate(context, &stream, .{})));
+    var stream: @TypeOf(contradictory).Connection(*ex.IoUring) = .{};
+    try t.expectError(error.ConflictingTransportRequirements, done(contradictory.initiateInto(context, &stream, .{})));
     if (!net.tls_available) {
         const secure = net.preconnection(.{ .remote = remote }, net.framing.byteStream(.{}));
-        try t.expectError(error.TlsUnavailable, done(secure.initiate(context, &stream, .{})));
+        try t.expectError(error.TlsUnavailable, done(secure.initiateInto(context, &stream, .{})));
     }
     try t.expectError(error.ResourceClosed, done(stream.close()));
 }
@@ -234,29 +274,16 @@ test "complete selected frames need no connection allocations" {
     defer context.deinit();
     const linux = std.os.linux;
     const Pool = ex.IoUring.ProvidedBufferPool;
-    const InitPool = struct {
-        context: *ex.IoUring,
-        pub fn call(self: @This()) !Pool {
-            return Pool.init(t.allocator, self.context, 17, 1, false);
-        }
-    };
-    const RetirePool = struct {
-        pool: *Pool,
-        pub fn call(self: @This()) void {
-            self.pool.deinit();
-        }
-    };
-    var pool = (try context.getScheduler().schedule().then(InitPool, .{context}).syncWait(.{})).?[0];
-    defer done(context.getScheduler().schedule().then(RetirePool, .{&pool})) catch unreachable;
+    var pool = try Pool.init(t.allocator, context, 17, 1, false);
+    defer pool.deinit();
     var fds: [2]i32 = undefined;
     try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
     defer _ = linux.close(fds[1]);
     const format = net.framing.lengthPrefixed(.{ .prefix = .u8_be, .max_message_bytes = 16 });
-    const Owner = @TypeOf(net.preconnection(.{}, format)).Connection;
+    const Owner = @TypeOf(net.preconnection(.{}, format)).Connection(*ex.IoUring);
     var connection: Owner = .{};
     var allocations = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
-    try connection.reserve();
-    connection.install(context, fds[0], format, allocations.allocator(), null, true);
+    try connection.adopt(context, fds[0], format, allocations.allocator());
     defer done(connection.close()) catch unreachable;
     connection.setReceivePool(&pool);
     const wire = "\x02ab\x00\x02cd";
@@ -264,14 +291,21 @@ test "complete selected frames need no connection allocations" {
     _ = linux.shutdown(fds[1], linux.SHUT.WR);
     const Count = struct {
         count: *usize,
-        pub fn call(self: @This(), frame: Owner.Frame) !void {
+        frame: Owner.Frame,
+        pub fn call(self: @This()) !void {
             const expected = [_][]const u8{ "ab", "", "cd" };
-            try t.expectEqualStrings(expected[self.count.*], frame.payload);
+            try t.expectEqualStrings(expected[self.count.*], self.frame.payload);
             self.count.* += 1;
         }
     };
     var count: usize = 0;
-    try done(connection.view().messages(.{}).transformEach(ex.upstream().then(Count, .{&count})).ignoreAllValues());
+    const Record = struct {
+        count: *usize,
+        pub fn call(self: @This(), frame: Owner.Frame) ex.Just(.{}).Then(Count, .{}) {
+            return ex.just(.{}).then(Count, .{ self.count, frame });
+        }
+    };
+    try done(ex.sender(connection.view().messages(.{}), ex.pipe.identity(), ex.sink.push(Record, .{&count})));
     try t.expectEqual(3, count);
     try t.expectEqual(0, allocations.allocations);
     try t.expectEqual(0, pool.borrowed_slots);
@@ -309,21 +343,18 @@ test "a custom framer can encode a typed message and return metadata" {
     };
     var fds: [2]i32 = undefined;
     try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
-    const Owner = @TypeOf(net.preconnection(.{}, Framer{})).Connection;
+    const Owner = @TypeOf(net.preconnection(.{}, Framer{})).Connection(*ex.IoUring);
     var client: Owner = .{};
     var server: Owner = .{};
-    try client.reserve();
-    try server.reserve();
-    client.install(context, fds[0], Framer{}, t.allocator, null, true);
-    server.install(context, fds[1], Framer{}, t.allocator, null, true);
+    try client.adopt(context, fds[0], Framer{}, t.allocator);
+    try server.adopt(context, fds[1], Framer{}, t.allocator);
     defer done(client.close()) catch unreachable;
     defer done(server.close()) catch unreachable;
     try done(client.view().send(.{ .tag = 7, .payload = "ok".* }, .{}));
     var storage: [2]u8 = undefined;
-    var slot: Owner.MessageSlot = .{ .storage = &storage };
-    _ = try server.view().receive(&slot, .{}).syncWait(.{});
-    try t.expectEqual(7, slot.message.metadata);
-    try t.expectEqualStrings("ok", slot.message.payload);
+    const received = (try server.view().receive(&storage, .{}).syncWait(.{})).?[0].message;
+    try t.expectEqual(7, received.metadata);
+    try t.expectEqualStrings("ok", received.payload);
 }
 
 test "IPv6 accepts numeric and named interface zones" {
@@ -334,4 +365,155 @@ test "IPv6 accepts numeric and named interface zones" {
     try t.expectEqualDeep(named, try net.Address.parse(text, 443));
     const encoded = try named.encode();
     try t.expectEqualDeep(named, try net.Address.decode(&encoded));
+}
+
+test "whenAny races resource-owning initiates and missing allocator fails explicitly" {
+    const context = try ex.IoUring.init(t.allocator, .{});
+    defer context.deinit();
+    const format = net.framing.lengthPrefixed(.{ .max_message_bytes = 64 });
+    const listening = net.preconnection(.{ .local = Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .security = .plaintext }, format);
+    const P = @TypeOf(listening);
+    const ListenerView = P.ListenerView(*ex.IoUring);
+    const ConnView = P.ConnectionView(*ex.IoUring);
+
+    // Missing allocator fails explicitly for initiate and resolve.
+    const Probe = struct {
+        pub fn call(_: @This(), _: anytype) void {}
+    };
+    try t.expectError(error.MissingAllocator, listening.resolve(context, .{}).then(Probe, .{}).syncWait(.{}));
+
+    const SendPing = struct {
+        pub fn call(_: @This(), conn: ConnView) ConnView.Send.LetValue(ConnView.ShutdownWrite, .{}) {
+            return conn.send("win", .{}).letValue(conn.shutdownWrite(), .{});
+        }
+    };
+    const RecvPing = struct {
+        buf: *[8]u8,
+        pub fn call(self: @This(), conn: ConnView) ConnView.Receive.Then(Check, .{}) {
+            return conn.receive(self.buf, .{}).then(Check, .{});
+        }
+        const Check = struct {
+            pub fn call(_: @This(), ev: ConnView.Received) !void {
+                try t.expectEqualStrings("win", ev.message.payload);
+            }
+        };
+    };
+    const Race = struct {
+        context: *ex.IoUring,
+        format: @TypeOf(format),
+        buf: *[8]u8,
+        const DelayedInitiate = ex.time.SleepFor(*ex.IoUring).LetValue(P.Initiate(*ex.IoUring), .{});
+        const Branches = struct { fast: P.Initiate(*ex.IoUring), slow: DelayedInitiate };
+        pub fn call(self: @This(), listener: ListenerView) !ex.WhenAll(.{
+            ex.WhenAny(Branches).LetValue(SendPing, .{}),
+            ListenerView.Accept.LetValue(RecvPing, .{}),
+        }) {
+            const addr = try listener.localEndpoint();
+            const good = net.preconnection(.{ .remote = .{ .address = addr }, .security = .plaintext }, self.format);
+            // Race two initiates; WhenAny keeps the winner open for SendPing and cancels/cleans up the loser.
+            return ex.whenAll(.{
+                ex.whenAny(Branches{
+                    .fast = good.initiate(self.context, .{}),
+                    .slow = ex.time.sleepFor(self.context, std.time.ns_per_s).letValue(good.initiate(self.context, .{}), .{}),
+                }).letValue(SendPing, .{}),
+                listener.accept().letValue(RecvPing, .{self.buf}),
+            });
+        }
+    };
+    var buf: [8]u8 = undefined;
+    try done(listening.listen(context, .{}).letValue(Race, .{ context, format, &buf }).retire());
+}
+
+test "acceptPending ticket transfers once, cleans up untaken fds, and pending.open outlives listener" {
+    const linux = std.os.linux;
+    const context = try ex.IoUring.init(t.allocator, .{});
+    defer context.deinit();
+    const format = net.framing.lengthPrefixed(.{ .max_message_bytes = 64 });
+    const listening = net.preconnection(.{ .local = Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .security = .plaintext }, format);
+    const P = @TypeOf(listening);
+    const ListenerView = P.ListenerView(*ex.IoUring);
+    const ConnView = P.ConnectionView(*ex.IoUring);
+
+    // 1. Untaken ticket is closed automatically on cleanup (peer observes EOF).
+    {
+        var listener: P.Listener(*ex.IoUring) = .{};
+        try done(listening.listenInto(context, &listener, .{}));
+        defer done(listener.close()) catch unreachable;
+        const addr = try listener.localEndpoint();
+        const dial = net.preconnection(.{ .remote = .{ .address = addr }, .security = .plaintext }, format);
+        var client: P.Connection(*ex.IoUring) = .{};
+        try done(dial.initiateInto(context, &client, .{}));
+        defer done(client.close()) catch unreachable;
+
+        const Ignore = struct {
+            pub fn call(_: @This(), _: ListenerView.PendingTicket) void {}
+        };
+        try done(listener.view().acceptPending().then(Ignore, .{}));
+        var buf: [8]u8 = undefined;
+        try t.expectEqual(ConnView.Received.eof, (try client.view().receive(&buf, .{}).syncWait(.{})).?[0]);
+    }
+
+    // 2. ticket.take() succeeds once, second take returns ResourceAlreadyTaken;
+    //    taken Pending outlives listener.close() and still opens & exchanges messages.
+    {
+        var listener: P.Listener(*ex.IoUring) = .{};
+        try done(listening.listenInto(context, &listener, .{}));
+        const addr = try listener.localEndpoint();
+        const dial = net.preconnection(.{ .remote = .{ .address = addr }, .security = .plaintext }, format);
+        var client: P.Connection(*ex.IoUring) = .{};
+        try done(dial.initiateInto(context, &client, .{}));
+        defer done(client.close()) catch unreachable;
+
+        const TakeOnce = struct {
+            pub fn call(_: @This(), ticket: ListenerView.PendingTicket) !ListenerView.Pending {
+                const pending = try ticket.take();
+                try t.expectError(error.ResourceAlreadyTaken, ticket.take());
+                return pending;
+            }
+        };
+        var pending = (try listener.view().acceptPending().then(TakeOnce, .{}).syncWait(.{ .allocator = t.allocator })).?[0];
+        errdefer pending.deinit();
+
+        // Close the listener BEFORE opening the pending connection!
+        try done(listener.close());
+
+        try done(client.view().send("after-close", .{}));
+        try done(client.view().shutdownWrite());
+
+        const ReadOne = struct {
+            buf: *[16]u8,
+            pub fn call(self: @This(), conn: ConnView) ConnView.Receive.Then(Check, .{}) {
+                return conn.receive(self.buf, .{}).then(Check, .{});
+            }
+            const Check = struct {
+                pub fn call(_: @This(), ev: ConnView.Received) !void {
+                    try t.expectEqualStrings("after-close", ev.message.payload);
+                }
+            };
+        };
+        var buf: [16]u8 = undefined;
+        try done(pending.open().letValue(ReadOne, .{&buf}).retire());
+    }
+
+    // 3. pending.deinit() closes the fd cleanly when spawn fails before open() starts.
+    {
+        var listener: P.Listener(*ex.IoUring) = .{};
+        try done(listening.listenInto(context, &listener, .{}));
+        defer done(listener.close()) catch unreachable;
+        const addr = try listener.localEndpoint();
+        const dial = net.preconnection(.{ .remote = .{ .address = addr }, .security = .plaintext }, format);
+        var client: P.Connection(*ex.IoUring) = .{};
+        try done(dial.initiateInto(context, &client, .{}));
+        defer done(client.close()) catch unreachable;
+
+        const Take = struct {
+            pub fn call(_: @This(), ticket: ListenerView.PendingTicket) !ListenerView.Pending {
+                return ticket.take();
+            }
+        };
+        var pending = (try listener.view().acceptPending().then(Take, .{}).syncWait(.{ .allocator = t.allocator })).?[0];
+        const raw_fd = pending.fd;
+        pending.deinit();
+        try t.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(raw_fd, linux.F.GETFD, 0)));
+    }
 }

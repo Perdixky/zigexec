@@ -9,6 +9,7 @@ pub fn WithStopToken(comptime S: type) type {
         token: c.StopToken,
         pub const Values = S.Values;
         pub const can_error = traits.canError(S);
+        pub const one_shot = traits.isOneShot(S);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             const outer_stoppable = @FieldType(c.EnvOf(R), "stop_token") != c.NeverStopToken;

@@ -10,6 +10,7 @@
 ## Build with asynchronous I/O
 
 - [TCP, UDP, and Unix sockets](networking.md) — run a bounded echo service, handle streams and datagrams, and resolve hostnames.
+- [Data pipelines](pipelines.md) — compose sources, synchronous transforms, and asynchronous sinks.
 - [Files, directories, and pipes](files.md) — open a file in a scope, transfer bytes, enumerate a directory, or copy from one fd to another.
 - [Timers, channels, and permits](coordination.md) — race an operation against a deadline, consume periodic ticks, and apply backpressure.
 

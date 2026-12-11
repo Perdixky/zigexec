@@ -1,5 +1,4 @@
 pub const CompletionRef = @import("completion.zig").CompletionRef;
-pub const Scope = @import("scope.zig").Scope;
 pub const Env = @import("environment.zig").Env;
 pub const Completion = @import("completion.zig").Completion;
 const stop = @import("../cancellation/stop.zig");
@@ -20,6 +19,7 @@ pub const TypedReceiver = @import("receiver.zig").TypedReceiver;
 pub const OperationOf = @import("receiver.zig").OperationOf;
 pub const connectChild = @import("receiver.zig").connectChild;
 pub const connectInto = @import("connect.zig").connectInto;
+pub const CleanupBox = @import("cleanup.zig").Box;
 pub const cleanupOperation = @import("cleanup.zig").cleanupOperation;
 pub const cleanupOperations = @import("cleanup.zig").cleanupOperations;
 pub const cleanupOperationTuple = @import("cleanup.zig").cleanupOperationTuple;

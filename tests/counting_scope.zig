@@ -170,7 +170,7 @@ test "requestStop does not close and future associated work receives stop" {
     var scope: ex.CountingScope = .{};
     defer scope.deinit();
     try ex.spawn(awaitStop(), scope.getToken(), alloc_env);
-    _ = scope.requestStop();
+    scope.requestStop();
     var association = scope.getToken().tryAssociate();
     try t.expect(association.isEngaged());
     try ex.spawn(awaitStop(), scope.getToken(), alloc_env); // Stops inline.
@@ -393,7 +393,7 @@ test "counting scope survives synchronous cancellation dispatch until join retir
     var join: ex.Connection(@TypeOf(scope.join()), @TypeOf(&capture)) = undefined;
     ex.connectInto(&join, scope.join(), &capture);
     join.start();
-    _ = scope.requestStop();
+    scope.requestStop();
     try t.expect(capture.done);
 }
 
@@ -598,36 +598,23 @@ test "associate and syncWait keep scope join pending until deferred child cleanu
         var scope: ex.SimpleCountingScope = .{};
         defer scope.deinit();
         var gate: DeferredCleanup.DeferredGate = .{};
-        var associated = ex.asSender(DeferredCleanup{ .gate = &gate }).associate(scope.getToken());
-        defer associated.deinit();
-        var join_capture: Capture = .{};
-        var join_op: ex.Connection(@TypeOf(scope.join()), @TypeOf(&join_capture)) = undefined;
-        ex.connectInto(&join_op, scope.join(), &join_capture);
-        join_op.start();
-
-        var op_capture: Capture = .{};
-        const sender = associated.takeSender();
-        var op: ex.Connection(@TypeOf(sender), @TypeOf(&op_capture)) = undefined;
-        ex.connectInto(&op, sender, &op_capture);
-        // Manually test Associated.cleanup directly before op completion removes the retirement.
-        var direct_scope: ex.Scope = .{};
         const DirectReceiver = struct {
-            scope: *ex.Scope,
-            pub fn getEnv(self: @This()) ex.Env {
-                return .{ .scope = self.scope };
+            pub fn getEnv(_: @This()) ex.Env {
+                return .{};
             }
             pub fn setValue(_: @This(), _: *const Empty) void {}
             pub fn setError(_: @This(), _: anyerror) void {}
             pub fn setStopped(_: @This()) void {}
         };
-        var assoc2 = ex.asSender(DeferredCleanup{ .gate = &gate }).associate(scope.getToken());
-        defer assoc2.deinit();
-        const s2 = assoc2.takeSender();
+        const s2 = ex.asSender(DeferredCleanup{ .gate = &gate }).associate(scope.getToken());
+        var join_capture: Capture = .{};
+        var join_op: ex.Connection(@TypeOf(scope.join()), @TypeOf(&join_capture)) = undefined;
+        ex.connectInto(&join_op, scope.join(), &join_capture);
+        join_op.start();
+
         var raw_op: ex.meta.OperationOf(@TypeOf(s2), DirectReceiver) = undefined;
-        s2.connectInto(&raw_op, DirectReceiver{ .scope = &direct_scope });
+        s2.connectInto(&raw_op, DirectReceiver{});
         raw_op.start();
-        // Release the first association so raw_op holds the last association on scope.
-        op.start();
         try t.expect(!join_capture.finished);
 
         const After = struct {
@@ -711,13 +698,12 @@ test "associate and syncWait keep scope join pending until deferred child cleanu
         defer scope.deinit();
         var cleaned = std.atomic.Value(bool).init(false);
         var saw_cleaned = false;
-        var associated = ex.asSender(CleanupTracker{ .cleaned = &cleaned }).startsOn(pool.getScheduler()).associate(scope.getToken());
-        defer associated.deinit();
+        const associated = ex.asSender(CleanupTracker{ .cleaned = &cleaned }).startsOn(pool.getScheduler()).associate(scope.getToken());
         var join_done: JoinDone = .{};
         var join: ex.Connection(@TypeOf(scope.join().then(CheckCleaned, .{ &cleaned, &saw_cleaned })), @TypeOf(&join_done)) = undefined;
         ex.connectInto(&join, scope.join().then(CheckCleaned, .{ &cleaned, &saw_cleaned }), &join_done);
         join.start();
-        _ = try associated.takeSender().syncWait(.{});
+        _ = try associated.syncWait(.{});
         join_done.done.wait();
         try t.expect(saw_cleaned);
     }
@@ -730,12 +716,12 @@ test "associate and syncWait keep scope join pending until deferred child cleanu
         defer inner_scope.deinit();
         var gate: DeferredCleanup.DeferredGate = .{};
         var associated = ex.asSender(DeferredCleanup{ .gate = &gate }).associate(inner_scope.getToken());
-        defer associated.deinit();
+        errdefer associated.deinit();
         var inner_join_capture: Capture = .{};
         var inner_join: ex.Connection(@TypeOf(inner_scope.join()), @TypeOf(&inner_join_capture)) = undefined;
         ex.connectInto(&inner_join, inner_scope.join(), &inner_join_capture);
         inner_join.start();
-        try ex.spawn(associated.takeSender().uponError(NeverError, .{}), outer_scope.getToken(), alloc_env);
+        try ex.spawn(associated, outer_scope.getToken(), alloc_env);
         // Child completed and spawn entered DeferredCleanup.cleanup, which has not resumed yet.
         try t.expect(!inner_join_capture.finished);
         gate.finish();

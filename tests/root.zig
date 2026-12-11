@@ -3,6 +3,7 @@ test {
     _ = @import("trampoline.zig");
     _ = @import("construction.zig");
     _ = @import("associate.zig");
+    _ = @import("spawn_future.zig");
     _ = @import("when_any.zig");
     _ = @import("counting_scope.zig");
     _ = @import("lifetime.zig");
@@ -12,6 +13,7 @@ test {
     _ = @import("type_api.zig");
     _ = @import("io.zig");
     _ = @import("async_io.zig");
+    _ = @import("pipeline.zig");
     _ = @import("stop_callback.zig");
     _ = @import("shared.zig");
     _ = @import("core.zig");

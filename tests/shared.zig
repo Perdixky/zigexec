@@ -17,7 +17,7 @@ test "split is lazy, executes once, and caches for late subscribers" {
     var shared = try ex.just(.{}).then(Count, .{ .count = &calls }).split(testing.allocator);
     defer shared.deinit();
     try testing.expectEqual(0, calls);
-    const result = (try ex.whenAll(.{ shared.sender(), shared.sender().then(ex.Fn(Count.double), .{}) }).syncWait(.{ .allocator = std.testing.allocator })).?;
+    const result = (try ex.whenAll(.{ shared.sender(), shared.sender().then(Count.double, .{}) }).syncWait(.{ .allocator = std.testing.allocator })).?;
     try testing.expectEqual(21, result[0]);
     try testing.expectEqual(42, result[1]);
     try testing.expectEqual(21, (try shared.sender().syncWait(.{ .allocator = std.testing.allocator })).?[0]);

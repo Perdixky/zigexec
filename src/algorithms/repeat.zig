@@ -31,6 +31,11 @@ pub fn setInlineRounds(rounds: usize) void {
 /// that suspends completes later, off the loop's stack. An atomic handshake
 /// hands off the response only after both start and child cleanup have finished.
 pub fn Repeat(comptime S: type, comptime until: bool) type {
+    if (comptime traits.isOneShot(S))
+        @compileError(if (until)
+            "zigexec.repeatUntil: cannot repeat a one-shot resource-owning sender"
+        else
+            "zigexec.repeat: cannot repeat a one-shot resource-owning sender");
     const fields = @typeInfo(S.Values).@"struct".field_types;
     if (until) {
         if (fields.len != 1 or fields[0] != bool)

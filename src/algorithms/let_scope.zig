@@ -16,6 +16,7 @@ pub fn Scope(comptime S: type, comptime Body: type) type {
         body: Body,
         pub const Values = Next.Values;
         pub const can_error = traits.canError(S) or traits.canError(Next);
+        pub const one_shot = traits.isOneShot(S) or traits.isOneShot(Next);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {

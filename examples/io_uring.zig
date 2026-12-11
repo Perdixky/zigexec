@@ -22,7 +22,7 @@ pub fn main() !void {
     defer _ = linux.close(file);
     var buffer: [64]u8 = undefined;
     const work = Io.writeAll(context, file, "hello io_uring", 0)
-        .letValue(ex.upstream().letValue(ReadBack, .{ context, file, &buffer }), .{});
+        .letValue(ReadBack, .{ context, file, &buffer });
     const n = (try work.syncWait(.{ .allocator = std.heap.page_allocator })).?[0];
     std.debug.print("read {d} bytes: {s}\n", .{ n, buffer[0..n] });
 }

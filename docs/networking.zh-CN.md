@@ -7,6 +7,7 @@
 `preconnection` 按值保存端点、传输、安全策略和分帧配置，构造时没有 I/O。用 `Endpoint.host`、`ip4`、`ip6`、`unixPath` 或 `unixAbstract` 描述端点。`Address` 表示解析结果或内核返回的具体地址。需要在连接前查看候选地址时，调用 `pc.resolve(ctx, .{ .worker = &worker })`，在 continuation 中取走候选列表，用完后调用 `deinit()`。
 
 ```zig
+const std = @import("std");
 const ex = @import("zigexec");
 const net = ex.net;
 const format = net.framing.lengthPrefixed(.{ .prefix = .u32_be, .max_message_bytes = 64 * 1024 });
@@ -15,36 +16,79 @@ const pc = net.preconnection(.{
     .security = .plaintext,
 }, format);
 const P = @TypeOf(pc);
-const Stream = P.Connection.View;
+const Listener = P.ListenerView(*ex.IoUring);
+const Stream = P.ConnectionView(*ex.IoUring);
 
-const Reply = struct {
-    stream: Stream,
-    pub fn call(self: @This(), frame: Stream.Message) Stream.Send {
-        return self.stream.send(frame.payload, .{});
-    }
-};
-const Echo = struct {
-    const Writes = Stream.Messages.TransformEach(ex.Upstream.LetValue(Reply));
-    pub fn call(_: @This(), stream: Stream) Writes.IgnoreAllValues {
-        return stream.messages(.{}).transformEach(ex.upstream().letValue(Reply, .{stream})).ignoreAllValues();
-    }
-};
+fn payload(frame: Stream.Message) []const u8 {
+    return frame.payload;
+}
+fn echo(stream: Stream) ex.Pipeline(Stream.Messages, ex.pipe.Map(payload, .{}), Stream.MessageSink)
+    .LetValue(Stream.ShutdownWrite, .{})
+{
+    return ex.sender(stream.messages(.{}), ex.pipe.map(payload, .{}), stream.messageSink())
+        .letValue(stream.shutdownWrite(), .{});
+}
+fn printError(err: anyerror) void {
+    std.debug.print("session error: {s}\n", .{@errorName(err)});
+}
+
+fn spawnOne(sessions: *ex.CountingScope, env: ex.Env, ticket: Listener.PendingTicket) !void {
+    var pending = try ticket.take();
+    errdefer pending.deinit();
+
+    const session = pending.open()
+        .letValue(echo, .{})
+        .uponError(printError, .{});
+
+    try ex.spawn(session, sessions.getToken(), env);
+}
+
+fn closeAndJoin(sessions: *ex.CountingScope) ex.CountingScope.Join {
+    sessions.close();
+    return sessions.join();
+}
+fn swallowJoinStopped() void {}
+fn cancelAndJoinError(sessions: *ex.CountingScope, err: anyerror) ex.CountingScope.Join
+    .UponStopped(swallowJoinStopped, .{})
+    .LetValue(ex.JustError(.{}), .{})
+{
+    sessions.close();
+    sessions.requestStop();
+    return sessions.join().uponStopped(swallowJoinStopped, .{}).letValue(ex.justError(ex.Values(.{}), err), .{});
+}
+fn cancelAndJoinStopped(sessions: *ex.CountingScope) ex.CountingScope.Join
+    .LetValue(ex.JustStopped(.{}), .{})
+{
+    sessions.close();
+    sessions.requestStop();
+    return sessions.join().letValue(ex.justStopped(ex.Values(.{})), .{});
+}
 
 fn run(ctx: *ex.IoUring, env: ex.Env) !void {
-    var listener: P.Listener = .{};
-    _ = (try pc.listen(ctx, &listener, .{}).syncWait(env)) orelse return;
-    defer _ = listener.close().syncWait(env) catch {};
-    _ = try net.serve(listener.view(), .{ .max_connections = 256 }, Echo{}).syncWait(env);
+    var sessions: ex.CountingScope = .{};
+    defer sessions.deinit();
+
+    const accepting = ex.upstream()
+        .letValue(Listener.acceptPending, .{})
+        .then(spawnOne, .{ &sessions, env })
+        .repeat()
+        .letValue(closeAndJoin, .{&sessions})
+        .letError(cancelAndJoinError, .{&sessions})
+        .letStopped(cancelAndJoinStopped, .{&sessions});
+
+    _ = try pc.listen(ctx, .{})
+        .letValue(accepting, .{})
+        .syncWait(env);
 }
 ```
 
-监听端口可以设为 `0`，成功后用 `listener.localEndpoint()` 查询实际地址。`serve` 持有已接纳的会话，结束时等待它们退出，handler 接收借用的连接视图。自行管理会话时，可以调用 `listener.view().accept(&connection)`。
+监听端口可以设为 `0`，在 `.then(...)` 里用 `listener.localEndpoint()` 查询实际地址。`pc.listen(ctx, opts)`、`pc.initiate(ctx, opts)` 和 `listener.accept()` 都是持有内部资源的普通 sender：成功时通过值通道产出借用视图，在所属 operation 清理时自动异步关闭。并发服务端使用 `listener.acceptPending()` 接纳 TCP 连接并交付一次性 `PendingTicket`：在 `then` 里 `ticket.take()` 取走 `Pending` 后立即 `ex.spawn(pending.open()...)`，由子任务完成 TLS 握手与会话收发，避免慢握手阻塞接纳循环；在退出或取消时用 `sessions.close()`、`sessions.requestStop()` 和 `sessions.join()` 停止接纳并等待所有会话退出。需要并发上限时，在 `acceptPending()` 前用 `permits.acquirePermit()` 获取许可票据，在 `then` 里通过 `permit_ticket.take()` 移交并用 `permit.hold().letValue(pending.open(), .{}).letValue(...)` 包住子任务，清理时会自动先关闭连接再归还许可。需要外部长期托管 owner 时，可使用 `listenInto`、`initiateInto`、`acceptInto` 和 `pending.openInto`。
 
-运行 `zig build run-async-echo -- 9000` 可启动[字节回显示例](../examples/async_echo.zig)。`--provided-single` 和 `--multishot` 让同一个服务使用内核提供的缓冲区。
+运行 `zig build run-async-echo -- 9000` 可启动[字节回显示例](../examples/async_echo.zig)。`--provided-single` 和 `--multishot` 让同一个服务使用内核提供的缓冲区。加上 `--queued` 可为每个会话启动独立的读写分支，队列容量为 64 条。
 
 ## 建连和安全配置
 
-配置 `.remote`，再调用 `pc.initiate(ctx, &connection, options)`。可选的 `.local` 用于绑定客户端地址。主机名由系统解析器在指定的 worker 上解析。禁用 TLS 的构建也会链接 libc，以支持主机名解析。对于 IPv6 字面地址，`Address.parse("fe80::1%lo", port)` 支持查询本机接口名。绝对 `options.deadline` 覆盖解析、所有候选和 TLS 握手。若输出 owner 正在建连、正在关闭或已经打开，操作返回 `ResourceBusy`。建连失败后 owner 回到空闲状态。
+配置 `.remote`，再调用 `pc.initiate(ctx, options)`（或外部槽位版 `pc.initiateInto(ctx, &connection, options)`）。可选的 `.local` 用于绑定客户端地址。主机名由系统解析器在指定的 worker 上解析。禁用 TLS 的构建也会链接 libc，以支持主机名解析。对于 IPv6 字面地址，`Address.parse("fe80::1%lo", port)` 支持查询本机接口名。绝对 `options.deadline` 覆盖解析、所有候选和 TLS 握手。连接与域名解析需要从环境获取分配器，未提供时返回 `MissingAllocator`。使用 `*Into` 写入外部 owner 时，若槽位非空闲返回 `ResourceBusy`，失败后恢复空闲。
 
 默认 `.verified` 用 OpenSSL 系统信任库验证原始主机名或 IP。`.tls_client = &config` 指定 `net.TlsClient`，可提供自定义 CA 文件和 ALPN。`.tls_server = &config` 指定 `net.TlsServer`，包含证书链、私钥和可选 ALPN。配置了 ALPN 就要求协商成功。配置指针和其中的字符串要覆盖捕获它的 sender 和使用它的 listener 的生命周期。明文 TCP、UDP 和 Unix socket 显式使用 `.security = .plaintext`。`-Dtls=false` 禁用 OpenSSL，安全请求会返回 `TlsUnavailable`。
 
@@ -58,10 +102,15 @@ owner 必须保持地址稳定，直到 `close()` 完成。关闭会取消并排
 | `framing.byteStream` | 按有界字节片段交付。`view.reader()` 和 `view.writer()` 可以接入 `ex.io.copy`。 |
 | `framing.datagram` | 每次交付一个原生数据报，包括空报文。被截断的报文携带 `context.truncated`，同时从接收队列消费。 |
 
-`view.send(payload, message_context)` 在整条消息提交给本地传输栈后成功。`view.receive(&slot, .{})` 把数据复制到 `slot.storage`，结果区分 `.message`、`.fragment` 和 `.eof`。长度前缀帧遇到 `MessageBufferTooSmall` 时可换大槽重试。`view.messages(.{})` 借出消息，等处理 sender 完成并清理后归还。当一个方向已有操作时，同方向操作返回 `ResourceBusy`，读写可以同时推进。
+`view.send(payload, message_context)` 在整条消息提交给本地传输栈后成功。`view.receive(&buffer, .{})` 把数据复制到调用方提供的 `buffer`，并在值通道返回 `Received` 联合体（`.message`、`.fragment` 或 `.eof`）。长度前缀帧遇到 `MessageBufferTooSmall` 时可换大缓冲重试。`view.messages(.{})` 借出消息，等处理 sender 完成并清理后归还。当一个方向已有操作时，同方向操作返回 `ResourceBusy`，读写可以同时推进。
+
+
+`messages(.{})` 返回 source，`messageSink()` 接收流的待编码 payload。数据报 sink 接收带 peer 的完整 `Message`，可直接用 `ex.pipe.identity()` 接到 listener 的 `messages(.{})`。串行管道会等发送操作清理后再交付下一条。用 `ex.pipe.take(n)` 提前成功结束时，已收到的后缀仍可由同一连接续读。
+
+如需独立推进读写，用 `messagesOwned(.{})` 和会话内的 `ex.sync.channel(Stream.OwnedMessage, .{ .capacity = 64 })`（通过 `.letValue` 消费 `ChannelView`），让读分支写入 `q.writer()`，写分支从 `q.reader()` 读取并映射 `item.frame.payload`。入队成功才会移交拥有权。用 `ex.whenAll(.{ read, write })` 等待读端在 EOF 关闭队列和写端排空。下游可提前成功时，用 `read.finishWith(write)`（或 `ex.finishWith(read, write)`）取消仍在等待的读端。队列在所属 operation 清理时自动排空并释放。拥有型消息复制 payload，metadata 须为独立存储的值。参见[流水线契约](pipelines.zh-CN.md)。
 
 `receive` 和 `messages` 共用解码状态和未消费输入。开启 `partial = true` 后，同一长度前缀帧的各片段共享一个 `context.message_id`，最后一片带 `context.end_of_message`。分片发送需要在每一片提供同一 `message_id`，首片提供 `total_bytes`，末片设置 `end_of_message`。流式发送取消时，如果可能已经写出部分数据，连接会终止传输。
 
-UDP 和 Unix 数据报使用 `.transport = .datagram` 与 `framing.datagram`。未连接 listener 收到消息后从 `slot.message.context.peer` 取对端地址，回复时显式传入 `.peer`。流用 `view.shutdownWrite()` 半关闭写方向，TLS 同时发送 `close_notify`，读方向可以继续。
+UDP 和 Unix 数据报使用 `.transport = .datagram` 与 `framing.datagram`。未连接 listener 收到消息后从 `event.message.context.peer` 取对端地址，回复时显式传入 `.peer`。流用 `view.shutdownWrite()` 半关闭写方向，TLS 同时发送 `close_notify`，读方向可以继续。
 
 自定义流 framer 声明 `Metadata` 和每连接独立的 `Decoder`。`decode` 返回 `framing.Progress(Metadata)`，表示消费的字节和借用的 payload，或继续所需的输入。`eof` 检查未完成状态。定义 `Outgoing` 和 `encodeMessage` 后，`send` 可以接收有类型的完整消息，编码为内联前缀和借用的消息体。

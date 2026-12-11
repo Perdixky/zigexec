@@ -4,21 +4,22 @@ const net = ex.net;
 const t = std.testing;
 const format = net.framing.lengthPrefixed(.{ .max_message_bytes = 64 });
 const P = @TypeOf(net.preconnection(.{}, format));
-const Owner = P.Connection;
+const Owner = P.Connection(*ex.IoUring);
+const Listener = P.Listener(*ex.IoUring);
 
 fn done(sender: anytype) !void {
     try t.expect((try sender.syncWait(.{ .allocator = std.heap.page_allocator })) != null);
 }
 
-fn startAccept(listener: *P.Listener, owner: *Owner, result: *AcceptResult) void {
-    result.status = done(listener.view().accept(owner));
+fn startAccept(listener: *Listener, owner: *Owner, result: *AcceptResult) void {
+    result.status = done(listener.view().acceptInto(owner));
 }
 
 const AcceptResult = struct { status: anyerror!void = {} };
 
 fn handshake(
     context: *ex.IoUring,
-    listener: *P.Listener,
+    listener: *Listener,
     worker: *ex.io.Worker,
     remote: net.Endpoint,
     security: net.Security,
@@ -30,7 +31,7 @@ fn handshake(
     var result: AcceptResult = .{};
     const accepting = try std.Thread.spawn(.{}, startAccept, .{ listener, &server, &result });
     const pc = net.preconnection(.{ .remote = remote, .security = security }, format);
-    const initiated = done(pc.initiate(context, &client, .{ .worker = worker, .deadline = ex.time.Instant.now().add(2 * std.time.ns_per_s) }));
+    const initiated = done(pc.initiateInto(context, &client, .{ .worker = worker, .deadline = ex.time.Instant.now().add(2 * std.time.ns_per_s) }));
     accepting.join();
     defer _ = client.close().syncWait(.{}) catch {};
     defer _ = server.close().syncWait(.{}) catch {};
@@ -46,22 +47,21 @@ fn handshake(
         const linux = std.os.linux;
         try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(client.slot.socket.control.fd, linux.SHUT.WR)));
         var truncated_buffer: [64]u8 = undefined;
-        var truncated_slot: Owner.MessageSlot = .{ .storage = &truncated_buffer };
-        try t.expectEqual(net.ReceiveResult.message, (try server.view().receive(&truncated_slot, .{}).syncWait(.{})).?[0]);
-        try t.expectError(error.TlsTruncated, server.view().receive(&truncated_slot, .{}).syncWait(.{}));
+        const msg = (try server.view().receive(&truncated_buffer, .{}).syncWait(.{})).?[0].message;
+        try t.expectEqualStrings("secure", msg.payload);
+        try t.expectError(error.TlsTruncated, server.view().receive(&truncated_buffer, .{}).syncWait(.{}));
         return;
     }
     try done(client.view().shutdownWrite());
     var buffer: [64]u8 = undefined;
-    var slot: Owner.MessageSlot = .{ .storage = &buffer };
-    try t.expectEqual(net.ReceiveResult.message, (try server.view().receive(&slot, .{}).syncWait(.{})).?[0]);
-    try t.expectEqualStrings("secure", slot.message.payload);
-    try t.expectEqual(net.ReceiveResult.eof, (try server.view().receive(&slot, .{}).syncWait(.{})).?[0]);
+    const msg = (try server.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    try t.expectEqualStrings("secure", msg.payload);
+    try t.expectEqual(Owner.Received.eof, (try server.view().receive(&buffer, .{}).syncWait(.{})).?[0]);
     try done(server.view().send("reply", .{}));
     try done(server.view().shutdownWrite());
-    try t.expectEqual(net.ReceiveResult.message, (try client.view().receive(&slot, .{}).syncWait(.{})).?[0]);
-    try t.expectEqualStrings("reply", slot.message.payload);
-    try t.expectEqual(net.ReceiveResult.eof, (try client.view().receive(&slot, .{}).syncWait(.{})).?[0]);
+    const reply = (try client.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    try t.expectEqualStrings("reply", reply.payload);
+    try t.expectEqual(Owner.Received.eof, (try client.view().receive(&buffer, .{}).syncWait(.{})).?[0]);
 }
 
 fn requestStop(context: *ex.IoUring, stop: *ex.StopSource) void {
@@ -69,13 +69,13 @@ fn requestStop(context: *ex.IoUring, stop: *ex.StopSource) void {
     _ = stop.requestStop();
 }
 
-fn openEphemeralAlpnListener(context: *ex.IoUring, listener: *P.Listener, certificate: [:0]const u8, private_key: [:0]const u8) !void {
+fn openEphemeralAlpnListener(context: *ex.IoUring, listener: *Listener, certificate: [:0]const u8, private_key: [:0]const u8) !void {
     // Construct both TlsServer and the ALPN slice on this stack frame and
     // clobber them before returning to prove SSL_CTX owns its ALPN copy.
     var alpn_buf = "zigexec/1".*;
     var server: net.TlsServer = .{ .certificate = certificate, .private_key = private_key, .alpn = &alpn_buf };
     const listen = net.preconnection(.{ .local = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .security = .{ .tls_server = &server } }, format);
-    try done(listen.listen(context, listener, .{ .handshake_timeout_ns = 500 * std.time.ns_per_ms }));
+    try done(listen.listenInto(context, listener, .{ .handshake_timeout_ns = 500 * std.time.ns_per_ms }));
     @memset(&alpn_buf, 'X');
     server.alpn = null;
 }
@@ -94,9 +94,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var worker = try ex.io.Worker.init(std.heap.page_allocator, 1, 4);
     defer worker.deinit();
     const server: net.TlsServer = .{ .certificate = certificate, .private_key = private_key, .alpn = if (try_default_trust) null else "zigexec/1" };
-    var listener: P.Listener = .{};
+    var listener: Listener = .{};
     const listen = net.preconnection(.{ .local = net.Endpoint.ip4(.{ 0, 0, 0, 0 }, 0), .security = .{ .tls_server = &server } }, format);
-    try done(listen.listen(context, &listener, .{ .handshake_timeout_ns = 500 * std.time.ns_per_ms }));
+    try done(listen.listenInto(context, &listener, .{ .handshake_timeout_ns = 500 * std.time.ns_per_ms }));
     defer done(listener.close()) catch unreachable;
     const bound = try listener.localEndpoint();
     const ip = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, bound.ipv4.port);
@@ -115,7 +115,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try handshake(context, &listener, &worker, wrong_ip, .{ .tls_client = &client }, error.TlsVerification, true);
     try handshake(context, &listener, &worker, ip, .{ .tls_client = &client }, null, false);
     {
-        var ephemeral_listener: P.Listener = .{};
+        var ephemeral_listener: Listener = .{};
         try openEphemeralAlpnListener(context, &ephemeral_listener, certificate, private_key);
         defer done(ephemeral_listener.close()) catch unreachable;
         const ephemeral_ip = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, (try ephemeral_listener.localEndpoint()).ipv4.port);
@@ -125,51 +125,51 @@ pub fn main(init: std.process.Init.Minimal) !void {
     for ([_][:0]const u8{ expired_certificate, wrong_name_certificate }) |invalid_cert| {
         const invalid_server: net.TlsServer = .{ .certificate = invalid_cert, .private_key = private_key, .alpn = "zigexec/1" };
         const setup = net.preconnection(.{ .local = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .security = .{ .tls_server = &invalid_server } }, format);
-        var invalid_listener: P.Listener = .{};
-        try done(setup.listen(context, &invalid_listener, .{}));
+        var invalid_listener: Listener = .{};
+        try done(setup.listenInto(context, &invalid_listener, .{}));
         defer done(invalid_listener.close()) catch unreachable;
         const invalid_remote = try net.Endpoint.host("localhost", (try invalid_listener.localEndpoint()).ipv4.port);
         try handshake(context, &invalid_listener, &worker, invalid_remote, .{ .tls_client = &client }, error.TlsVerification, true);
     }
 
     const raw = net.preconnection(.{ .local = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .security = .plaintext }, format);
-    var idle: P.Listener = .{};
-    try done(raw.listen(context, &idle, .{}));
+    var idle: Listener = .{};
+    try done(raw.listenInto(context, &idle, .{}));
     defer done(idle.close()) catch unreachable;
     const stalled = net.preconnection(.{ .remote = .{ .address = try idle.localEndpoint() }, .security = .{ .tls_client = &client } }, format);
     var slot: Owner = .{};
-    try t.expectError(error.TimedOut, done(stalled.initiate(context, &slot, .{ .deadline = ex.time.Instant.now().add(25 * std.time.ns_per_ms) })));
+    try t.expectError(error.TimedOut, done(stalled.initiateInto(context, &slot, .{ .deadline = ex.time.Instant.now().add(25 * std.time.ns_per_ms) })));
     try t.expectError(error.ResourceClosed, done(slot.close()));
     var stop: ex.StopSource = .{};
     defer stop.deinit();
     const trigger = try std.Thread.spawn(.{}, requestStop, .{ context, &stop });
     defer trigger.join();
-    try t.expectEqual(null, try stalled.initiate(context, &slot, .{}).syncWait(.{ .stop_token = stop.token() }));
+    try t.expectEqual(null, try stalled.initiateInto(context, &slot, .{}).syncWait(.{ .stop_token = stop.token() }));
     try t.expectError(error.ResourceClosed, done(slot.close()));
 
     // Verify interrupted TLS write (WANT_WRITE) terminates the session BEFORE waking a parked reader.
     {
         const stream_format = net.framing.byteStream(.{ .chunk_bytes = 64 * 1024 });
         const SP = @TypeOf(net.preconnection(.{}, stream_format));
-        var s_listener: SP.Listener = .{};
+        var s_listener: SP.Listener(*ex.IoUring) = .{};
         const s_listen = net.preconnection(.{ .local = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .security = .{ .tls_server = &server } }, stream_format);
-        try done(s_listen.listen(context, &s_listener, .{ .handshake_timeout_ns = 2 * std.time.ns_per_s }));
+        try done(s_listen.listenInto(context, &s_listener, .{ .handshake_timeout_ns = 2 * std.time.ns_per_s }));
         defer done(s_listener.close()) catch unreachable;
         const s_remote = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, (try s_listener.localEndpoint()).ipv4.port);
-        var s_client: SP.Connection = .{};
-        var s_server: SP.Connection = .{};
+        var s_client: SP.Connection(*ex.IoUring) = .{};
+        var s_server: SP.Connection(*ex.IoUring) = .{};
         const AcceptStream = struct {
-            listener: *SP.Listener,
-            conn: *SP.Connection,
+            listener: *SP.Listener(*ex.IoUring),
+            conn: *SP.Connection(*ex.IoUring),
             status: anyerror!void = {},
             fn run(self: *@This()) void {
-                self.status = done(self.listener.view().accept(self.conn));
+                self.status = done(self.listener.view().acceptInto(self.conn));
             }
         };
         var acc: AcceptStream = .{ .listener = &s_listener, .conn = &s_server };
         const t_acc = try std.Thread.spawn(.{}, AcceptStream.run, .{&acc});
         const s_dial = net.preconnection(.{ .remote = s_remote, .security = .{ .tls_client = &client } }, stream_format);
-        try done(s_dial.initiate(context, &s_client, .{ .deadline = ex.time.Instant.now().add(2 * std.time.ns_per_s) }));
+        try done(s_dial.initiateInto(context, &s_client, .{ .deadline = ex.time.Instant.now().add(2 * std.time.ns_per_s) }));
         t_acc.join();
         try acc.status;
         defer _ = s_client.close().syncWait(.{}) catch {};
@@ -184,7 +184,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         var write_stop: ex.StopSource = .{};
         defer write_stop.deinit();
         const WriteRunner = struct {
-            view: SP.Connection.View,
+            view: SP.ConnectionView(*ex.IoUring),
             data: []const u8,
             token: ex.StopToken,
             stopped: bool = false,
@@ -198,12 +198,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
             }
         };
         const ReadRunner = struct {
-            view: SP.Connection.View,
+            view: SP.ConnectionView(*ex.IoUring),
             err: ?anyerror = null,
             fn run(self: *@This()) void {
                 var rbuf: [64]u8 = undefined;
-                var rslot: SP.Connection.MessageSlot = .{ .storage = &rbuf };
-                _ = self.view.receive(&rslot, .{}).syncWait(.{}) catch |e| {
+                _ = self.view.receive(&rbuf, .{}).syncWait(.{}) catch |e| {
                     self.err = e;
                     return;
                 };
@@ -220,5 +219,149 @@ pub fn main(init: std.process.Init.Minimal) !void {
         t_rd.join();
         try t.expect(wr.stopped);
         try t.expectEqual(error.ConnectionTerminated, rd.err.?);
+    }
+
+    // Acceptance scenario:
+    // Client A connects TCP and stalls before TLS handshake; Client B connects,
+    // completes TLS handshake, and receives echo; stopping the server cancels and
+    // retires both A and B so syncWait returns cleanly.
+    {
+        const EchoServer = struct {
+            context: *ex.IoUring,
+            server_cfg: *const net.TlsServer,
+            stop: *ex.StopSource,
+            port: std.atomic.Value(u16) = .init(0),
+            ready: ex.RunLoop = .{},
+            a_started: ex.RunLoop = .{},
+            session_starts: std.atomic.Value(usize) = .init(0),
+            session_retired: std.atomic.Value(usize) = .init(0),
+            failure: ?anyerror = null,
+            stopped: bool = false,
+
+            const Self = @This();
+            const ListenerView = P.ListenerView(*ex.IoUring);
+            const ConnView = P.ConnectionView(*ex.IoUring);
+
+            fn payload(frame: ConnView.Message) []const u8 {
+                return frame.payload;
+            }
+            fn echo(conn: ConnView) ex.Pipeline(ConnView.Messages, ex.pipe.Map(payload, .{}), ConnView.MessageSink)
+                .LetValue(ConnView.ShutdownWrite, .{}) {
+                return ex.sender(conn.messages(.{}), ex.pipe.map(payload, .{}), conn.messageSink())
+                    .letValue(conn.shutdownWrite(), .{});
+            }
+            fn printError(err: anyerror) void {
+                std.debug.print("session error: {s}\n", .{@errorName(err)});
+            }
+            fn markRetired(counter: *std.atomic.Value(usize)) void {
+                _ = counter.fetchAdd(1, .release);
+            }
+            fn spawnOne(self: *Self, sessions: *ex.CountingScope, env: ex.Env, ticket: ListenerView.PendingTicket) !void {
+                var pending = try ticket.take();
+                errdefer pending.deinit();
+
+                const idx = self.session_starts.fetchAdd(1, .acq_rel);
+                if (idx == 0) self.a_started.finish();
+
+                const session = pending.open()
+                    .letValue(echo, .{})
+                    .retire()
+                    .uponError(printError, .{})
+                    .then(markRetired, .{&self.session_retired})
+                    .uponStopped(markRetired, .{&self.session_retired});
+
+                try ex.spawn(session, sessions.getToken(), env);
+            }
+            fn announce(self: *Self, l: ListenerView) !ListenerView {
+                const addr = try l.localEndpoint();
+                self.port.store(addr.ipv4.port, .release);
+                self.ready.finish();
+                return l;
+            }
+            fn swallowJoinStopped() void {}
+            fn closeAndJoin(sessions: *ex.CountingScope) ex.CountingScope.Join {
+                sessions.close();
+                return sessions.join();
+            }
+            fn cancelAndJoinError(sessions: *ex.CountingScope, err: anyerror) ex.CountingScope.Join
+                .UponStopped(swallowJoinStopped, .{})
+                .LetValue(ex.JustError(.{}), .{}) {
+                sessions.close();
+                sessions.requestStop();
+                return sessions.join()
+                    .uponStopped(swallowJoinStopped, .{})
+                    .letValue(ex.justError(ex.Values(.{}), err), .{});
+            }
+            fn cancelAndJoinStopped(sessions: *ex.CountingScope) ex.CountingScope.Join
+                .LetValue(ex.JustStopped(.{}), .{}) {
+                sessions.close();
+                sessions.requestStop();
+                return sessions.join().letValue(ex.justStopped(ex.Values(.{})), .{});
+            }
+            fn threadMain(self: *Self) void {
+                var sessions: ex.CountingScope = .{};
+                defer sessions.deinit();
+                const env: ex.Env = .{ .allocator = std.heap.page_allocator, .stop_token = self.stop.token() };
+                const pc = net.preconnection(.{
+                    .local = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, 0),
+                    .security = .{ .tls_server = self.server_cfg },
+                }, format);
+                const accepting = ex.upstream()
+                    .letValue(ListenerView.acceptPending, .{})
+                    .then(spawnOne, .{ self, &sessions, env })
+                    .repeat()
+                    .letValue(closeAndJoin, .{&sessions})
+                    .letError(cancelAndJoinError, .{&sessions})
+                    .letStopped(cancelAndJoinStopped, .{&sessions});
+                const result = pc.listen(self.context, .{ .handshake_timeout_ns = 30 * std.time.ns_per_s })
+                    .then(announce, .{self})
+                    .letValue(accepting, .{})
+                    .syncWait(env) catch |err| {
+                    self.failure = err;
+                    self.ready.finish();
+                    return;
+                };
+                self.stopped = result == null;
+            }
+        };
+
+        const tls_cfg: net.TlsServer = .{ .certificate = certificate, .private_key = private_key };
+        var server_stop: ex.StopSource = .{};
+        defer server_stop.deinit();
+        var srv: EchoServer = .{ .context = context, .server_cfg = &tls_cfg, .stop = &server_stop };
+        const srv_thread = try std.Thread.spawn(.{}, EchoServer.threadMain, .{&srv});
+        srv.ready.run();
+        if (srv.failure) |err| return err;
+        const port = srv.port.load(.acquire);
+        const addr = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, port).address;
+
+        // Client A: raw TCP connect, stalls indefinitely without sending TLS ClientHello.
+        const linux = std.os.linux;
+        const a_raw = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(a_raw));
+        const a_fd: i32 = @intCast(a_raw);
+        defer _ = linux.close(a_fd);
+        var a_addr = try addr.encode();
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(a_fd, a_addr.ptr(), a_addr.len)));
+        srv.a_started.run();
+
+        // Client B: connects with TLS while A is stalled, exchanges echo, and stays open.
+        const b_tls: net.TlsClient = .{ .ca_file = ca };
+        const b_pc = net.preconnection(.{ .remote = .{ .address = addr }, .security = .{ .tls_client = &b_tls } }, format);
+        var client_b: Owner = .{};
+        try done(b_pc.initiateInto(context, &client_b, .{ .deadline = ex.time.Instant.now().add(2 * std.time.ns_per_s) }));
+        defer _ = client_b.close().syncWait(.{}) catch {};
+        try done(client_b.view().send("hello-b", .{}));
+        var reply_buf: [32]u8 = undefined;
+        const reply = (try client_b.view().receive(&reply_buf, .{}).syncWait(.{})).?[0].message;
+        try t.expectEqualStrings("hello-b", reply.payload);
+
+        // Stop the server while A is still stalled in TLS handshake and B is still connected.
+        _ = server_stop.requestStop();
+        srv_thread.join();
+        if (srv.failure) |err| return err;
+        try t.expect(srv.stopped);
+        try t.expectEqual(@as(usize, 2), srv.session_starts.load(.acquire));
+        try t.expectEqual(@as(usize, 2), srv.session_retired.load(.acquire));
     }
 }

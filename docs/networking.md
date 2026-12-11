@@ -7,6 +7,7 @@
 A preconnection stores the endpoints, transport, security policy, and message format by value. Creating it performs no I/O. `Endpoint` can carry a hostname and numeric port, a concrete `Address`, or a Unix name. Use `Endpoint.host`, `ip4`, `ip6`, `unixPath`, or `unixAbstract` to build it. Resolve with `pc.resolve(ctx, .{ .worker = &worker })` when you need to inspect candidates before dialing. Take the candidate list in a continuation and call `deinit` on the owned list.
 
 ```zig
+const std = @import("std");
 const ex = @import("zigexec");
 const net = ex.net;
 const format = net.framing.lengthPrefixed(.{ .prefix = .u32_be, .max_message_bytes = 64 * 1024 });
@@ -15,36 +16,79 @@ const pc = net.preconnection(.{
     .security = .plaintext,
 }, format);
 const P = @TypeOf(pc);
-const Stream = P.Connection.View;
+const Listener = P.ListenerView(*ex.IoUring);
+const Stream = P.ConnectionView(*ex.IoUring);
 
-const Reply = struct {
-    stream: Stream,
-    pub fn call(self: @This(), frame: Stream.Message) Stream.Send {
-        return self.stream.send(frame.payload, .{});
-    }
-};
-const Echo = struct {
-    const Writes = Stream.Messages.TransformEach(ex.Upstream.LetValue(Reply));
-    pub fn call(_: @This(), stream: Stream) Writes.IgnoreAllValues {
-        return stream.messages(.{}).transformEach(ex.upstream().letValue(Reply, .{stream})).ignoreAllValues();
-    }
-};
+fn payload(frame: Stream.Message) []const u8 {
+    return frame.payload;
+}
+fn echo(stream: Stream) ex.Pipeline(Stream.Messages, ex.pipe.Map(payload, .{}), Stream.MessageSink)
+    .LetValue(Stream.ShutdownWrite, .{})
+{
+    return ex.sender(stream.messages(.{}), ex.pipe.map(payload, .{}), stream.messageSink())
+        .letValue(stream.shutdownWrite(), .{});
+}
+fn printError(err: anyerror) void {
+    std.debug.print("session error: {s}\n", .{@errorName(err)});
+}
+
+fn spawnOne(sessions: *ex.CountingScope, env: ex.Env, ticket: Listener.PendingTicket) !void {
+    var pending = try ticket.take();
+    errdefer pending.deinit();
+
+    const session = pending.open()
+        .letValue(echo, .{})
+        .uponError(printError, .{});
+
+    try ex.spawn(session, sessions.getToken(), env);
+}
+
+fn closeAndJoin(sessions: *ex.CountingScope) ex.CountingScope.Join {
+    sessions.close();
+    return sessions.join();
+}
+fn swallowJoinStopped() void {}
+fn cancelAndJoinError(sessions: *ex.CountingScope, err: anyerror) ex.CountingScope.Join
+    .UponStopped(swallowJoinStopped, .{})
+    .LetValue(ex.JustError(.{}), .{})
+{
+    sessions.close();
+    sessions.requestStop();
+    return sessions.join().uponStopped(swallowJoinStopped, .{}).letValue(ex.justError(ex.Values(.{}), err), .{});
+}
+fn cancelAndJoinStopped(sessions: *ex.CountingScope) ex.CountingScope.Join
+    .LetValue(ex.JustStopped(.{}), .{})
+{
+    sessions.close();
+    sessions.requestStop();
+    return sessions.join().letValue(ex.justStopped(ex.Values(.{})), .{});
+}
 
 fn run(ctx: *ex.IoUring, env: ex.Env) !void {
-    var listener: P.Listener = .{};
-    _ = (try pc.listen(ctx, &listener, .{}).syncWait(env)) orelse return;
-    defer _ = listener.close().syncWait(env) catch {};
-    _ = try net.serve(listener.view(), .{ .max_connections = 256 }, Echo{}).syncWait(env);
+    var sessions: ex.CountingScope = .{};
+    defer sessions.deinit();
+
+    const accepting = ex.upstream()
+        .letValue(Listener.acceptPending, .{})
+        .then(spawnOne, .{ &sessions, env })
+        .repeat()
+        .letValue(closeAndJoin, .{&sessions})
+        .letError(cancelAndJoinError, .{&sessions})
+        .letStopped(cancelAndJoinStopped, .{&sessions});
+
+    _ = try pc.listen(ctx, .{})
+        .letValue(accepting, .{})
+        .syncWait(env);
 }
 ```
 
-Set the port to `0` to let the OS choose one. After `listen` succeeds, read it from `listener.localEndpoint()`. The `serve` sender owns admitted sessions and joins them on completion. The handler receives a borrowed connection view. `listener.view().accept(&connection)` is available when you manage session owners yourself.
+Set the port to `0` to let the OS choose one and read it from `listener.localEndpoint()` in a `.then(...)` stage. `pc.listen(ctx, opts)`, `pc.initiate(ctx, opts)`, and `listener.accept()` are resource-owning senders: they deliver a borrowed view on the value channel and asynchronously close the resource during operation cleanup. For concurrent servers, use `listener.acceptPending()` to accept a TCP connection and hand off a one-shot `PendingTicket`: call `ticket.take()` in `then` and immediately `ex.spawn(pending.open()...)` so TLS handshakes and session I/O run inside spawned tasks without stalling the accept loop. Close admission with `sessions.close()`, request stop on failure or cancellation with `sessions.requestStop()`, and wait for all spawned sessions with `sessions.join()`. To bound concurrency, acquire a scoped permit with `permits.acquirePermit()` before `acceptPending()`, transfer it with `permit_ticket.take()` in `then`, and wrap the spawned session in `permit.hold().letValue(pending.open(), .{}).letValue(...)` so the socket closes before the permit is released automatically on cleanup. Use `listenInto`, `initiateInto`, `acceptInto`, and `pending.openInto` when explicitly managing external owners.
 
-Run the byte-stream [echo example](../examples/async_echo.zig) with `zig build run-async-echo -- 9000`. `--provided-single` and `--multishot` use provided buffers with the same message and echo code.
+Run the byte-stream [echo example](../examples/async_echo.zig) with `zig build run-async-echo -- 9000`. `--provided-single` and `--multishot` use provided buffers with the same echo code. Pass `--queued` for independent read and write branches with a 64-item queue per session.
 
 ## Connect and select security
 
-Create a preconnection with `.remote` set and run `pc.initiate(ctx, &connection, options)`. `.local` optionally binds the outgoing endpoint. Hostname lookups use the system resolver on the supplied worker. The build links libc for hostname resolution even with TLS disabled. For IPv6 literals, `Address.parse("fe80::1%lo", port)` resolves the interface name locally. Use an absolute `options.deadline` to bound resolution, each candidate attempt, and the handshake. `ResourceBusy` means an acquisition or close already owns the output slot, or the slot already holds an open resource. A failed acquisition leaves the slot empty.
+Create a preconnection with `.remote` set and run `pc.initiate(ctx, options)` (or `pc.initiateInto(ctx, &connection, options)` for an external owner). `.local` optionally binds the outgoing endpoint. Hostname lookups use the system resolver on the supplied worker. The build links libc for hostname resolution even with TLS disabled. For IPv6 literals, `Address.parse("fe80::1%lo", port)` resolves the interface name locally. Use an absolute `options.deadline` to bound resolution, each candidate attempt, and the handshake. Connections and resolution require an allocator in the receiver environment (`MissingAllocator` otherwise). For `*Into` variants, `ResourceBusy` means the external owner slot is not vacant, and a failed acquisition leaves it empty.
 
 The default `.verified` client validates the original hostname or IP with OpenSSL and the system trust store. `.tls_client = &config` selects a `net.TlsClient` with a custom CA file or ALPN. `.tls_server = &config` selects a `net.TlsServer` with a certificate chain, private key, and optional ALPN. Keep these configurations and their borrowed strings alive for the senders that capture them and for any listener using them. A configured ALPN protocol is required in the negotiated session. Plaintext TCP, UDP, and Unix sockets use `.security = .plaintext`. TLS requires reliable IP streams and the OpenSSL provider. `-Dtls=false` disables the provider and secure requests report `TlsUnavailable`.
 
@@ -58,10 +102,15 @@ Each owner stays at one address until its close sender finishes. Close cancels a
 | `framing.byteStream` | Bounded fragments of an unframed stream. `view.reader()` and `view.writer()` also support `ex.io.copy`. |
 | `framing.datagram` | One native datagram per message, including empty packets. A truncated packet carries `context.truncated` and is consumed. |
 
-`view.send(payload, message_context)` completes after the whole message is submitted to the local transport. `view.receive(&slot, .{})` copies into `slot.storage` and reports `.message`, `.fragment`, or `.eof`. With length-prefixed framing, `MessageBufferTooSmall` keeps the frame pending so you can retry with a larger slot. `view.messages(.{})` borrows a message until its processing sender and cleanup complete. One receive or subscription and one write can be active on the same connection. A second operation in either direction reports `ResourceBusy`.
+`view.send(payload, message_context)` completes after the whole message is submitted to the local transport. `view.receive(&buffer, .{})` copies into `buffer` and yields a `Received` union (`.message`, `.fragment`, or `.eof`) on the value channel. With length-prefixed framing, `MessageBufferTooSmall` keeps the frame pending so you can retry with a larger buffer. `view.messages(.{})` borrows a message until its processing sender and cleanup complete. One receive or message source and one write can be active on the same connection. A second operation in either direction reports `ResourceBusy`.
+
+
+`messages(.{})` returns a source and `messageSink()` accepts outgoing stream payloads. For datagrams, the sink accepts a complete `Message` with its peer metadata. Use `ex.pipe.identity()` to connect a datagram listener's messages directly to its sink. Serial delivery waits for send cleanup before handing out another message. After early success with `ex.pipe.take(n)`, the same connection can read any pending suffix.
+
+For independent read and write progress, use `messagesOwned(.{})` and a session-local `ex.sync.channel(Stream.OwnedMessage, .{ .capacity = 64 })` chained with `.letValue(...)`. Feed `q.writer()` on the read branch and map `item.frame.payload` from `q.reader()` on the write branch. Ownership transfers on successful enqueue. Use `ex.whenAll(.{ read, write })` to wait for EOF to close the queue and for the writer to drain it. Use `read.finishWith(write)` (or `ex.finishWith(read, write)`) when the consumer can finish early and the reader must be canceled. The channel is automatically drained and destroyed during cleanup. Owned messages copy the payload and require independently stored metadata. See the [pipeline contracts](pipelines.md).
 
 `receive` and `messages` share decoder state and pending input. `partial = true` allows partial frames with a stable `context.message_id` and `context.end_of_message` on the last fragment. To send a length-prefixed frame in parts, provide the same `message_id` for each send, `total_bytes` on the first part, and `end_of_message` on the last. A canceled stream write that may already have emitted bytes terminates the transport.
 
-Use `.transport = .datagram` with `framing.datagram` for UDP or Unix datagrams. A bound listener's receive sets `slot.message.context.peer`. Pass this address in `.peer` when replying. For streams, `view.shutdownWrite()` half-closes the write direction and sends TLS `close_notify` when secure. Reads can continue until the peer closes.
+Use `.transport = .datagram` with `framing.datagram` for UDP or Unix datagrams. A bound listener's receive returns `event.message.context.peer`. Pass this address in `.peer` when replying. For streams, `view.shutdownWrite()` half-closes the write direction and sends TLS `close_notify` when secure. Reads can continue until the peer closes.
 
 A custom stream framer declares `Metadata` and a connection-local `Decoder`. Its `decode` returns `framing.Progress(Metadata)` with a consumed count and borrowed payload, or the input needed to proceed. `eof` checks pending state. An optional `Outgoing` type with `encodeMessage` lets `send` accept typed messages and encode an inline prefix plus a borrowed body. Those encoders accept complete messages.
