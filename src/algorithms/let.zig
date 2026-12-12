@@ -32,15 +32,16 @@ pub fn Let(comptime S: type, comptime F: type, comptime channel: Channel) type {
                 callback: F,
                 receiver: c.TypedReceiver(V, R),
                 child: c.OperationOf(S, *Op) = undefined,
-                next: c.OperationOf(Next, c.TypedReceiver(V, R)) = undefined,
+                next: c.ConnectedChild(Next, c.TypedReceiver(V, R)) = .{},
+                cleanup_pair: c.PairCleanup(
+                    c.ConnectedChild(Next, c.TypedReceiver(V, R)),
+                    c.OperationOf(S, *Op),
+                ) = .{},
                 started: StartGuard = .{},
-                next_connected: bool = false,
                 const Op = @This();
+                pub const needs_cleanup = @TypeOf(@as(Op, undefined).cleanup_pair).needs_cleanup;
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    if (self.next_connected)
-                        c.cleanupOperations(.{ &self.next, &self.child }, continuation)
-                    else
-                        c.cleanupOperation(&self.child, continuation);
+                    self.cleanup_pair.run(self, "cleanup_pair", "next", "child", continuation);
                 }
                 pub fn start(self: *Op) void {
                     self.started.begin();
@@ -55,8 +56,7 @@ pub fn Let(comptime S: type, comptime F: type, comptime channel: Channel) type {
                         result catch |err| return self.receiver.setError(err)
                     else
                         result;
-                    c.connectChild(&self.next, sender, self.receiver);
-                    self.next_connected = true;
+                    self.next.connect(sender, self.receiver);
                     self.next.start();
                 }
                 pub fn setValue(self: *Op, values: *const S.Values) void {

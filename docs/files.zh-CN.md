@@ -45,7 +45,7 @@ pub fn main() !void {
 
 ## 以目录为基准操作
 
-用 `fs.openDir(ctx, parent, path)` 打开目录并在 `.letValue(...)` 中借用 `DirView`，再调用 `statAt`、`renameAt` 或 `unlinkAt`。枚举时用 `ex.sender(dir.entries(.{ .worker = &worker, .scratch = &scratch }), ex.pipe.identity(), ex.sink.push(Visit, args))`。每个条目的名称借用枚举缓冲区，直到本次交付完成并清理。参见[目录测试](../tests/async_io.zig)。
+用 `fs.openDir(ctx, parent, path)` 打开目录并在 `.letValue(...)` 中借用 `DirView`，再调用 `statAt`、`renameAt` 或 `unlinkAt`。枚举时用 `ex.pipeline(dir.entries(.{ .worker = &worker, .scratch = &scratch }), ex.pipe.identity(), ex.sink.push(Visit, args))`。每个条目的名称借用枚举缓冲区，直到本次交付完成并清理。参见[目录测试](../tests/async_io.zig)。
 
 需要在作用域结束后继续持有文件时，使用 `fs.openFile`。在后续操作中将交接槽取到 `fs.File(C)` owner。在 `openDir` 下游独立打开的文件可以取到外部，目录视图仍由操作清理自动关闭。参见 [I/O 资源交接](lifetimes.zh-CN.md)。
 

@@ -31,7 +31,7 @@ The deadline wrapper waits for both sides to retire. A target blocked in a syste
 
 ## Periodic ticks
 
-`time.ticks(ctx, period_ns)` creates a `time.Ticks(Context)` source. Use `ex.sender(ticks, ex.pipe.identity(), ex.sink.push(Handle, args))` to process each tick, or `ex.pipe.take(n)` to stop after n ticks. Each item includes the scheduled instant and the number of missed periods. A slow handler resumes on the same fixed timeline.
+`time.ticks(ctx, period_ns)` creates a `time.Ticks(Context)` source. Use `ex.pipeline(ticks, ex.pipe.identity(), ex.sink.push(Handle, args))` to process each tick, or `ex.pipe.take(n)` to stop after n ticks. Each item includes the scheduled instant and the number of missed periods. A slow handler resumes on the same fixed timeline.
 
 ## Bound a queue or a shared resource
 

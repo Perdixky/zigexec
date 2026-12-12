@@ -25,7 +25,7 @@ fn payload(frame: Stream.Message) []const u8 {
 fn echo(stream: Stream) ex.Pipeline(Stream.Messages, ex.pipe.Map(payload, .{}), Stream.MessageSink)
     .LetValue(Stream.ShutdownWrite, .{})
 {
-    return ex.sender(stream.messages(.{}), ex.pipe.map(payload, .{}), stream.messageSink())
+    return ex.pipeline(stream.messages(.{}), ex.pipe.map(payload, .{}), stream.messageSink())
         .letValue(stream.shutdownWrite(), .{});
 }
 fn printError(err: anyerror) void {
@@ -84,7 +84,11 @@ fn run(ctx: *ex.IoUring, env: ex.Env) !void {
 
 监听端口可以设为 `0`，在 `.then(...)` 里用 `listener.localEndpoint()` 查询实际地址。`pc.listen(ctx, opts)`、`pc.initiate(ctx, opts)` 和 `listener.accept()` 都是持有内部资源的普通 sender：成功时通过值通道产出借用视图，在所属 operation 清理时自动异步关闭。并发服务端使用 `listener.acceptPending()` 接纳 TCP 连接并交付一次性 `PendingTicket`：在 `then` 里 `ticket.take()` 取走 `Pending` 后立即 `ex.spawn(pending.open()...)`，由子任务完成 TLS 握手与会话收发，避免慢握手阻塞接纳循环；在退出或取消时用 `sessions.close()`、`sessions.requestStop()` 和 `sessions.join()` 停止接纳并等待所有会话退出。需要并发上限时，在 `acceptPending()` 前用 `permits.acquirePermit()` 获取许可票据，在 `then` 里通过 `permit_ticket.take()` 移交并用 `permit.hold().letValue(pending.open(), .{}).letValue(...)` 包住子任务，清理时会自动先关闭连接再归还许可。需要外部长期托管 owner 时，可使用 `listenInto`、`initiateInto`、`acceptInto` 和 `pending.openInto`。
 
-运行 `zig build run-async-echo -- 9000` 可启动[字节回显示例](../examples/async_echo.zig)。`--provided-single` 和 `--multishot` 让同一个服务使用内核提供的缓冲区。加上 `--queued` 可为每个会话启动独立的读写分支，队列容量为 64 条。
+运行 `zig build run-async-echo -- 9000` 可启动[字节回显示例](../examples/async_echo.zig)。`--provided-single` 和 `--multishot` 让同一个服务使用内核提供的缓冲区。加上 `--queued` 可为每个会话启动独立的读写分支，默认可以排队 64 条消息。`--pooled` 开启排队并复用消息缓冲区。`--queue-capacity N` 设置队列容量。
+
+`view.messagesOwned(.{})` 为每条消息分配独立存储。`view.messagesOwnedWithPool(.{}, &pool)` 通过 `ex.net.BufferPool` 复用存储，仍会复制负载。缓冲池和分配器应保持有效，直到所有队列排空且所有借出的缓冲区都已归还。缓存按 64 B 至 64 KiB 的二次幂分档，超大消息直接向分配器申请。`max_per_class` 限制每档空闲块数量，`max_cached_bytes` 限制所有空闲块的容量之和。使用中的内存和分配器额外开销另计。
+
+连接的 `preferReceivePool` 是对 io_uring 接收缓冲池的可选提示，TLS 会回退到普通读取。这个内核接收池与上面的消息存储池相互独立。`setReceivePool` 是兼容别名。调用 `Connection.adopt` 时若帧配置无效，描述符仍由调用者持有。
 
 ## 建连和安全配置
 

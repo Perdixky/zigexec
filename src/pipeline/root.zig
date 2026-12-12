@@ -60,6 +60,7 @@ fn Pipeline(comptime Source: type, comptime Pipe: type, comptime Sink: type) typ
                 transform: Pipe,
                 state: State.Data,
                 child: core.OperationOf(Feed, R) = undefined,
+                pub const needs_cleanup = core.needsCleanup(core.OperationOf(Feed, R));
 
                 pub fn start(self: *@This()) void {
                     self.state.cursor = self.transform.init(AdaptedSource.Item);
@@ -129,6 +130,7 @@ fn Consumer(comptime Cursor: type, comptime Sink: type) type {
                         input: if (finishing) void else Input,
                         receiver: core.TypedReceiver(Values, R),
                         result: core.Completion(Values) = undefined,
+                        write_result: core.Completion(Empty) = undefined,
                         active: union {
                             write: core.OperationOf(Write, WriteReceiver),
                             finish: if (finishing) core.OperationOf(FinishSink, FinishReceiver) else void,
@@ -191,19 +193,16 @@ fn Consumer(comptime Cursor: type, comptime Sink: type) type {
                                 self.retire(.stopped);
                             }
                             fn retire(self: @This(), result: core.Completion(Empty)) void {
-                                core.cleanupOperation(&self.op.active.write, Retired{ .op = self.op, .result = result });
+                                self.op.write_result = result;
+                                core.cleanupOperation(&self.op.active.write, core.CleanupContinuation.init(self.op, onWriteRetired));
                             }
-                            const Retired = struct {
-                                op: *Op,
-                                result: core.Completion(Empty),
-                                pub fn run(self: @This()) void {
-                                    switch (self.result) {
-                                        .value => (Trampoline{}).submit(&self.op.task),
-                                        .err => |err| self.op.receiver.setError(err),
-                                        .stopped => self.op.receiver.setStopped(),
-                                    }
+                            fn onWriteRetired(op: *Op) void {
+                                switch (op.write_result) {
+                                    .value => (Trampoline{}).submit(&op.task),
+                                    .err => |err| op.receiver.setError(err),
+                                    .stopped => op.receiver.setStopped(),
                                 }
-                            };
+                            }
                         };
                         const FinishReceiver = struct {
                             op: *Op,
@@ -220,16 +219,12 @@ fn Consumer(comptime Cursor: type, comptime Sink: type) type {
                                 self.retire(.stopped);
                             }
                             fn retire(self: @This(), result: core.Completion(Values)) void {
-                                core.cleanupOperation(&self.op.active.finish, Retired{ .op = self.op, .result = result });
+                                self.op.result = result;
+                                core.cleanupOperation(&self.op.active.finish, core.CleanupContinuation.init(self.op, onFinishRetired));
                             }
-                            const Retired = struct {
-                                op: *Op,
-                                result: core.Completion(Values),
-                                pub fn run(self: @This()) void {
-                                    self.op.result = self.result;
-                                    self.op.receiver.complete(&self.op.result);
-                                }
-                            };
+                            fn onFinishRetired(op: *Op) void {
+                                op.receiver.complete(&op.result);
+                            }
                         };
                     };
                 }

@@ -2,10 +2,13 @@
 //! stop before it starts. An executing job retains its inputs until it returns.
 const std = @import("std");
 const blocking = @import("../detail/blocking.zig");
-const ex = @import("../root.zig");
+const core = @import("../execution/protocol.zig");
+const fluent = @import("../execution/sender.zig");
+const ScheduleTask = @import("../detail/task.zig").Task;
+const ThreadPool = @import("../schedulers/thread_pool.zig").ThreadPool;
 
 const Worker = @This();
-pool: *ex.ThreadPool,
+pool: *ThreadPool,
 allocator: std.mem.Allocator,
 capacity: usize,
 active: std.atomic.Value(usize) = .init(0),
@@ -13,7 +16,7 @@ active: std.atomic.Value(usize) = .init(0),
 /// The allocator must support calls from the submitting and worker threads.
 pub fn init(allocator: std.mem.Allocator, threads: usize, capacity: usize) !Worker {
     if (capacity == 0) return error.InvalidWorkerCapacity;
-    return .{ .pool = try ex.ThreadPool.init(allocator, threads), .allocator = allocator, .capacity = capacity };
+    return .{ .pool = try ThreadPool.init(allocator, threads), .allocator = allocator, .capacity = capacity };
 }
 
 /// Call after retiring all operations that use this worker.
@@ -21,7 +24,7 @@ pub fn deinit(self: *Worker) void {
     self.pool.deinit();
 }
 
-fn submit(self: *Worker, task: *ex.ScheduleTask) !void {
+fn submit(self: *Worker, task: *ScheduleTask) !void {
     var active = self.active.load(.monotonic);
     while (active < self.capacity) {
         active = self.active.cmpxchgWeak(active, active + 1, .acq_rel, .monotonic) orelse {
@@ -49,8 +52,8 @@ fn JobImpl(comptime Spec: type) type {
         pub fn Operation(comptime R: type) type {
             return struct {
                 sender: Self,
-                receiver: ex.TypedReceiver(Values, R),
-                task: ex.ScheduleTask = .{ .run = execute },
+                receiver: core.TypedReceiver(Values, R),
+                task: ScheduleTask = .{ .run = execute },
                 output: Values = undefined,
                 const Op = @This();
 
@@ -60,7 +63,7 @@ fn JobImpl(comptime Spec: type) type {
                         worker.submit(&self.task) catch |err| return self.receiver.setError(err);
                     } else self.run();
                 }
-                fn execute(task: *ex.ScheduleTask) void {
+                fn execute(task: *ScheduleTask) void {
                     const self: *Op = @fieldParentPtr("task", task);
                     self.run();
                 }
@@ -87,22 +90,22 @@ fn JobImpl(comptime Spec: type) type {
 }
 
 pub fn Job(comptime Spec: type) type {
-    return ex.Sender(JobImpl(Spec));
+    return fluent.Sender(JobImpl(Spec));
 }
 
 pub fn job(worker: ?*Worker, spec: anytype) Job(@TypeOf(spec)) {
-    return ex.asSender(JobImpl(@TypeOf(spec)){ .worker = worker, .spec = spec });
+    return fluent.asSender(JobImpl(@TypeOf(spec)){ .worker = worker, .spec = spec });
 }
 
 /// Separates a blocking job's lifetime from the receiver. Spec and the allocator
 /// it uses must remain valid until Worker.deinit. The result is discarded when
 /// cancellation has already claimed the receiver.
 pub fn DetachedJob(comptime Spec: type) type {
-    return ex.Sender(Detached(Spec));
+    return fluent.Sender(Detached(Spec));
 }
 
 pub fn detachedJob(worker: *Worker, spec: anytype) DetachedJob(@TypeOf(spec)) {
-    return ex.asSender(Detached(@TypeOf(spec)){ .worker = worker, .spec = spec });
+    return fluent.asSender(Detached(@TypeOf(spec)){ .worker = worker, .spec = spec });
 }
 
 fn Detached(comptime Spec: type) type {
@@ -115,9 +118,9 @@ fn Detached(comptime Spec: type) type {
         pub fn Operation(comptime R: type) type {
             return struct {
                 sender: Self,
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: core.TypedReceiver(Values, R),
                 const Op = @This();
-                const Completion = ex.Completion(Values);
+                const Completion = core.Completion(Values);
 
                 pub fn start(self: *Op) void {
                     const token = self.receiver.getEnv().toDynamic().stop_token;
@@ -134,11 +137,11 @@ fn Detached(comptime Spec: type) type {
 
                 const State = struct {
                     sender: Self,
-                    receiver: ex.TypedReceiver(Values, R),
+                    receiver: core.TypedReceiver(Values, R),
                     refs: std.atomic.Value(u8) = .init(2),
                     mutex: blocking.Mutex = .{},
-                    stop: ex.StopCallback = .{},
-                    task: ex.ScheduleTask = .{ .run = execute },
+                    stop: core.StopCallback = .{},
+                    task: ScheduleTask = .{ .run = execute },
                     ready: bool = false,
                     claimed: bool = false,
                     pending: ?Completion = null,
@@ -147,7 +150,7 @@ fn Detached(comptime Spec: type) type {
                         const state: *State = @ptrCast(@alignCast(ctx));
                         state.publish(.stopped, false);
                     }
-                    fn execute(task: *ex.ScheduleTask) void {
+                    fn execute(task: *ScheduleTask) void {
                         const state: *State = @fieldParentPtr("task", task);
                         state.mutex.lock();
                         const stopped = state.claimed or (state.pending != null and state.pending.? == .stopped);
@@ -193,11 +196,14 @@ fn Detached(comptime Spec: type) type {
 }
 
 test "detached blocking job publishes cancellation before retiring its result" {
+    const RunLoop = @import("../schedulers/run_loop.zig").RunLoop;
+    const Semaphore = @import("../sync/root.zig").Semaphore;
+    const Connection = @import("../execution/connect.zig").Connection;
     const Spec = struct {
-        entered: *ex.RunLoop,
-        gate: *ex.sync.Semaphore,
-        discarded: *ex.RunLoop,
-        pub const Values = ex.Values(.{u8});
+        entered: *RunLoop,
+        gate: *Semaphore,
+        discarded: *RunLoop,
+        pub const Values = @Tuple(&.{u8});
         pub fn run(self: @This()) !Values {
             self.entered.finish();
             _ = try self.gate.acquire().syncWait(.{});
@@ -209,9 +215,9 @@ test "detached blocking job publishes cancellation before retiring its result" {
         }
     };
     const Receiver = struct {
-        token: ex.StopToken,
+        token: core.StopToken,
         stopped: *bool,
-        pub fn getEnv(self: @This()) ex.Env {
+        pub fn getEnv(self: @This()) core.Env {
             return .{ .stop_token = self.token };
         }
         pub fn setValue(_: @This(), _: *const Spec.Values) void {
@@ -226,16 +232,16 @@ test "detached blocking job publishes cancellation before retiring its result" {
     };
     var worker = try Worker.init(std.testing.allocator, 1, 1);
     defer worker.deinit();
-    var stop: ex.StopSource = .{};
+    var stop: core.StopSource = .{};
     defer stop.deinit();
-    var entered: ex.RunLoop = .{};
-    var discarded: ex.RunLoop = .{};
-    var gate = try ex.sync.Semaphore.init(0, 1);
+    var entered: RunLoop = .{};
+    var discarded: RunLoop = .{};
+    var gate = try Semaphore.init(0, 1);
     var stopped = false;
     {
         const pending_job = detachedJob(&worker, Spec{ .entered = &entered, .gate = &gate, .discarded = &discarded });
-        var operation: ex.Connection(@TypeOf(pending_job), Receiver) = undefined;
-        ex.connectInto(&operation, pending_job, Receiver{ .token = stop.token(), .stopped = &stopped });
+        var operation: Connection(@TypeOf(pending_job), Receiver) = undefined;
+        core.connectInto(&operation, pending_job, Receiver{ .token = stop.token(), .stopped = &stopped });
         operation.start();
         entered.run();
         _ = stop.requestStop();
@@ -247,7 +253,7 @@ test "detached blocking job publishes cancellation before retiring its result" {
 
 test "detached jobs allocate state through the worker allocator" {
     const Spec = struct {
-        pub const Values = ex.Values(.{});
+        pub const Values = @Tuple(&.{});
         pub fn run(_: @This()) !Values {
             unreachable;
         }

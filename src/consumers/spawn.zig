@@ -1,8 +1,9 @@
 const std = @import("std");
-const ex = @import("../root.zig");
+const c = @import("../execution/protocol.zig");
+const Connection = @import("../execution/connect.zig").Connection;
 const traits = @import("../detail/completion_traits.zig");
 const diagnostics = @import("../detail/diagnostics.zig");
-const Empty = ex.Values(.{});
+const Empty = @Tuple(&.{});
 
 /// Eager, independently owned work. Explicit Env supplies allocation; scope
 /// token supplies association/cancellation. Failure means sender never started.
@@ -21,7 +22,7 @@ pub fn spawn(sender: anytype, token: anytype, env: anytype) !void {
         allocator: std.mem.Allocator,
         env: E,
         association: Association,
-        operation: ex.Connection(S, *@This()) = undefined,
+        operation: Connection(S, *@This()) = undefined,
         pub fn getEnv(self: *@This()) E {
             return self.env;
         }
@@ -35,7 +36,7 @@ pub fn spawn(sender: anytype, token: anytype, env: anytype) !void {
             std.debug.panic("zigexec.spawn: sender violated can_error=false: {s}", .{@errorName(err)});
         }
         fn completeOwnership(self: *@This()) void {
-            ex.cleanupOperation(&self.operation, Retire{ .node = self });
+            c.cleanupOperation(&self.operation, Retire{ .node = self });
         }
         const Self = @This();
         const Retire = struct {
@@ -55,6 +56,6 @@ pub fn spawn(sender: anytype, token: anytype, env: anytype) !void {
     const allocator = try normalized.getAllocator();
     const node = try allocator.create(Node);
     node.* = .{ .allocator = allocator, .env = normalized, .association = association.take() };
-    ex.connectInto(&node.operation, wrapped, node);
+    c.connectInto(&node.operation, wrapped, node);
     node.operation.start(); // May reclaim node inline.
 }

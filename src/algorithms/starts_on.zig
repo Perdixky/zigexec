@@ -25,8 +25,13 @@ pub fn StartsOn(comptime Scheduler: type, comptime S: type) type {
                 receiver: protocol.TypedReceiver(Values, R),
                 scheduled: protocol.OperationOf(Scheduled, *Op) = undefined,
                 child: protocol.OperationOf(S, if (has_submit) ChildReceiver else protocol.TypedReceiver(Values, R)) = undefined,
+                cleanup_pair: protocol.PairCleanup(
+                    protocol.OperationOf(S, if (has_submit) ChildReceiver else protocol.TypedReceiver(Values, R)),
+                    protocol.OperationOf(Scheduled, *Op),
+                ) = .{},
                 started: StartGuard = .{},
                 const Op = @This();
+                pub const needs_cleanup = @TypeOf(@as(Op, undefined).cleanup_pair).needs_cleanup;
                 const ChildReceiver = struct {
                     op: *Op,
                     pub fn getEnv(self: @This()) protocol.EnvOf(R) {
@@ -45,7 +50,7 @@ pub fn StartsOn(comptime Scheduler: type, comptime S: type) type {
                     }
                 };
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    protocol.cleanupOperations(.{ &self.child, &self.scheduled }, continuation);
+                    self.cleanup_pair.run(self, "cleanup_pair", "child", "scheduled", continuation);
                 }
                 pub fn start(self: *Op) void {
                     self.started.begin();

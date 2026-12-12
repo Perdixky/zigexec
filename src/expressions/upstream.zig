@@ -1,4 +1,5 @@
-const ex = @import("../root.zig");
+const core = @import("../execution/protocol.zig");
+const fluent = @import("../execution/sender.zig");
 const Expression = @import("chain.zig").Expression;
 
 pub const Upstream = Expression(Input);
@@ -10,15 +11,16 @@ pub fn upstream() Upstream {
 }
 
 const Input = struct {
-    pub const Applied = ex.Sender;
+    pub const needs_discard = false;
+    pub const Applied = fluent.Sender;
     pub fn apply(_: @This(), sender: anytype) Applied(@TypeOf(sender)) {
-        return ex.asSender(sender);
+        return fluent.asSender(sender);
     }
     pub fn Bound(comptime Values: type) type {
-        return ex.Sender(Borrowed(Values));
+        return fluent.Sender(Borrowed(Values));
     }
     pub fn bindInput(_: @This(), input: anytype) Bound(@typeInfo(@TypeOf(input)).pointer.child) {
-        return ex.asSender(Borrowed(@typeInfo(@TypeOf(input)).pointer.child){ .input = input });
+        return fluent.asSender(Borrowed(@typeInfo(@TypeOf(input)).pointer.child){ .input = input });
     }
 };
 
@@ -28,11 +30,22 @@ fn Borrowed(comptime V: type) type {
         input: *const V,
         pub const Values = V;
         pub const can_error = false;
+        pub const one_shot = @import("../execution/value_traits.zig").containsOwned(V);
         pub fn Operation(comptime R: type) type {
             return struct {
                 input: *const V,
-                receiver: ex.TypedReceiver(V, R),
+                receiver: core.TypedReceiver(V, R),
+                pending: if (one_shot) bool else void = if (one_shot) true else {},
+                pub const needs_cleanup = one_shot;
+                pub fn cleanup(self: *@This(), after: anytype) void {
+                    if (one_shot and self.pending) {
+                        self.pending = false;
+                        core.discardOwned(self.input);
+                    }
+                    after.run();
+                }
                 pub fn start(self: *@This()) void {
+                    if (one_shot) self.pending = false;
                     self.receiver.setValue(self.input);
                 }
             };

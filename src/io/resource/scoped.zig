@@ -103,7 +103,7 @@ pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type
                 owner: Owner(View, Context) = .{},
                 acquire: core.OperationOf(Acquire, *Op) = undefined,
                 close_op: core.OperationOf(Owner(View, Context).Close, CloseReceiver) = undefined,
-                close_after: core.CleanupBox(128) = undefined,
+                close_after: core.CleanupContinuation = .noop,
                 opened: bool = false,
                 receiver: core.TypedReceiver(Values, R),
                 output: Values = undefined,
@@ -118,7 +118,7 @@ pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type
                 pub fn cleanup(self: *Op, continuation: anytype) void {
                     if (self.opened) {
                         self.opened = false;
-                        self.close_after = .init(continuation);
+                        self.close_after = core.CleanupContinuation.fromValue(continuation);
                         core.connectChild(&self.close_op, self.owner.close(), CloseReceiver{ .op = self });
                         self.close_op.start();
                         return;

@@ -20,6 +20,7 @@ pub fn Bulk(comptime S: type, comptime F: type) type {
                 child: c.OperationOf(S, *Op) = undefined,
                 started: StartGuard = .{},
                 const Op = @This();
+                pub const needs_cleanup = c.needsCleanup(c.OperationOf(S, *Op));
                 pub fn cleanup(self: *Op, continuation: anytype) void {
                     c.cleanupOperation(&self.child, continuation);
                 }
@@ -32,10 +33,16 @@ pub fn Bulk(comptime S: type, comptime F: type) type {
                 }
                 pub fn setValue(self: *Op, values: *const Values) void {
                     for (0..self.count) |i| {
-                        if (self.receiver.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
+                        if (self.receiver.getEnv().stop_token.stopRequested()) {
+                            c.discardOwned(values);
+                            return self.receiver.setStopped();
+                        }
                         const result = c.invokeStored(&self.callback, .{i} ++ values.*);
                         if (comptime @typeInfo(@TypeOf(result)) == .error_union) {
-                            result catch |err| return self.receiver.setError(err);
+                            result catch |err| {
+                                c.discardOwned(values);
+                                return self.receiver.setError(err);
+                            };
                         }
                     }
                     self.receiver.setValue(values);

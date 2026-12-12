@@ -15,11 +15,16 @@ pub fn ContinuesOn(comptime S: type, comptime Scheduler: type) type {
                 receiver: c.TypedReceiver(Values, R),
                 child: c.OperationOf(S, *Op) = undefined,
                 transfer: c.OperationOf(ScheduledSender, TransferReceiver) = undefined,
+                cleanup_pair: c.PairCleanup(
+                    c.OperationOf(ScheduledSender, TransferReceiver),
+                    c.OperationOf(S, *Op),
+                ) = .{},
                 result: c.CompletionRef(Values) = undefined,
                 started: StartGuard = .{},
                 const Op = @This();
+                pub const needs_cleanup = @TypeOf(@as(Op, undefined).cleanup_pair).needs_cleanup;
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    c.cleanupOperations(.{ &self.transfer, &self.child }, continuation);
+                    self.cleanup_pair.run(self, "cleanup_pair", "transfer", "child", continuation);
                 }
                 const TransferReceiver = struct {
                     op: *Op,
@@ -30,9 +35,11 @@ pub fn ContinuesOn(comptime S: type, comptime Scheduler: type) type {
                         self.op.receiver.completeRef(self.op.result);
                     }
                     pub fn setError(self: @This(), e: anyerror) void {
+                        self.op.result.discardValue();
                         self.op.receiver.setError(e);
                     }
                     pub fn setStopped(self: @This()) void {
+                        self.op.result.discardValue();
                         self.op.receiver.setStopped();
                     }
                 };

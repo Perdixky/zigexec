@@ -6,6 +6,8 @@
 
 | 测量 | 内容 |
 |---|---|
+| [2026-12-12 消息缓冲池](results/2026-12-12-owned-pipeline.md) | 串行、逐条分配和池化排队在突发请求与慢读者下的吞吐、延迟和存储开销 |
+| [2026-12-10 消息流水线](results/2026-12-10-sender-pipeline.md) | 单个在途请求下的串行与排队回显 |
 | [2026-12-07 作用域 I/O](results/2026-12-07-scoped-io.md) | 所有权、取消开销与 TCP echo 对照 |
 | [2026-12-06 异步 I/O](results/2026-12-06-async-io.md) | 原始与高层 echo 示例的单次接收、multishot 和 CQ 512 对照 |
 | [2026-12-06 接收序列](results/2026-12-06-recv-sequence.md) | CQ 容量、`F_MORE` 和每次回显的提交量 |
@@ -49,13 +51,13 @@ python3 benchmarks/run.py --libraries baseline,zigexec --server-arg=--tcp-nodela
 
 [网络 API 切换验收数据](results/2026-12-07-network-api.md)包含旧手写服务、旧结构化服务、新消息服务及 TLS 的对照。
 
-## 串行与排队回显
-
-[2026-12-10 实测结果](results/2026-12-10-sender-pipeline.md)
+## 串行、排队和池化回显
 
 ```sh
 python3 benchmarks/build.py --zigexec-only
-python3 benchmarks/run.py --pipeline-compare --framed --scenarios 4096:32 --output benchmarks/results/pipeline-echo.json
+python3 benchmarks/run.py --pipeline-compare --framed --scenarios 4096:32 --inflight 16 --output /tmp/pipeline-echo.json
 ```
 
-`--pipeline-compare` 使用同一可执行文件交错测量串行借用与显式排队模式，报告吞吐、累计分配次数、服务端分配器的存活字节峰值，以及单个会话队列的条数峰值。分配指标覆盖启动、预热、测量和退出，包含用于读取进程统计的一个空闲会话。
+`--pipeline-compare` 使用同一可执行文件交错测量串行借用、逐条分配排队（`--queued`）和共享缓冲池排队（`--pooled`）。报告包含吞吐、分配次数、服务端分配器的存活字节峰值和单个会话队列的条数峰值。分配指标覆盖启动、预热、测量和退出，包含用于读取进程统计的一个空闲会话。
+
+`--inflight N` 让每条连接一次提交 N 条请求，收齐后再发送下一批，默认值为 1。延迟从整批提交时算到每条回复收齐。`--read-delay-us N` 让客户端每收完一条回复就请求暂停 N 微秒，启用时每个客户端 CPU 最多处理一条连接。服务端队列默认容量为 64，可用 `--server-arg=--queue-capacity --server-arg=1` 改为 1。参见[负载配置与实测结果](results/2026-12-12-owned-pipeline.md)。

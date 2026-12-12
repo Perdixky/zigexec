@@ -19,22 +19,26 @@ pub fn Scope(comptime S: type, comptime Body: type) type {
         pub const one_shot = traits.isOneShot(S) or traits.isOneShot(Next);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
+            const track_body_discard = is_expr and c.senderNeedsDiscard(Body);
+            const NextStorage = if (is_expr) c.ConnectedChild(Next, c.TypedReceiver(Values, R)) else c.OperationOf(Next, c.TypedReceiver(Values, R));
             return struct {
                 body: if (is_expr) Body else void,
                 receiver: c.TypedReceiver(Values, R),
                 child: c.OperationOf(S, *Op) = undefined,
-                next: c.OperationOf(Next, c.TypedReceiver(Values, R)) = undefined,
+                next: NextStorage = if (is_expr) .{} else undefined,
+                cleanup_pair: c.PairCleanup(NextStorage, c.OperationOf(S, *Op)) = .{},
                 started: StartGuard = .{},
-                next_connected: if (is_expr) bool else void = if (is_expr) false else {},
+                body_owned: if (track_body_discard) bool else void = if (track_body_discard) true else {},
                 const Op = @This();
+                pub const needs_cleanup = @TypeOf(@as(Op, undefined).cleanup_pair).needs_cleanup or track_body_discard;
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    if (comptime !is_expr) {
-                        c.cleanupOperations(.{ &self.next, &self.child }, continuation);
-                    } else if (self.next_connected) {
-                        c.cleanupOperations(.{ &self.next, &self.child }, continuation);
-                    } else {
-                        c.cleanupOperation(&self.child, continuation);
+                    if (comptime track_body_discard) {
+                        if (self.body_owned) {
+                            self.body_owned = false;
+                            c.discardSender(&self.body);
+                        }
                     }
+                    self.cleanup_pair.run(self, "cleanup_pair", "next", "child", continuation);
                 }
                 pub fn start(self: *Op) void {
                     self.started.begin();
@@ -45,9 +49,12 @@ pub fn Scope(comptime S: type, comptime Body: type) type {
                 }
                 pub fn setValue(self: *Op, values: *const S.Values) void {
                     if (comptime is_expr) {
+                        if (comptime track_body_discard) self.body_owned = false;
                         const next = self.body.bindInput(values);
-                        c.connectChild(&self.next, next, self.receiver);
-                        self.next_connected = true;
+                        self.next.connect(next, self.receiver);
+                    } else {
+                        // A concrete successor never receives the input tuple.
+                        c.discardOwned(values);
                     }
                     self.next.start();
                     // Input storage remains in child while its owner retains the operation.

@@ -25,7 +25,7 @@ fn payload(frame: Stream.Message) []const u8 {
 fn echo(stream: Stream) ex.Pipeline(Stream.Messages, ex.pipe.Map(payload, .{}), Stream.MessageSink)
     .LetValue(Stream.ShutdownWrite, .{})
 {
-    return ex.sender(stream.messages(.{}), ex.pipe.map(payload, .{}), stream.messageSink())
+    return ex.pipeline(stream.messages(.{}), ex.pipe.map(payload, .{}), stream.messageSink())
         .letValue(stream.shutdownWrite(), .{});
 }
 fn printError(err: anyerror) void {
@@ -84,7 +84,11 @@ fn run(ctx: *ex.IoUring, env: ex.Env) !void {
 
 Set the port to `0` to let the OS choose one and read it from `listener.localEndpoint()` in a `.then(...)` stage. `pc.listen(ctx, opts)`, `pc.initiate(ctx, opts)`, and `listener.accept()` are resource-owning senders: they deliver a borrowed view on the value channel and asynchronously close the resource during operation cleanup. For concurrent servers, use `listener.acceptPending()` to accept a TCP connection and hand off a one-shot `PendingTicket`: call `ticket.take()` in `then` and immediately `ex.spawn(pending.open()...)` so TLS handshakes and session I/O run inside spawned tasks without stalling the accept loop. Close admission with `sessions.close()`, request stop on failure or cancellation with `sessions.requestStop()`, and wait for all spawned sessions with `sessions.join()`. To bound concurrency, acquire a scoped permit with `permits.acquirePermit()` before `acceptPending()`, transfer it with `permit_ticket.take()` in `then`, and wrap the spawned session in `permit.hold().letValue(pending.open(), .{}).letValue(...)` so the socket closes before the permit is released automatically on cleanup. Use `listenInto`, `initiateInto`, `acceptInto`, and `pending.openInto` when explicitly managing external owners.
 
-Run the byte-stream [echo example](../examples/async_echo.zig) with `zig build run-async-echo -- 9000`. `--provided-single` and `--multishot` use provided buffers with the same echo code. Pass `--queued` for independent read and write branches with a 64-item queue per session.
+Run the byte-stream [echo example](../examples/async_echo.zig) with `zig build run-async-echo -- 9000`. `--provided-single` and `--multishot` use provided buffers with the same echo code. Pass `--queued` for independent read and write branches with a 64-item queue per session. Use `--pooled` to queue messages with reusable storage. Set the queue capacity with `--queue-capacity N`.
+
+`view.messagesOwned(.{})` allocates per message. `view.messagesOwnedWithPool(.{}, &pool)` copies the payload into reusable storage from an `ex.net.BufferPool`. Keep the pool and allocator alive until queues drain and all leases return. Power-of-two size classes span 64 B through 64 KiB. Larger messages go directly to the allocator. `max_per_class` limits idle blocks per class and `max_cached_bytes` caps their combined capacity. Active leases and allocator overhead are outside the budget.
+
+`preferReceivePool` hints that the connection should use an io_uring provided buffer pool for plaintext reads. TLS falls back to ordinary reads. This kernel receive pool is independent of the message pool. `setReceivePool` remains an alias. If `Connection.adopt` rejects the framing configuration, the caller still owns the descriptor.
 
 ## Connect and select security
 

@@ -2,6 +2,7 @@
 const std = @import("std");
 const blocking = @import("../detail/blocking.zig");
 const fluent = @import("../execution/sender.zig");
+const value_traits = @import("../execution/value_traits.zig");
 const wait = @import("wait_queue.zig");
 const scoped = @import("scoped_channel.zig");
 
@@ -56,6 +57,10 @@ pub const Semaphore = struct {
             pub const can_error = false;
             pub const one_shot = true;
             const Self = @This();
+
+            pub fn deinit(self: *Self) void {
+                self.permit.release();
+            }
 
             pub fn Operation(comptime R: type) type {
                 const Core = @import("../execution/protocol.zig");
@@ -207,11 +212,9 @@ pub const Semaphore = struct {
 
 pub fn Channel(comptime T: type) type {
     const source = @import("../pipeline/source.zig");
-    const ex = @import("../root.zig");
-    const owned = switch (@typeInfo(T)) {
-        .@"struct", .@"union" => @hasDecl(T, "channel_owned") and T.channel_owned,
-        else => false,
-    };
+    const immediate = @import("../senders/immediate.zig");
+    const JustEmpty = @import("../types.zig").Just(.{});
+    const owned = value_traits.isChannelOwned(T);
     const Item = if (owned) *T else T;
     return struct {
         allocator: std.mem.Allocator,
@@ -235,9 +238,21 @@ pub fn Channel(comptime T: type) type {
             std.debug.assert(self.sending.isEmpty() and self.receiving.isEmpty() and self.count == 0);
             self.allocator.free(self.slots);
         }
-        pub const Send = fluent.Sender(wait.Wait(SendSpec));
+        pub const Send = fluent.Sender(wait.Wait(SendSpec(false)));
+        pub const SendOwned = fluent.Sender(wait.Wait(SendSpec(true)));
         pub fn send(self: *Self, value: T) Send {
-            return fluent.asSender(wait.Wait(SendSpec){ .spec = .{ .channel = self, .entry = .{ .value = value } } });
+            if (comptime owned)
+                @compileError("zigexec.sync.Channel.send: use sendOwned(&item) for channel_owned types");
+            if (comptime value_traits.containsOwned(T))
+                @compileError("zigexec.sync.Channel.send: wrap nested unique handles in a channel_owned type and use sendOwned");
+            return fluent.asSender(wait.Wait(SendSpec(false)){ .spec = .{ .channel = self, .entry = .{ .value = value } } });
+        }
+        /// Explicitly transfer ownership of a `channel_owned` item on admission.
+        /// If the send is cancelled or the channel is closed, `*item` remains owned by the caller.
+        pub fn sendOwned(self: *Self, item: *T) SendOwned {
+            if (comptime !owned)
+                @compileError("zigexec.sync.Channel.sendOwned: requires a channel_owned type; use send(value) for value types");
+            return fluent.asSender(wait.Wait(SendSpec(true)){ .spec = .{ .channel = self, .entry = .{ .transfer = item } } });
         }
         pub const Receive = fluent.Sender(wait.Wait(ReceiveSpec));
         pub fn receive(self: *Self) Receive {
@@ -296,11 +311,11 @@ pub fn Channel(comptime T: type) type {
                     self.pending = null;
                 };
             }
-            pub fn retire(self: *Endpoint) ex.Just(.{}) {
+            pub fn retire(self: *Endpoint) JustEmpty {
                 // This call follows downstream cleanup. The returned sender
                 // has no further use of the released item.
                 self.finish();
-                return ex.just(.{});
+                return fluent.asSender(immediate.just(.{}));
             }
         };
 
@@ -317,22 +332,20 @@ pub fn Channel(comptime T: type) type {
         }
 
         fn WriteEndpoint(comptime allow_borrow: bool) type {
-            if (!allow_borrow and !owned and (@import("../pipeline/pipe.zig").hasBorrow(T) or
-                @import("../execution/borrowed_result.zig").contains(T)))
+            if (!allow_borrow and !value_traits.isTransferable(T))
                 @compileError("zigexec.sync.Channel.writer: use independent or transferable items, or explicitly use borrowedWriter");
 
             return struct {
                 channel: *Self,
+                pub const Push = if (owned) SendOwned else Send;
 
-                pub fn push(self: *const @This(), item: Item) Send {
-                    if (!owned) return self.channel.send(item);
-                    return fluent.asSender(wait.Wait(SendSpec){
-                        .spec = .{ .channel = self.channel, .entry = .{ .transfer = item } },
-                    });
+                pub fn push(self: *const @This(), item: Item) Push {
+                    if (comptime owned) return self.channel.sendOwned(item);
+                    return self.channel.send(item);
                 }
-                pub fn finish(self: *const @This()) ex.Just(.{}) {
+                pub fn finish(self: *const @This()) JustEmpty {
                     self.channel.close();
-                    return ex.just(.{});
+                    return fluent.asSender(immediate.just(.{}));
                 }
             };
         }
@@ -364,39 +377,42 @@ pub fn Channel(comptime T: type) type {
             return value;
         }
 
-        const SendSpec = struct {
-            channel: *Self,
-            entry: Entry,
-            pub const Values = @Tuple(&.{});
-            pub fn mutex(self: @This()) *blocking.Mutex {
-                return &self.channel.mutex;
-            }
-            pub fn waitQueue(self: @This()) *wait.Queue {
-                return &self.channel.sending;
-            }
-            pub fn attach(self: *@This(), node: *wait.Node) void {
-                node.data = &self.entry;
-            }
-            pub fn tryAdmit(self: *@This(), node: *wait.Node, batch: *wait.Batch) bool {
-                const ch = self.channel;
-                if (ch.closed) {
-                    batch.add(node, .closed);
+        fn SendSpec(comptime is_owned_transfer: bool) type {
+            return struct {
+                channel: *Self,
+                entry: Entry,
+                pub const Values = @Tuple(&.{});
+                pub const one_shot = is_owned_transfer;
+                pub fn mutex(self: @This()) *blocking.Mutex {
+                    return &self.channel.mutex;
+                }
+                pub fn waitQueue(self: @This()) *wait.Queue {
+                    return &self.channel.sending;
+                }
+                pub fn attach(self: *@This(), node: *wait.Node) void {
+                    node.data = &self.entry;
+                }
+                pub fn tryAdmit(self: *@This(), node: *wait.Node, batch: *wait.Batch) bool {
+                    const ch = self.channel;
+                    if (ch.closed) {
+                        batch.add(node, .closed);
+                        return true;
+                    }
+                    if (ch.receiving.pop()) |receiver| {
+                        entryFor(receiver).value = self.entry.take();
+                        batch.add(receiver, .success);
+                    } else if (ch.count < ch.slots.len) {
+                        ch.push(self.entry.take());
+                    } else return false;
+                    batch.add(node, .success);
                     return true;
                 }
-                if (ch.receiving.pop()) |receiver| {
-                    entryFor(receiver).value = self.entry.take();
-                    batch.add(receiver, .success);
-                } else if (ch.count < ch.slots.len) {
-                    ch.push(self.entry.take());
-                } else return false;
-                batch.add(node, .success);
-                return true;
-            }
-            pub fn result(_: @This(), outcome: wait.Outcome) !Values {
-                if (outcome == .closed) return error.ChannelClosed;
-                return .{};
-            }
-        };
+                pub fn result(_: @This(), outcome: wait.Outcome) !Values {
+                    if (outcome == .closed) return error.ChannelClosed;
+                    return .{};
+                }
+            };
+        }
 
         const ReceiveSpec = struct {
             channel: *Self,

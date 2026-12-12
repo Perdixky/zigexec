@@ -156,3 +156,4 @@ pub const CopyOptions = @import("copy.zig").Options;
 pub const Reader = @import("copy.zig").Reader;
 pub const Writer = @import("copy.zig").Writer;
 pub const Worker = @import("worker.zig");
+pub const pipe = @import("pipe.zig");

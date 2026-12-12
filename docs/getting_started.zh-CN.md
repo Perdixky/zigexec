@@ -9,7 +9,7 @@
 TLS 构建需要 OpenSSL 开发头文件，由 `ziglang/translate-c` 的 Zig 0.17 分支生成绑定。纯明文构建可用 `-Dtls=false`。`zig build test-tls` 还需要 OpenSSL CLI 和 Python 3。
 
 ```sh
-git clone https://github.com/Perdixky/zigexec.git
+git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
 cd zigexec
 zig build run
 ```

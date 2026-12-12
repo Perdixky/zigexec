@@ -1,3 +1,9 @@
+/// Unwrap the fluent `Sender(Impl)` facade to its concrete implementation type.
+pub fn unwrap(comptime S: type) type {
+    if (@typeInfo(S) == .@"struct" and @hasDecl(S, "__zigexec_facade")) return S.Implementation;
+    return S;
+}
+
 /// Unknown custom senders conservatively may report errors. A custom sender may
 /// declare can_error = false as a protocol contract, checked at the spawn boundary.
 pub fn canError(comptime S: type) bool {
@@ -28,4 +34,13 @@ pub fn anyOneShot(comptime Senders: type) bool {
         if (isOneShot(S)) return true;
     }
     return false;
+}
+
+/// True when `S` genuinely supports `.clone()` (checking the underlying
+/// implementation rather than the fluent facade's forwarding method).
+pub fn isCloneable(comptime S: type) bool {
+    const Impl = unwrap(S);
+    if (@typeInfo(Impl) != .@"struct") return false;
+    if (@hasDecl(Impl, "can_clone")) return Impl.can_clone;
+    return @hasDecl(Impl, "clone");
 }

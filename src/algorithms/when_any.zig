@@ -63,23 +63,29 @@ pub fn WhenAny(comptime Senders: type) type {
             return struct {
                 receiver: c.TypedReceiver(Values, R),
                 children: Operations(Senders, Op) = undefined,
+                cleanup_tuple: if (has_resources) void else c.TupleCleanup(Operations(Senders, Op)) = if (has_resources) {} else .{},
+                cleanup_after: if (has_resources) c.CleanupContinuation else void = if (has_resources) .noop else {},
                 bridge: StopBridge(R, count + 1) = .{},
                 winner: std.atomic.Value(usize) = .init(count),
                 result: c.Completion(Values) = undefined,
                 started: StartGuard = .{},
                 cleaned: if (has_resources) [count]bool else void = if (has_resources) @splat(false) else {},
                 const Op = @This();
+                pub const needs_cleanup = if (has_resources) true else @TypeOf(@as(Op, undefined).cleanup_tuple).needs_cleanup;
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    if (has_resources)
-                        self.cleanupAt(0, false, continuation)
-                    else
-                        c.cleanupOperationTuple(&self.children, continuation);
+                    if (comptime has_resources) {
+                        self.cleanup_after = c.CleanupContinuation.fromValue(continuation);
+                        self.cleanupAt(0, false);
+                    } else {
+                        self.cleanup_tuple.run(self, "cleanup_tuple", "children", continuation);
+                    }
                 }
                 pub fn start(self: *Op) void {
                     self.started.begin();
                     self.bridge.bindParent(self.receiver.getEnv().stop_token, self, cancel);
                     if (self.bridge.token().stopRequested()) {
                         // No child was started. Retire their reserved arrivals together.
+                        self.result = .stopped;
                         self.bridge.discardRemaining(count);
                     } else {
                         inline for (&self.children) |*child| child.start();
@@ -98,6 +104,8 @@ pub fn WhenAny(comptime Senders: type) type {
                             if (self.op.claim(i)) {
                                 self.op.result = .{ .value = if (Values == S.Values) values.* else .{@unionInit(@FieldType(Values, "0"), name, values.*)} };
                                 self.op.bridge.requestStop();
+                            } else {
+                                c.discardOwned(values);
                             }
                             self.op.finishOne();
                         }
@@ -129,35 +137,36 @@ pub fn WhenAny(comptime Senders: type) type {
                     if (!self.bridge.release()) return;
                     self.bridge.deinit();
                     if (self.receiver.getEnv().stop_token.stopRequested()) {
+                        self.result.discardValue();
                         self.result = .stopped;
                         self.winner.store(count, .monotonic);
                     }
-                    if (has_resources) {
-                        return self.cleanupAt(0, true, Publish{ .op = self });
+                    if (comptime has_resources) {
+                        self.cleanup_after = c.CleanupContinuation.init(self, publishResult);
+                        return self.cleanupAt(0, true);
                     }
                     self.receiver.complete(&self.result);
                 }
 
-                const Publish = struct {
-                    op: *Op,
-                    pub fn run(self: @This()) void {
-                        self.op.receiver.complete(&self.op.result);
-                    }
-                };
+                fn publishResult(self: *Op) void {
+                    self.receiver.complete(&self.result);
+                }
 
-                fn cleanupAt(self: *Op, comptime i: usize, comptime losing_only: bool, continuation: anytype) void {
-                    if (i == count) return continuation.run();
+                fn cleanupAt(self: *Op, comptime i: usize, comptime losing_only: bool) void {
+                    if (i == count) {
+                        const after = self.cleanup_after;
+                        after.run();
+                        return;
+                    }
                     const eligible = !losing_only or (hasBorrowedResult(fields.field_types[i].Values) and self.winner.load(.acquire) != i);
-                    if (!eligible or self.cleaned[i]) return self.cleanupAt(i + 1, losing_only, continuation);
+                    if (!eligible or self.cleaned[i]) return self.cleanupAt(i + 1, losing_only);
                     self.cleaned[i] = true;
-                    const Continue = struct {
-                        op: *Op,
-                        after: @TypeOf(continuation),
-                        pub fn run(next: @This()) void {
-                            next.op.cleanupAt(i + 1, losing_only, next.after);
+                    const Resume = struct {
+                        fn next(op: *Op) void {
+                            op.cleanupAt(i + 1, losing_only);
                         }
                     };
-                    c.cleanupOperation(&self.children[i], Continue{ .op = self, .after = continuation });
+                    c.cleanupOperation(&self.children[i], c.CleanupContinuation.init(self, Resume.next));
                 }
             };
         }

@@ -54,6 +54,7 @@ pub fn WhenAll(comptime Senders: type) type {
             return struct {
                 receiver: c.TypedReceiver(V, R),
                 children: ChildTuple(Senders, Op, false) = undefined,
+                cleanup_tuple: c.TupleCleanup(ChildTuple(Senders, Op, false)) = .{},
                 output: V = undefined,
                 results: ChildTuple(Senders, Op, true) = undefined,
                 // The extra reference prevents inline completion from destroying us
@@ -62,8 +63,9 @@ pub fn WhenAll(comptime Senders: type) type {
                 first_error: std.atomic.Value(usize) = .init(count),
                 started: StartGuard = .{},
                 const Op = @This();
+                pub const needs_cleanup = @TypeOf(@as(Op, undefined).cleanup_tuple).needs_cleanup;
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    c.cleanupOperationTuple(&self.children, continuation);
+                    self.cleanup_tuple.run(self, "cleanup_tuple", "children", continuation);
                 }
                 pub fn start(self: *Op) void {
                     self.started.begin();
@@ -100,16 +102,25 @@ pub fn WhenAll(comptime Senders: type) type {
                     if (!self.bridge.forwardStop()) return;
                     self.finishOne();
                 }
+                fn discardResults(self: *Op) void {
+                    inline for (&self.results) |*result| result.discardValue();
+                }
                 fn finishOne(self: *Op) void {
                     if (!self.bridge.release()) return;
                     self.bridge.deinit();
                     // Acquire all child writes before inspecting their independent slots.
                     const first_error = self.first_error.load(.monotonic);
                     inline for (self.results, 0..) |result, i| {
-                        if (first_error == i) return self.receiver.setError(result.err);
+                        if (first_error == i) {
+                            self.discardResults();
+                            return self.receiver.setError(result.err);
+                        }
                     }
                     inline for (self.results) |result| {
-                        if (result == .stopped) return self.receiver.setStopped();
+                        if (result == .stopped) {
+                            self.discardResults();
+                            return self.receiver.setStopped();
+                        }
                     }
                     comptime var offset = 0;
                     inline for (self.results) |result| {

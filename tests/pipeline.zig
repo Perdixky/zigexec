@@ -272,7 +272,7 @@ test "owned channel transfers only admitted items and drains remaining ownership
     var b = try Owned.init(t.allocator, .{ .payload = "B" });
     defer b.deinit();
     _ = try queue.writer().push(&a).syncWait(.{});
-    try t.expect(a.storage == null);
+    try t.expect(!a.isOwned());
     var stop: ex.StopSource = .{};
     defer stop.deinit();
     const pending = queue.writer().push(&b);
@@ -290,7 +290,7 @@ test "owned channel transfers only admitted items and drains remaining ownership
     defer first.deinit();
     try t.expectEqualStrings("A", first.frame.payload);
     _ = try queue.writer().push(&b).syncWait(.{});
-    try t.expect(b.storage == null);
+    try t.expect(!b.isOwned());
 }
 
 test "a downstream failure cancels a pending upstream" {

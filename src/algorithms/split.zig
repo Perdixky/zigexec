@@ -33,29 +33,25 @@ pub fn Shared(comptime S: type) type {
             started: bool = false,
             result: ?Result = null,
             waiters: std.SinglyLinkedList = .{},
+            destroy_after: c.CleanupContinuation = .noop,
 
             fn retain(self: *State) void {
                 _ = self.references.fetchAdd(1, .monotonic);
             }
             fn release(self: *State) void {
-                self.releaseWith(Noop{});
+                self.releaseWith(c.CleanupContinuation.noop);
             }
-            const Noop = struct {
-                pub fn run(_: @This()) void {}
-            };
+            fn finishDestroy(self: *State) void {
+                const after = self.destroy_after;
+                self.stop.deinit();
+                self.allocator.destroy(self);
+                after.run();
+            }
             fn releaseWith(self: *State, continuation: anytype) void {
-                if (self.references.fetchSub(1, .acq_rel) != 1) return continuation.run();
-                const Destroy = struct {
-                    state: *State,
-                    after: @TypeOf(continuation),
-                    pub fn run(action: @This()) void {
-                        const state = action.state;
-                        state.stop.deinit();
-                        state.allocator.destroy(state);
-                        action.after.run();
-                    }
-                };
-                c.cleanupOperation(&self.operation, Destroy{ .state = self, .after = continuation });
+                const cont = c.CleanupContinuation.fromValue(continuation);
+                if (self.references.fetchSub(1, .acq_rel) != 1) return cont.run();
+                self.destroy_after = cont;
+                c.cleanupOperation(&self.operation, c.CleanupContinuation.init(self, finishDestroy));
             }
             pub fn getEnv(self: *State) c.Env {
                 return .{
@@ -152,6 +148,7 @@ pub fn Shared(comptime S: type) type {
                         defer state.release();
                         receiver.complete(&self.result);
                     }
+                    pub const needs_cleanup = retains_result;
                     pub fn cleanup(self: *Op, continuation: anytype) void {
                         if (retains_result and self.retains_state) {
                             self.retains_state = false;
@@ -202,6 +199,8 @@ pub fn splitWithScheduler(allocator: std.mem.Allocator, sender: anytype, schedul
 }
 
 fn create(allocator: std.mem.Allocator, sender: anytype, scheduler: ?StartScheduler) !Shared(@TypeOf(sender)) {
+    if (comptime @import("../execution/value_traits.zig").containsOwned(@TypeOf(sender).Values))
+        @compileError("zigexec.split: cannot share a unique owned result; consume it before split or share a one-shot ticket");
     const T = Shared(@TypeOf(sender));
     const state = try allocator.create(T.State);
     state.* = .{ .allocator = allocator, .start_scheduler = scheduler };

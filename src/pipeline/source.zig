@@ -1,15 +1,16 @@
 //! Adapt sources built from a single optional-value read operation.
 const core = @import("../execution/protocol.zig");
 const fluent = @import("../execution/sender.zig");
+const types = @import("../types.zig");
+const immediate = @import("../senders/immediate.zig");
 const traits = @import("../detail/completion_traits.zig");
 const diagnostics = @import("../detail/diagnostics.zig");
 const Task = @import("../detail/task.zig").Task;
 const Trampoline = @import("../schedulers/trampoline.zig").TrampolineScheduler;
 pub const Flow = @import("root.zig").Flow;
 const port = @import("port.zig");
-const ex = @import("../root.zig");
-const Empty = ex.Values(.{});
-const FlowValues = ex.Values(.{Flow});
+const Empty = @Tuple(&.{});
+const FlowValues = @Tuple(&.{Flow});
 
 pub const Guarded = @import("../io/guarded_source.zig").Guarded;
 pub const pull = port.pull;
@@ -72,6 +73,9 @@ pub fn FromPull(comptime Producer: type) type {
                             finish: core.OperationOf(Finish, Child(Finish, .finish)),
                         } = undefined,
                         ending: ?core.Completion(Empty) = null,
+                        read_next: AfterReadCleanup = undefined,
+                        push_result: core.Completion(FlowValues) = undefined,
+                        release_result: if (has_retire) core.Completion(Release.Values) else void = undefined,
                         task: Task = .{ .run = resumeRead },
                         const Op = @This();
                         const Phase = enum { read, push, release, finish };
@@ -79,16 +83,12 @@ pub fn FromPull(comptime Producer: type) type {
                             end: core.Completion(Empty),
                             retire: ?core.Completion(Empty),
                         };
-                        const ReadCleaned = struct {
-                            op: *Op,
-                            next: AfterReadCleanup,
-                            pub fn run(self: @This()) void {
-                                switch (self.next) {
-                                    .end => |result| self.op.end(result),
-                                    .retire => |result| self.op.retireItem(result),
-                                }
+                        fn onReadCleaned(self: *Op) void {
+                            switch (self.read_next) {
+                                .end => |result| self.end(result),
+                                .retire => |result| self.retireItem(result),
                             }
-                        };
+                        }
 
                         pub fn start(self: *Op) void {
                             self.schedule();
@@ -112,7 +112,8 @@ pub fn FromPull(comptime Producer: type) type {
                             slot.start();
                         }
                         fn cleanupRead(self: *Op, next: AfterReadCleanup) void {
-                            core.cleanupOperation(&self.read, ReadCleaned{ .op = self, .next = next });
+                            self.read_next = next;
+                            core.cleanupOperation(&self.read, core.CleanupContinuation.init(self, onReadCleaned));
                         }
                         fn retireItem(self: *Op, result: ?core.Completion(Empty)) void {
                             if (has_retire) {
@@ -176,27 +177,26 @@ pub fn FromPull(comptime Producer: type) type {
                                 }
                                 fn retire(self: @This(), result: core.Completion(S.Values)) void {
                                     if (comptime phase == .read) return self.op.onRead(result);
-                                    core.cleanupOperation(&@field(self.op.active, @tagName(phase)), Retired{ .op = self.op, .result = result });
-                                }
-                                const Retired = struct {
-                                    op: *Op,
-                                    result: core.Completion(S.Values),
-                                    pub fn run(self: @This()) void {
-                                        switch (phase) {
-                                            .read => unreachable,
-                                            .push => self.op.afterPush(self.result),
-                                            .release => self.op.afterRelease(switch (self.result) {
-                                                .value => self.op.ending,
-                                                .err => |err| .{ .err = err },
-                                                .stopped => .stopped,
-                                            }),
-                                            .finish => {
-                                                self.op.result = self.result;
-                                                self.op.receiver.complete(&self.op.result);
-                                            },
-                                        }
+                                    switch (phase) {
+                                        .push => self.op.push_result = result,
+                                        .release => self.op.release_result = result,
+                                        .finish => self.op.result = result,
+                                        .read => unreachable,
                                     }
-                                };
+                                    core.cleanupOperation(&@field(self.op.active, @tagName(phase)), core.CleanupContinuation.init(self.op, onRetired));
+                                }
+                                fn onRetired(op: *Op) void {
+                                    switch (phase) {
+                                        .read => unreachable,
+                                        .push => op.afterPush(op.push_result),
+                                        .release => op.afterRelease(switch (op.release_result) {
+                                            .value => op.ending,
+                                            .err => |err| .{ .err = err },
+                                            .stopped => .stopped,
+                                        }),
+                                        .finish => op.receiver.complete(&op.result),
+                                    }
+                                }
                             };
                         }
                     };
@@ -218,11 +218,11 @@ fn Slice(comptime T: type) type {
     return struct {
         items: []const T,
         index: usize = 0,
-        pub fn pull(self: *@This()) ex.Just(.{?T}) {
-            if (self.index == self.items.len) return ex.just(.{@as(?T, null)});
+        pub fn pull(self: *@This()) types.Just(.{?T}) {
+            if (self.index == self.items.len) return fluent.asSender(immediate.just(.{@as(?T, null)}));
             const item = self.items[self.index];
             self.index += 1;
-            return ex.just(.{@as(?T, item)});
+            return fluent.asSender(immediate.just(.{@as(?T, item)}));
         }
     };
 }

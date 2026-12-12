@@ -1,5 +1,7 @@
 const std = @import("std");
-const ex = @import("../root.zig");
+const fluent = @import("../execution/sender.zig");
+const io = @import("../io/root.zig");
+const time = @import("../time/root.zig");
 const endpoint = @import("endpoint.zig");
 const core = @import("../execution/protocol.zig");
 const lookup = @import("address_lookup.zig");
@@ -8,8 +10,8 @@ pub const Endpoint = endpoint.Endpoint;
 pub const Address = endpoint.Address;
 
 pub const Options = struct {
-    worker: ?*ex.io.Worker = null,
-    deadline: ?ex.time.Instant = null,
+    worker: ?*io.Worker = null,
+    deadline: ?time.Instant = null,
 };
 
 pub const Addresses = struct {
@@ -38,7 +40,7 @@ pub const List = struct {
 const Lookup = struct {
     host: Endpoint.Host,
     allocator: std.mem.Allocator,
-    pub const Values = ex.Values(.{[]Address});
+    pub const Values = @Tuple(&.{[]Address});
     pub fn run(self: Lookup) !Values {
         const hostname = std.Io.net.HostName.init(self.host.hostname()) catch return error.AddressResolutionFailed;
         return .{lookup.lookup(self.allocator, hostname, self.host.port) catch |err| switch (err) {
@@ -51,14 +53,14 @@ const Lookup = struct {
     }
 };
 
-const Job = ex.io.Worker.DetachedJob(Lookup);
+const Job = io.Worker.DetachedJob(Lookup);
 
 pub fn Resolve(comptime C: type) type {
-    return ex.Sender(ResolveImpl(C));
+    return fluent.Sender(ResolveImpl(C));
 }
 
 pub fn resolve(context: anytype, endpoint_value: ?Endpoint, options: Options) Resolve(@TypeOf(context)) {
-    return ex.asSender(ResolveImpl(@TypeOf(context)){ .context = context, .endpoint_value = endpoint_value, .options = options });
+    return fluent.asSender(ResolveImpl(@TypeOf(context)){ .context = context, .endpoint_value = endpoint_value, .options = options });
 }
 
 fn ResolveImpl(comptime C: type) type {
@@ -67,42 +69,40 @@ fn ResolveImpl(comptime C: type) type {
         endpoint_value: ?Endpoint,
         options: Options,
         const Self = @This();
-        pub const Values = ex.Values(.{List});
+        pub const Values = @Tuple(&.{List});
 
         pub fn Operation(comptime R: type) type {
             return struct {
                 const Collect = Job.Then(SaveAddresses, .{});
-                const Timed = ex.time.WithOptionalDeadline(C, Collect);
+                const Timed = time.WithOptionalDeadline(C, Collect);
                 sender: Self,
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: core.TypedReceiver(Values, R),
                 slot: List.Slot = .{},
                 output: Values = undefined,
-                child: ex.meta.OperationOf(Timed, *Op) = undefined,
-                child_connected: bool = false,
+                child: core.ConnectedChild(Timed, *Op) = .{},
                 addresses: ?[]Address = null,
                 const Op = @This();
-                pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                pub fn getEnv(self: *Op) core.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn start(self: *Op) void {
                     const s = self.sender;
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
-                    if (s.options.deadline) |deadline| if (deadline.nanoseconds <= ex.time.Instant.now().nanoseconds)
+                    if (s.options.deadline) |deadline| if (deadline.nanoseconds <= time.Instant.now().nanoseconds)
                         return self.receiver.setError(error.TimedOut);
                     switch (s.endpoint_value orelse return self.receiver.setError(error.MissingEndpoint)) {
                         .address => |address| self.save(&.{address}),
                         .name => |host| {
                             const worker = s.options.worker orelse return self.receiver.setError(error.MissingResolverWorker);
-                            const job = ex.io.Worker.detachedJob(worker, Lookup{ .host = host, .allocator = worker.allocator }).then(SaveAddresses, .{self});
-                            core.connectChild(&self.child, ex.time.withOptionalDeadline(s.context, job, s.options.deadline), self);
-                            self.child_connected = true;
+                            const job = io.Worker.detachedJob(worker, Lookup{ .host = host, .allocator = worker.allocator }).then(SaveAddresses, .{self});
+                            self.child.connect(time.withOptionalDeadline(s.context, job, s.options.deadline), self);
                             self.child.start();
                         },
                     }
                 }
                 pub fn cleanup(self: *Op, continuation: anytype) void {
                     if (self.slot.available.swap(false, .acq_rel)) self.slot.value.deinit();
-                    if (self.child_connected) ex.cleanupOperation(&self.child, continuation) else continuation.run();
+                    self.child.cleanup(continuation);
                 }
                 fn save(self: *Op, addresses: []const Address) void {
                     const allocator = self.getEnv().getAllocator() catch |err| {

@@ -17,10 +17,16 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
         pub const Values = Wrapped.Values;
         pub const can_error = traits.canError(Wrapped);
         pub const one_shot = true;
+        pub const can_clone = !traits.isOneShot(Wrapped) and !c.senderNeedsDiscard(Wrapped);
 
-        /// Release an unconnected association (for example in `defer`/`errdefer`).
+        /// Release an unconnected association (for example in `defer`/`errdefer`),
+        /// together with any pre-connect resources owned by the wrapped sender.
         pub fn deinit(self: *Impl) void {
-            self.association.deinit();
+            if (!self.association.isEngaged()) return;
+            var association = self.association.take();
+            c.discardSender(&self.wrapped);
+            // A synchronous join may destroy the storage containing this sender.
+            association.deinit();
         }
         /// Set this associated sender to disengaged, making `deinit()` a no-op,
         /// and return ownership of the association.
@@ -31,37 +37,45 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
             return self.association.isEngaged();
         }
         /// Acquire an independent association on the same scope, mirroring
-        /// C++ P3149 copy construction of an associated sender.
+        /// C++ P3149 copy construction of an associated sender. Rejected at
+        /// compile time when the wrapped sender is one-shot or owns resources.
         pub fn clone(self: *const Impl) Impl {
+            if (comptime !can_clone)
+                @compileError("zigexec.Associated.clone: cannot clone an associated one-shot or resource-owning sender");
             return .{ .wrapped = self.wrapped, .association = self.association.tryAssociate() };
         }
 
         pub fn Operation(comptime R: type) type {
+            const ChildOp = c.OperationOf(Wrapped, c.TypedReceiver(Values, R));
+            const child_needs_cleanup = c.needsCleanup(ChildOp);
             return struct {
                 receiver: c.TypedReceiver(Values, R),
                 association: Association = .{},
-                child: c.OperationOf(Wrapped, c.TypedReceiver(Values, R)) = undefined,
+                child: ChildOp = undefined,
+                cleanup_after: if (child_needs_cleanup) c.CleanupContinuation else void = if (child_needs_cleanup) .noop else {},
                 started: StartGuard = .{},
-                pub fn cleanup(self: *@This(), continuation: anytype) void {
-                    if (self.association.isEngaged()) {
-                        const ReleaseAfter = struct {
-                            after: @TypeOf(continuation),
-                            association: Association,
-                            pub fn run(next: @This()) void {
-                                var assoc = next.association;
-                                assoc.deinit();
-                                next.after.run();
-                            }
-                        };
-                        c.cleanupOperation(&self.child, ReleaseAfter{
-                            .after = continuation,
-                            .association = self.association.take(),
-                        });
+                const Op = @This();
+                pub const needs_cleanup = true;
+
+                fn finishRelease(self: *Op) void {
+                    const after = self.cleanup_after;
+                    var assoc = self.association.take();
+                    assoc.deinit();
+                    after.run();
+                }
+
+                pub fn cleanup(self: *Op, continuation: anytype) void {
+                    if (!self.association.isEngaged()) return continuation.run();
+                    if (comptime child_needs_cleanup) {
+                        self.cleanup_after = c.CleanupContinuation.fromValue(continuation);
+                        c.cleanupOperation(&self.child, c.CleanupContinuation.init(self, finishRelease));
                     } else {
+                        var assoc = self.association.take();
+                        assoc.deinit();
                         continuation.run();
                     }
                 }
-                pub fn start(self: *@This()) void {
+                pub fn start(self: *Op) void {
                     self.started.begin();
                     if (!self.association.isEngaged()) {
                         self.receiver.setStopped();
@@ -85,5 +99,10 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
 /// allocating or starting, returning a directly composable one-shot sender.
 pub fn associate(sender: anytype, token: anytype) Associated(@TypeOf(sender), @TypeOf(token)) {
     comptime diagnostics.requireScopeToken(@TypeOf(token), "associate");
-    return .{ .inner = .{ .wrapped = token.wrap(sender), .association = token.tryAssociate() } };
+    var wrapped = token.wrap(sender);
+    const association = token.tryAssociate();
+    if (!association.isEngaged()) {
+        c.discardSender(&wrapped);
+    }
+    return .{ .inner = .{ .wrapped = wrapped, .association = association } };
 }

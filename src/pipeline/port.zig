@@ -1,7 +1,6 @@
 //! Mirror-symmetric pipeline endpoint abstraction (`Port`).
 //! A pull port (source) produces optional items (`?T`, `null` = EOF);
 //! a push port (sink) consumes items (`T`, empty success values) and finishes.
-const ex = @import("../root.zig");
 const cb = @import("../callbacks/init.zig");
 const callable = @import("../detail/callable.zig");
 const diagnostics = @import("../detail/diagnostics.zig");
@@ -9,8 +8,10 @@ const traits = @import("../detail/completion_traits.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const core = @import("../execution/protocol.zig");
 const fluent = @import("../execution/sender.zig");
+const types = @import("../types.zig");
+const immediate = @import("../senders/immediate.zig");
 
-const Empty = ex.Values(.{});
+const Empty = @Tuple(&.{});
 
 pub const Direction = enum { pull, push };
 
@@ -70,14 +71,14 @@ pub fn Callback(comptime dir: Direction, comptime F: anytype, comptime arg_types
             pub const port_direction: Direction = .push;
             const Self = @This();
 
-            pub fn push(self: *Self, item: anytype) Invoke(.push, C, ex.Values(.{@TypeOf(item)})) {
-                return fluent.asSender(InvokeImpl(.push, C, ex.Values(.{@TypeOf(item)})){
+            pub fn push(self: *Self, item: anytype) Invoke(.push, C, @Tuple(&.{@TypeOf(item)})) {
+                return fluent.asSender(InvokeImpl(.push, C, @Tuple(&.{@TypeOf(item)})){
                     .callback = &self.callback,
                     .args = .{item},
                 });
             }
-            pub fn finish(_: *const Self) ex.Just(.{}) {
-                return ex.just(.{});
+            pub fn finish(_: *const Self) types.Just(.{}) {
+                return fluent.asSender(immediate.just(.{}));
             }
         },
     };
@@ -114,7 +115,7 @@ fn InvokeImpl(comptime dir: Direction, comptime C: type, comptime Args: type) ty
         },
     }
 
-    const ResultValues = if (is_async) P.Values else if (dir == .pull) ex.Values(.{P}) else Empty;
+    const ResultValues = if (is_async) P.Values else if (dir == .pull) @Tuple(&.{P}) else Empty;
 
     return struct {
         callback: *C,
@@ -128,10 +129,10 @@ fn InvokeImpl(comptime dir: Direction, comptime C: type, comptime Args: type) ty
                 callback: *C,
                 args: Args,
                 receiver: core.TypedReceiver(Values, R),
-                storage: if (is_async) core.OperationOf(P, core.TypedReceiver(Values, R)) else Values = undefined,
-                child_connected: if (is_async) bool else void = if (is_async) false else {},
+                storage: if (is_async) core.ConnectedChild(P, core.TypedReceiver(Values, R)) else Values = if (is_async) .{} else undefined,
                 started: StartGuard = .{},
                 const Op = @This();
+                pub const needs_cleanup = if (is_async) core.ConnectedChild(P, core.TypedReceiver(Values, R)).needs_cleanup else false;
 
                 pub fn start(self: *Op) void {
                     self.started.begin();
@@ -141,8 +142,7 @@ fn InvokeImpl(comptime dir: Direction, comptime C: type, comptime Args: type) ty
                     else
                         invoked;
                     if (comptime is_async) {
-                        core.connectChild(&self.storage, value, self.receiver);
-                        self.child_connected = true;
+                        self.storage.connect(value, self.receiver);
                         self.storage.start();
                     } else {
                         self.storage = if (comptime dir == .pull) .{value} else .{};
@@ -152,7 +152,7 @@ fn InvokeImpl(comptime dir: Direction, comptime C: type, comptime Args: type) ty
 
                 pub fn cleanup(self: *Op, continuation: anytype) void {
                     if (comptime is_async) {
-                        if (self.child_connected) return core.cleanupOperation(&self.storage, continuation);
+                        return self.storage.cleanup(continuation);
                     }
                     continuation.run();
                 }

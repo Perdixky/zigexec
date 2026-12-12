@@ -1,4 +1,6 @@
-const ex = @import("../root.zig");
+const fluent = @import("../execution/sender.zig");
+const types = @import("../types.zig");
+const immediate = @import("../senders/immediate.zig");
 const port = @import("port.zig");
 
 pub const push = port.push;
@@ -9,11 +11,11 @@ pub fn discard() Discard {
 }
 pub const Discard = struct {
     pub const port_direction: port.Direction = .push;
-    pub fn push(_: *const @This(), _: anytype) ex.Just(.{}) {
-        return ex.just(.{});
+    pub fn push(_: *const @This(), _: anytype) types.Just(.{}) {
+        return fluent.asSender(immediate.just(.{}));
     }
-    pub fn finish(_: *const @This()) ex.Just(.{}) {
-        return ex.just(.{});
+    pub fn finish(_: *const @This()) types.Just(.{}) {
+        return fluent.asSender(immediate.just(.{}));
     }
 };
 
@@ -23,11 +25,11 @@ pub fn count() Count {
 pub const Count = struct {
     pub const port_direction: port.Direction = .push;
     total: usize = 0,
-    pub fn push(self: *@This(), _: anytype) ex.Just(.{}) {
+    pub fn push(self: *@This(), _: anytype) types.Just(.{}) {
         self.total += 1;
-        return ex.just(.{});
+        return fluent.asSender(immediate.just(.{}));
     }
-    pub fn finish(self: *const @This()) ex.Just(.{usize}) {
-        return ex.just(.{self.total});
+    pub fn finish(self: *const @This()) types.Just(.{usize}) {
+        return fluent.asSender(immediate.just(.{self.total}));
     }
 };

@@ -1,10 +1,11 @@
 //! A single request with typed, operation-owned kernel input and output storage.
-const ex = @import("../root.zig");
+const core = @import("../execution/protocol.zig");
+const fluent = @import("../execution/sender.zig");
 const raw = @import("sender.zig");
 const Kind = @import("request.zig").Kind;
 
 pub fn Prepared(comptime Context: type, comptime kind: Kind, comptime Spec: type) type {
-    const Leaf = ex.Sender(raw.Sender(Context, kind));
+    const Leaf = fluent.Sender(raw.Sender(Context, kind));
     return struct {
         context: Context,
         spec: Spec,
@@ -16,12 +17,12 @@ pub fn Prepared(comptime Context: type, comptime kind: Kind, comptime Spec: type
                 context: Context,
                 spec: Spec,
                 state: Spec.State = undefined,
-                receiver: ex.TypedReceiver(Values, R),
-                child: ex.meta.OperationOf(Leaf, *Op) = undefined,
+                receiver: core.TypedReceiver(Values, R),
+                child: core.OperationOf(Leaf, *Op) = undefined,
                 output: Values = undefined,
                 const Op = @This();
 
-                pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                pub fn getEnv(self: *Op) core.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn start(self: *Op) void {
@@ -48,6 +49,6 @@ pub fn Prepared(comptime Context: type, comptime kind: Kind, comptime Spec: type
     };
 }
 
-pub fn make(comptime kind: Kind, context: anytype, spec: anytype) ex.Sender(Prepared(@TypeOf(context), kind, @TypeOf(spec))) {
-    return ex.asSender(Prepared(@TypeOf(context), kind, @TypeOf(spec)){ .context = context, .spec = spec });
+pub fn make(comptime kind: Kind, context: anytype, spec: anytype) fluent.Sender(Prepared(@TypeOf(context), kind, @TypeOf(spec))) {
+    return fluent.asSender(Prepared(@TypeOf(context), kind, @TypeOf(spec)){ .context = context, .spec = spec });
 }

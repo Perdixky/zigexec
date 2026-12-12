@@ -1,8 +1,12 @@
 const std = @import("std");
-const ex = @import("../root.zig");
 const FromPull = @import("../pipeline/source.zig").FromPull;
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
+const StopBridge = @import("../detail/stop_bridge.zig").StopBridge;
+const traits = @import("../detail/completion_traits.zig");
+const value_traits = @import("../execution/value_traits.zig");
 const core = @import("../execution/protocol.zig");
+const fluent = @import("../execution/sender.zig");
+const io_mod = @import("../io/root.zig");
 const raw = @import("../io/sender.zig");
 const linux = std.os.linux;
 
@@ -20,11 +24,11 @@ pub const Instant = struct {
     }
 };
 
-pub const SleepFor = ex.io.SleepFor;
-pub const sleepFor = ex.io.sleepFor;
+pub const SleepFor = io_mod.SleepFor;
+pub const sleepFor = io_mod.sleepFor;
 
 pub fn SleepUntil(comptime Context: type) type {
-    return ex.Sender(raw.Sender(Context, .sleep_until));
+    return fluent.Sender(raw.Sender(Context, .sleep_until));
 }
 
 pub fn sleepUntil(context: anytype, deadline: Instant) SleepUntil(@TypeOf(context)) {
@@ -34,162 +38,236 @@ pub fn sleepUntil(context: anytype, deadline: Instant) SleepUntil(@TypeOf(contex
 const Limit = union(enum) { absolute: Instant, relative: u64 };
 
 pub fn Deadline(comptime Context: type, comptime Target: type) type {
-    const Expired = struct {
-        pub fn call(_: @This()) ex.JustError(@typeInfo(Target.Values).@"struct".field_types) {
-            return ex.justError(Target.Values, error.TimedOut);
-        }
-    };
-    const Branches = struct { target: Target, timer: SleepUntil(Context).LetValue(Expired, .{}) };
-    const Race = ex.WhenAny(Branches);
+    const has_borrowed = value_traits.borrowsOperation(Target.Values);
     return struct {
         context: Context,
         target: Target,
         limit: Limit,
         pub const Values = Target.Values;
-        pub const one_shot = @import("../detail/completion_traits.zig").isOneShot(Target);
+        pub const one_shot = traits.isOneShot(Target);
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
             return struct {
-                sender: Self,
-                child: ex.meta.OperationOf(Race, *Op) = undefined,
-                connected: bool = false,
-                receiver: ex.TypedReceiver(Values, R),
+                context: Context,
+                limit: Limit,
+                receiver: core.TypedReceiver(Values, R),
+                target: core.ConnectedChild(Target, TargetReceiver) = .{},
+                timer: core.ConnectedChild(SleepUntil(Context), TimerReceiver) = .{},
+                cleanup_pair: core.PairCleanup(
+                    core.ConnectedChild(Target, TargetReceiver),
+                    core.ConnectedChild(SleepUntil(Context), TimerReceiver),
+                ) = .{},
+                bridge: StopBridge(R, 3) = .{},
+                winner: std.atomic.Value(Winner) = .init(.none),
+                result: core.CompletionRef(Values) = undefined,
                 started: StartGuard = .{},
                 const Op = @This();
+                const Winner = enum(u8) { none, target, timer };
+                pub const needs_cleanup = @TypeOf(@as(Op, undefined).cleanup_pair).needs_cleanup;
 
-                pub fn getEnv(self: *Op) ex.EnvOf(R) {
-                    return self.receiver.getEnv();
-                }
                 pub fn start(self: *Op) void {
                     self.started.begin();
-                    if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
+                    if (self.receiver.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     const now = Instant.now();
-                    const deadline = switch (self.sender.limit) {
+                    const deadline = switch (self.limit) {
                         .absolute => |instant| instant,
                         .relative => |ns| now.add(ns),
                     };
                     if (deadline.nanoseconds <= now.nanoseconds) return self.receiver.setError(error.TimedOut);
-                    const race: Race = ex.whenAny(Branches{ .target = self.sender.target, .timer = sleepUntil(self.sender.context, deadline).letValue(Expired, .{}) });
-                    core.connectChild(&self.child, race, self);
-                    self.connected = true;
-                    self.child.start();
+                    self.bridge.bindParent(self.receiver.getEnv().stop_token, self, cancel);
+                    if (self.bridge.token().stopRequested()) {
+                        self.result = .stopped;
+                        self.bridge.discardRemaining(2);
+                    } else {
+                        self.timer.connect(sleepUntil(self.context, deadline), TimerReceiver{ .op = self });
+                        self.target.start();
+                        self.timer.start();
+                    }
+                    self.finishOne();
                 }
+
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    if (self.connected) ex.cleanupOperation(&self.child, continuation) else continuation.run();
+                    self.cleanup_pair.run(self, "cleanup_pair", "target", "timer", continuation);
                 }
-                pub fn setValue(self: *Op, value: *const Race.Values) void {
-                    self.receiver.setValue(value);
+
+                fn claim(self: *Op, branch: Winner) bool {
+                    return self.winner.cmpxchgStrong(.none, branch, .acq_rel, .acquire) == null;
                 }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    self.receiver.setError(err);
+
+                fn cancel(ctx: *anyopaque) void {
+                    const self: *Op = @ptrCast(@alignCast(ctx));
+                    if (!self.bridge.forwardStop()) return;
+                    self.finishOne();
                 }
-                pub fn setStopped(self: *Op) void {
-                    self.receiver.setStopped();
+
+                fn finishOne(self: *Op) void {
+                    if (!self.bridge.release()) return;
+                    self.bridge.deinit();
+                    if (self.receiver.getEnv().stop_token.stopRequested()) {
+                        self.result.discardValue();
+                        self.result = .stopped;
+                        self.winner.store(.none, .monotonic);
+                    }
+                    if (comptime has_borrowed) {
+                        if (self.winner.load(.acquire) != .target) {
+                            return self.target.cleanup(core.CleanupContinuation.init(self, publishResult));
+                        }
+                    }
+                    self.receiver.completeRef(self.result);
                 }
+
+                fn publishResult(self: *Op) void {
+                    self.receiver.completeRef(self.result);
+                }
+
+                const TargetReceiver = struct {
+                    op: *Op,
+                    pub fn getEnv(self: @This()) core.Env {
+                        return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
+                    }
+                    pub fn setValue(self: @This(), values: *const Values) void {
+                        if (self.op.claim(.target)) {
+                            self.op.result = .{ .value = values };
+                            self.op.bridge.requestStop();
+                        } else {
+                            core.discardOwned(values);
+                        }
+                        self.op.finishOne();
+                    }
+                    pub fn setError(self: @This(), err: anyerror) void {
+                        if (self.op.claim(.target)) {
+                            self.op.result = .{ .err = err };
+                            self.op.bridge.requestStop();
+                        }
+                        self.op.finishOne();
+                    }
+                    pub fn setStopped(self: @This()) void {
+                        if (self.op.claim(.target)) {
+                            self.op.result = .stopped;
+                            self.op.bridge.requestStop();
+                        }
+                        self.op.finishOne();
+                    }
+                };
+
+                const TimerReceiver = struct {
+                    op: *Op,
+                    pub fn getEnv(self: @This()) core.Env {
+                        return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
+                    }
+                    pub fn setValue(self: @This(), _: *const SleepUntil(Context).Values) void {
+                        if (self.op.claim(.timer)) {
+                            self.op.result = .{ .err = error.TimedOut };
+                            self.op.bridge.requestStop();
+                        }
+                        self.op.finishOne();
+                    }
+                    pub fn setError(self: @This(), err: anyerror) void {
+                        if (self.op.claim(.timer)) {
+                            self.op.result = .{ .err = err };
+                            self.op.bridge.requestStop();
+                        }
+                        self.op.finishOne();
+                    }
+                    pub fn setStopped(self: @This()) void {
+                        if (self.op.claim(.timer)) {
+                            self.op.result = .stopped;
+                            self.op.bridge.requestStop();
+                        }
+                        self.op.finishOne();
+                    }
+                };
             };
         }
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
-            out.* = .{ .sender = self, .receiver = .init(receiver) };
+            const Op = Operation(@TypeOf(receiver));
+            out.* = .{ .context = self.context, .limit = self.limit, .receiver = .init(receiver) };
+            out.target.connect(self.target, Op.TargetReceiver{ .op = out });
         }
     };
 }
 
 pub fn OptionalDeadline(comptime Context: type, comptime Target: type) type {
-    const Timed = WithDeadline(Context, Target);
+    const Timed = Deadline(Context, Target);
     return struct {
         context: Context,
         target: Target,
         limit: ?Limit,
         pub const Values = Target.Values;
-        pub const one_shot = @import("../detail/completion_traits.zig").isOneShot(Target);
+        pub const one_shot = traits.isOneShot(Target);
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
+            const PlainOp = core.OperationOf(Target, core.TypedReceiver(Values, R));
+            const TimedOp = core.OperationOf(Timed, core.TypedReceiver(Values, R));
             return struct {
-                sender: Self,
-                receiver: ex.TypedReceiver(Values, R),
                 child: union {
-                    plain: ex.meta.OperationOf(Target, *Op),
-                    timed: ex.meta.OperationOf(Timed, *Op),
+                    plain: PlainOp,
+                    timed: TimedOp,
                 } = undefined,
-                mode: enum(u8) { idle, plain, timed } = .idle,
+                is_timed: bool = false,
                 started: StartGuard = .{},
                 const Op = @This();
+                pub const needs_cleanup = core.needsCleanup(PlainOp) or core.needsCleanup(TimedOp);
 
-                pub fn getEnv(self: *Op) ex.EnvOf(R) {
-                    return self.receiver.getEnv();
-                }
                 pub fn start(self: *Op) void {
                     self.started.begin();
-                    if (self.sender.limit) |limit| {
-                        self.child = .{ .timed = undefined };
-                        core.connectChild(&self.child.timed, ex.asSender(Deadline(Context, Target){
-                            .context = self.sender.context,
-                            .target = self.sender.target,
-                            .limit = limit,
-                        }), self);
-                        self.mode = .timed;
-                        self.child.timed.start();
-                    } else {
-                        self.child = .{ .plain = undefined };
-                        core.connectChild(&self.child.plain, self.sender.target, self);
-                        self.mode = .plain;
-                        self.child.plain.start();
-                    }
+                    if (self.is_timed) self.child.timed.start() else self.child.plain.start();
                 }
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    switch (self.mode) {
-                        .idle => continuation.run(),
-                        .plain => ex.cleanupOperation(&self.child.plain, continuation),
-                        .timed => ex.cleanupOperation(&self.child.timed, continuation),
-                    }
-                }
-                pub fn setValue(self: *Op, value: *const Values) void {
-                    self.receiver.setValue(value);
-                }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    self.receiver.setError(err);
-                }
-                pub fn setStopped(self: *Op) void {
-                    self.receiver.setStopped();
+                    if (self.is_timed)
+                        core.cleanupOperation(&self.child.timed, continuation)
+                    else
+                        core.cleanupOperation(&self.child.plain, continuation);
                 }
             };
         }
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
-            out.* = .{ .sender = self, .receiver = .init(receiver) };
+            const r = core.TypedReceiver(Values, @TypeOf(receiver)).init(receiver);
+            if (self.limit) |limit| {
+                out.* = .{ .child = .{ .timed = undefined }, .is_timed = true };
+                core.connectChild(&out.child.timed, Timed{
+                    .context = self.context,
+                    .target = self.target,
+                    .limit = limit,
+                }, r);
+            } else {
+                out.* = .{ .child = .{ .plain = undefined }, .is_timed = false };
+                core.connectChild(&out.child.plain, self.target, r);
+            }
         }
     };
 }
 
 pub fn WithDeadline(comptime Context: type, comptime Target: type) type {
-    return ex.Sender(Deadline(Context, Target));
+    return fluent.Sender(Deadline(Context, Target));
 }
 pub const WithTimeout = WithDeadline;
 
 pub fn WithOptionalDeadline(comptime Context: type, comptime Target: type) type {
-    return ex.Sender(OptionalDeadline(Context, Target));
+    return fluent.Sender(OptionalDeadline(Context, Target));
 }
 pub const WithOptionalTimeout = WithOptionalDeadline;
 
 pub fn withDeadline(context: anytype, target: anytype, deadline: Instant) WithDeadline(@TypeOf(context), @TypeOf(target)) {
     const D = Deadline(@TypeOf(context), @TypeOf(target));
-    return ex.asSender(D{ .context = context, .target = target, .limit = .{ .absolute = deadline } });
+    return fluent.asSender(D{ .context = context, .target = target, .limit = .{ .absolute = deadline } });
 }
 
 pub fn withTimeout(context: anytype, target: anytype, nanoseconds: u64) WithTimeout(@TypeOf(context), @TypeOf(target)) {
     const D = Deadline(@TypeOf(context), @TypeOf(target));
-    return ex.asSender(D{ .context = context, .target = target, .limit = .{ .relative = nanoseconds } });
+    return fluent.asSender(D{ .context = context, .target = target, .limit = .{ .relative = nanoseconds } });
 }
 
 pub fn withOptionalDeadline(context: anytype, target: anytype, deadline: ?Instant) WithOptionalDeadline(@TypeOf(context), @TypeOf(target)) {
     const D = OptionalDeadline(@TypeOf(context), @TypeOf(target));
-    return ex.asSender(D{ .context = context, .target = target, .limit = if (deadline) |d| .{ .absolute = d } else null });
+    return fluent.asSender(D{ .context = context, .target = target, .limit = if (deadline) |d| .{ .absolute = d } else null });
 }
 
 pub fn withOptionalTimeout(context: anytype, target: anytype, nanoseconds: ?u64) WithOptionalTimeout(@TypeOf(context), @TypeOf(target)) {
     const D = OptionalDeadline(@TypeOf(context), @TypeOf(target));
-    return ex.asSender(D{ .context = context, .target = target, .limit = if (nanoseconds) |ns| .{ .relative = ns } else null });
+    return fluent.asSender(D{ .context = context, .target = target, .limit = if (nanoseconds) |ns| .{ .relative = ns } else null });
 }
 
 pub const Tick = struct { scheduled: Instant, missed: u64 };
@@ -202,17 +280,17 @@ fn Clock(comptime Context: type) type {
         const Self = @This();
         const Step = struct {
             clock: *Self,
-            pub const Values = ex.Values(.{?Tick});
+            pub const Values = @Tuple(&.{?Tick});
             pub fn Operation(comptime R: type) type {
                 return struct {
                     clock: *Self,
-                    receiver: ex.TypedReceiver(Values, R),
-                    child: ex.meta.OperationOf(SleepUntil(Context), *Op) = undefined,
-                    connected: bool = false,
+                    receiver: core.TypedReceiver(Values, R),
+                    child: core.ConnectedChild(SleepUntil(Context), *Op) = .{},
                     output: Values = undefined,
                     const Op = @This();
+                    pub const needs_cleanup = core.ConnectedChild(SleepUntil(Context), *Op).needs_cleanup;
 
-                    pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                    pub fn getEnv(self: *Op) core.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
                     pub fn start(self: *Op) void {
@@ -220,14 +298,13 @@ fn Clock(comptime Context: type) type {
                         const clock = self.clock;
                         if (clock.period == 0) return self.receiver.setError(error.InvalidPeriod);
                         if (clock.deadline == null) clock.deadline = Instant.now().add(clock.period);
-                        core.connectChild(&self.child, sleepUntil(clock.context, clock.deadline.?), self);
-                        self.connected = true;
+                        self.child.connect(sleepUntil(clock.context, clock.deadline.?), self);
                         self.child.start();
                     }
                     pub fn cleanup(self: *Op, continuation: anytype) void {
-                        if (self.connected) ex.cleanupOperation(&self.child, continuation) else continuation.run();
+                        self.child.cleanup(continuation);
                     }
-                    pub fn setValue(self: *Op, _: *const ex.Values(.{})) void {
+                    pub fn setValue(self: *Op, _: *const @Tuple(&.{})) void {
                         const clock = self.clock;
                         const scheduled = clock.deadline.?;
                         const missed = (Instant.now().nanoseconds -| scheduled.nanoseconds) / clock.period;
@@ -250,8 +327,8 @@ fn Clock(comptime Context: type) type {
                 out.* = .{ .clock = self.clock, .receiver = .init(receiver) };
             }
         };
-        pub fn pull(self: *Self) ex.Sender(Step) {
-            return ex.asSender(Step{ .clock = self });
+        pub fn pull(self: *Self) fluent.Sender(Step) {
+            return fluent.asSender(Step{ .clock = self });
         }
     };
 }

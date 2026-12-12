@@ -1,10 +1,21 @@
 //! Public compile-time queries. These analyze types; they never execute work.
 const c = @import("detail/callable.zig");
 const diagnostics = @import("detail/diagnostics.zig");
+const value_traits = @import("execution/value_traits.zig");
+const completion_traits = @import("detail/completion_traits.zig");
 
 pub const isSender = diagnostics.isSender;
 pub const isScopeAssociation = diagnostics.isScopeAssociation;
 pub const isScopeToken = diagnostics.isScopeToken;
+pub const containsPointer = value_traits.containsPointer;
+pub const borrowsOperation = value_traits.borrowsOperation;
+pub const isIndependent = value_traits.isIndependent;
+pub const isTransferable = value_traits.isTransferable;
+pub const isChannelOwned = value_traits.isChannelOwned;
+pub const containsOwned = value_traits.containsOwned;
+pub const canError = completion_traits.canError;
+pub const isOneShot = completion_traits.isOneShot;
+pub const isCloneable = completion_traits.isCloneable;
 
 /// Build a success/argument tuple from a list of types: Values(.{i64, bool}).
 pub fn Values(comptime types: anytype) type {

@@ -31,7 +31,7 @@ switch (result[0]) {
 
 ## 周期 tick
 
-`time.ticks(ctx, period_ns)` 创建 `time.Ticks(Context)` 数据源。用 `ex.sender(ticks, ex.pipe.identity(), ex.sink.push(Handle, args))` 逐项处理，或用 `ex.pipe.take(n)` 在第 n 个 tick 后成功结束。每个条目含计划时间和错过的周期数，慢 handler 完成后沿固定时间线继续。
+`time.ticks(ctx, period_ns)` 创建 `time.Ticks(Context)` 数据源。用 `ex.pipeline(ticks, ex.pipe.identity(), ex.sink.push(Handle, args))` 逐项处理，或用 `ex.pipe.take(n)` 在第 n 个 tick 后成功结束。每个条目含计划时间和错过的周期数，慢 handler 完成后沿固定时间线继续。
 
 ## 限制队列与资源数量
 

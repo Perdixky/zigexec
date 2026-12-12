@@ -3,7 +3,8 @@
 const std = @import("std");
 const blocking = @import("../detail/blocking.zig");
 const wait = @import("../sync/wait_queue.zig");
-const ex = @import("../root.zig");
+const fluent = @import("../execution/sender.zig");
+const io = @import("../io/root.zig");
 const core = @import("../execution/protocol.zig");
 const os = @import("../os/linux.zig");
 const endpoint = @import("endpoint.zig");
@@ -299,11 +300,11 @@ pub const Action = union(enum) { handshake, read: []u8, write: []const u8, shutd
 const Step = union(enum) { done: usize, read, write };
 
 pub fn Drive(comptime C: type) type {
-    return ex.Sender(Driver(C));
+    return fluent.Sender(Driver(C));
 }
 
 pub fn drive(context: anytype, session: *Session, action: Action) Drive(@TypeOf(context)) {
-    return ex.asSender(Driver(@TypeOf(context)){ .context = context, .session = session, .action = action });
+    return fluent.asSender(Driver(@TypeOf(context)){ .context = context, .session = session, .action = action });
 }
 
 fn Driver(comptime C: type) type {
@@ -312,21 +313,21 @@ fn Driver(comptime C: type) type {
         session: *Session,
         action: Action,
         const Self = @This();
-        pub const Values = ex.Values(.{usize});
+        pub const Values = @Tuple(&.{usize});
 
         pub fn Operation(comptime R: type) type {
             return struct {
                 sender: Self,
-                receiver: ex.TypedReceiver(Values, R),
-                poll: ex.meta.OperationOf(ex.io.Poll(C), *Op) = undefined,
+                receiver: core.TypedReceiver(Values, R),
+                poll: core.OperationOf(io.Poll(C), *Op) = undefined,
                 value: Values = undefined,
                 holds_write: bool = false,
                 canceled: bool = false,
-                stop_cb: ex.StopCallbackFor(R) = .{},
+                stop_cb: core.StopCallbackFor(R) = .{},
                 waiter: wait.Node = .{ .complete = resumeFromWait },
                 const Op = @This();
 
-                pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                pub fn getEnv(self: *Op) core.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn start(self: *Op) void {
@@ -389,7 +390,7 @@ fn Driver(comptime C: type) type {
                                 }
                                 session.mutex.unlock();
                                 wake.run();
-                                const readiness = if (outcome == .read) ex.io.readable(s.context, session.fd) else ex.io.writable(s.context, session.fd);
+                                const readiness = if (outcome == .read) io.readable(s.context, session.fd) else io.writable(s.context, session.fd);
                                 core.connectChild(&self.poll, readiness, self);
                                 self.poll.start();
                             },

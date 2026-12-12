@@ -60,8 +60,12 @@ pub const ScheduleTask = @import("detail/task.zig").Task;
 pub const connectInto = core.connectInto;
 pub const TypedReceiver = core.TypedReceiver;
 pub const start = core.start;
+pub const CleanupContinuation = core.CleanupContinuation;
 pub const cleanupOperation = core.cleanupOperation;
 pub const cleanupOperations = core.cleanupOperations;
+pub const CleanupSequence = @import("execution/cleanup.zig").CleanupSequence;
+pub const cleanupSequence = @import("execution/cleanup.zig").cleanupSequence;
+pub const discardSender = core.discardSender;
 
 pub fn just(values: anytype) Just(@typeInfo(@import("detail/tuple.zig").ValueTuple(@TypeOf(values))).@"struct".field_types) {
     return asSender(@import("senders/immediate.zig").just(values));
@@ -103,11 +107,7 @@ pub fn letValue(
     input: anytype,
     target: anytype,
     args: anytype,
-) LetValue(
-    @TypeOf(input),
-    if (@TypeOf(target) == type) target else if (@typeInfo(@TypeOf(target)) == .@"fn") cb.Resolved(target, @TypeOf(args)) else @TypeOf(target),
-    .{},
-) {
+) LetValue(@TypeOf(input), @TypeOf(@import("algorithms/let_value.zig").capture(target, args)), .{}) {
     return asSender(@import("algorithms/let_value.zig").letValue(input, target, args));
 }
 pub fn letError(input: anytype, comptime callback: anytype, args: anytype) LetError(@TypeOf(input), cb.Resolved(callback, @TypeOf(args)), .{}) {
@@ -171,7 +171,9 @@ pub const net = @import("net/root.zig");
 pub const fs = @import("fs/root.zig");
 pub const Pipeline = @import("pipeline/root.zig").Sender;
 pub const Port = @import("pipeline/port.zig");
-pub const sender = @import("pipeline/root.zig").sender;
+pub const pipeline = @import("pipeline/root.zig").sender;
+/// Compatibility alias for `pipeline(source, pipe, sink)`.
+pub const sender = pipeline;
 pub const source = @import("pipeline/source.zig");
 pub const sink = @import("pipeline/sink.zig");
 pub const time = @import("time/root.zig");
@@ -180,6 +182,8 @@ pub const sync = @import("sync/root.zig");
 
 test {
     _ = @import("net/address_lookup.zig");
+    _ = @import("net/buffer_lease.zig");
+    _ = @import("net/frame_cursor.zig");
     _ = @import("net/framing.zig");
     _ = @import("io/worker.zig");
 }

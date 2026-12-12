@@ -10,18 +10,34 @@ pub fn ImmediateKind(comptime V: type, comptime channel: ?enum { value, err, sto
         .err => anyerror,
         .stopped => void,
     } else c.Completion(V);
+    const owns_value = @import("../execution/value_traits.zig").containsOwned(Storage);
     return struct {
         payload: Storage,
         pub const Values = V;
         pub const can_error = channel == null or channel == .err;
+        pub const one_shot = owns_value;
+        pub const needs_discard = owns_value;
         const Self = @This();
+        pub fn discard(self: *Self) void {
+            c.discardOwned(&self.payload);
+        }
         pub fn Operation(comptime R: type) type {
             return struct {
                 receiver: c.TypedReceiver(V, R),
                 payload: Storage,
                 started: StartGuard = .{},
+                pending: if (owns_value) bool else void = if (owns_value) true else {},
+                pub const needs_cleanup = owns_value;
+                pub fn cleanup(self: *@This(), after: anytype) void {
+                    if (owns_value and self.pending) {
+                        self.pending = false;
+                        c.discardOwned(&self.payload);
+                    }
+                    after.run();
+                }
                 pub fn start(self: *@This()) void {
                     self.started.begin();
+                    if (owns_value) self.pending = false;
                     if (channel) |k| switch (k) {
                         .value => self.receiver.setValue(&self.payload),
                         .err => self.receiver.setError(self.payload),

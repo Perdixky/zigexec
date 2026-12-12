@@ -52,9 +52,8 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                 sender: S,
                 receiver: c.TypedReceiver(Values, R),
                 task: Task = .{ .run = execute },
-                child: c.OperationOf(S, *Op) = undefined,
+                child: c.ConnectedChild(S, *Op) = .{},
                 started: StartGuard = .{},
-                child_connected: bool = false,
                 /// The second arrival (start returning or cleanup finishing)
                 /// owns delivery. Publishing completion also makes the outcome
                 /// and detached child visible to the starting thread.
@@ -63,6 +62,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                 /// `.none` while the loop should keep iterating.
                 terminal: Outcome = .none,
                 const Op = @This();
+                pub const needs_cleanup = c.ConnectedChild(S, *Op).needs_cleanup;
 
                 const Phase = enum(u8) { starting, waiting, completed };
 
@@ -81,9 +81,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                     return self.receiver.getEnv();
                 }
                 pub fn cleanup(self: *Op, continuation: anytype) void {
-                    if (!self.child_connected) return continuation.run();
-                    self.child_connected = false;
-                    c.cleanupOperation(&self.child, continuation);
+                    self.child.cleanup(continuation);
                 }
                 fn schedule(self: *Op) void {
                     (Trampoline{}).submit(&self.task);
@@ -103,9 +101,8 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                             self.deliver(.stopped);
                             return;
                         }
-                        if (!self.child_connected) {
-                            c.connectChild(&self.child, self.sender, self);
-                            self.child_connected = true;
+                        if (!self.child.isConnected()) {
+                            self.child.connect(self.sender, self);
                         }
                         self.phase.store(.starting, .monotonic);
                         self.child.start();
@@ -130,23 +127,34 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                     self.schedule();
                 }
 
+                fn finishDeliver(self: *Op) void {
+                    const receiver = self.receiver;
+                    switch (self.terminal) {
+                        .none => unreachable,
+                        .value => receiver.setValue(&.{}),
+                        .err => |err| receiver.setError(err),
+                        .stopped => receiver.setStopped(),
+                    }
+                }
+
                 /// Detach the child, then hand the result to the receiver. The
                 /// detach runs first so the receiver may reclaim this storage.
                 fn deliver(self: *Op, outcome: Outcome) void {
-                    const Forward = struct {
-                        op: *Op,
-                        outcome: Outcome,
-                        pub fn run(action: @This()) void {
-                            const receiver = action.op.receiver;
-                            switch (action.outcome) {
-                                .none => unreachable,
-                                .value => receiver.setValue(&.{}),
-                                .err => |err| receiver.setError(err),
-                                .stopped => receiver.setStopped(),
-                            }
-                        }
-                    };
-                    self.cleanup(Forward{ .op = self, .outcome = outcome });
+                    self.terminal = outcome;
+                    self.cleanup(c.CleanupContinuation.init(self, finishDeliver));
+                }
+
+                fn finishSettle(self: *Op) void {
+                    // Publish only after cleanup has detached all child
+                    // resources. If start has not returned yet, the
+                    // starting thread owns delivery once it does.
+                    if (self.phase.swap(.completed, .acq_rel) == .starting) return;
+                    switch (self.terminal) {
+                        .none => self.schedule(),
+                        .value => self.receiver.setValue(&.{}),
+                        .err => |err| self.receiver.setError(err),
+                        .stopped => self.receiver.setStopped(),
+                    }
                 }
 
                 /// Completion entry point. Every completed round detaches its
@@ -156,24 +164,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                 /// (the loop delivers it once it stops iterating).
                 fn settle(self: *Op, outcome: Outcome) void {
                     self.terminal = outcome;
-                    const Forward = struct {
-                        op: *Op,
-                        outcome: Outcome,
-                        pub fn run(action: @This()) void {
-                            const op = action.op;
-                            // Publish only after cleanup has detached all child
-                            // resources. If start has not returned yet, the
-                            // starting thread owns delivery once it does.
-                            if (op.phase.swap(.completed, .acq_rel) == .starting) return;
-                            switch (action.outcome) {
-                                .none => op.schedule(),
-                                .value => op.receiver.setValue(&.{}),
-                                .err => |err| op.receiver.setError(err),
-                                .stopped => op.receiver.setStopped(),
-                            }
-                        }
-                    };
-                    self.cleanup(Forward{ .op = self, .outcome = outcome });
+                    self.cleanup(c.CleanupContinuation.init(self, finishSettle));
                 }
 
                 pub fn setValue(self: *Op, values: *const S.Values) void {
@@ -191,8 +182,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
         pub fn connectInto(self: Self, out: anytype, r: anytype) void {
             // Like stdexec, the first child is connected with the repeat itself.
             out.* = .{ .sender = self.sender, .receiver = .init(r) };
-            c.connectChild(&out.child, self.sender, out);
-            out.child_connected = true;
+            out.child.connect(self.sender, out);
         }
     };
 }

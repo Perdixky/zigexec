@@ -2,12 +2,12 @@
 
 **English** · [简体中文](pipelines.zh-CN.md) · [Documentation](README.md)
 
-`ex.sender(source, pipe, sink)` builds an ordinary sender. Construction and connection do not start I/O. Each operation starts with its own source, pipe cursor, and sink state. The sink decides the success values for the entire operation.
+`ex.pipeline(source, pipe, sink)` builds an ordinary sender. Construction and connection do not start I/O. Each operation starts with its own source, pipe cursor, and sink state. The sink decides the success values for the entire operation.
 
 ```zig
 const input = ex.source.fromSlice(u32, &.{ 1, 2, 3, 4, 5, 6 });
 const first_five = ex.pipe.chain(ex.pipe.take(5), ex.pipe.chunk(3));
-const batches = try ex.sender(input, first_five, ex.sink.count()).syncWait(.{});
+const batches = try ex.pipeline(input, first_five, ex.sink.count()).syncWait(.{});
 // Success is .{2}, from a batch of three and a tail of two.
 ```
 
@@ -22,3 +22,19 @@ Use `ex.pipe.map(Callback, args)` and `ex.pipe.filter(Callback, args)` for synch
 `ex.source.fromPull(producer)` (or passing a stateful producer declaring `pull()` directly to `ex.sender`) adapts a producer whose `pull()` returns a sender with one optional value. A null optional means EOF. The producer can use `commitItem()` to mark an item consumed before push, `retire()` to return a release sender after delivery, `earlyEnd()` to track interruption of delivery, and `finish()` to release its reading state on every terminal path. A borrowed item must remain valid after read cleanup through delivery and release.
 
 For a bounded handoff between two pipelines, use a channel reader and writer. The writer closes the channel at normal EOF. The default `writer()` accepts independent values or transferable handles. Use `borrowedWriter()` when the caller can keep the backing storage valid through downstream delivery and cleanup. A value type with `pub const channel_owned = true` supplies `take(*T) T` and `deinit(*T)`. Its writer accepts a movable `*T` handle and transfers ownership at admission. Its reader delivers a mutable handle that it releases after delivery cleanup. Use `ex.sync.channel(T, .{ .capacity = capacity })` chained with `.letValue(...)` to allocate a channel at start, deliver a borrowed `ChannelView(T)` downstream, and drain and destroy the channel during cleanup. Chain `.retire()` to release it before subsequent stages. See the [queued echo example](../examples/async_echo.zig).
+
+## Moving an item into a channel
+
+Use `ex.pipeline(source, transform, sink)` or its alias `ex.sender`. POSIX pipe operations are also available under `ex.io.pipe`.
+
+For an `OwnedMessage` or `BufferLease`, call `channel.sendOwned(&item)` or `channel.writer().push(&item)`. Keep the original handle at a stable address until completion. Successful admission empties it, including direct delivery to a waiting reader. Cancellation before admission and `ChannelClosed` leave it intact. Both senders are one-shot. With an explicit `receive()`, release the returned handle or move it again. A channel reader in a pipeline performs that release automatically.
+
+```zig
+var lease = try pool.dupe("hello");
+defer lease.release();
+_ = (try channel.sendOwned(&lease).syncWait(.{})) orelse return error.Canceled;
+var item = (try channel.receive().syncWait(.{})).?[0].?;
+defer item.release();
+```
+
+This example uses a live `Channel(ex.net.BufferLease)` with space for one item and a single consumer. See [ownership tests](../tests/ownership.zig) for canceled, failed, and successful deliveries.

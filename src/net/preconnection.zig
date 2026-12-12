@@ -1,5 +1,9 @@
 const std = @import("std");
-const ex = @import("../root.zig");
+const fluent = @import("../execution/sender.zig");
+const ScheduleTask = @import("../detail/task.zig").Task;
+const TrampolineScheduler = @import("../schedulers/trampoline.zig").TrampolineScheduler;
+const io = @import("../io/root.zig");
+const time = @import("../time/root.zig");
 const core = @import("../execution/protocol.zig");
 const os = @import("../os/linux.zig");
 const candidates = @import("candidates.zig");
@@ -10,7 +14,7 @@ const tls = @import("tls.zig");
 const linux = std.os.linux;
 const Endpoint = candidates.Endpoint;
 const Address = candidates.Address;
-const Empty = ex.Values(.{});
+const Empty = @Tuple(&.{});
 
 pub const Preference = enum { indifferent, require, prohibit, prefer, avoid };
 pub const Options = struct {
@@ -23,15 +27,15 @@ pub const Options = struct {
     message_boundaries: Preference = .indifferent,
 };
 pub const InitiateOptions = struct {
-    deadline: ?ex.time.Instant = null,
-    worker: ?*ex.io.Worker = null,
+    deadline: ?time.Instant = null,
+    worker: ?*io.Worker = null,
     tcp_nodelay: bool = false,
 };
 pub const ListenOptions = struct {
     backlog: u31 = 128,
     reuse_address: bool = true,
-    worker: ?*ex.io.Worker = null,
-    deadline: ?ex.time.Instant = null,
+    worker: ?*io.Worker = null,
+    deadline: ?time.Instant = null,
     tcp_nodelay: bool = false,
     handshake_timeout_ns: ?u64 = 10 * std.time.ns_per_s,
 };
@@ -72,16 +76,16 @@ pub fn Preconnection(comptime F: type) type {
             return candidates.Resolve(C);
         }
         pub fn Initiate(comptime C: type) type {
-            return ex.Sender(Open(C, false, true));
+            return fluent.Sender(Open(C, false, true));
         }
         pub fn Listen(comptime C: type) type {
-            return ex.Sender(Open(C, true, true));
+            return fluent.Sender(Open(C, true, true));
         }
         pub fn InitiateInto(comptime C: type) type {
-            return ex.Sender(Open(C, false, false));
+            return fluent.Sender(Open(C, false, false));
         }
         pub fn ListenInto(comptime C: type) type {
-            return ex.Sender(Open(C, true, false));
+            return fluent.Sender(Open(C, true, false));
         }
 
         pub fn resolve(self: Self, context: anytype, options: candidates.Options) Resolve(@TypeOf(context)) {
@@ -89,19 +93,19 @@ pub fn Preconnection(comptime F: type) type {
         }
         /// Resource-owning sender yielding a borrowed ConnectionView; closes asynchronously on cleanup.
         pub fn initiate(self: Self, context: anytype, options: InitiateOptions) Initiate(@TypeOf(context)) {
-            return ex.asSender(Open(@TypeOf(context), false, true){ .config = self, .context = context, .output = {}, .options = options });
+            return fluent.asSender(Open(@TypeOf(context), false, true){ .config = self, .context = context, .output = {}, .options = options });
         }
         /// Resource-owning sender yielding a borrowed ListenerView; closes asynchronously on cleanup.
         pub fn listen(self: Self, context: anytype, options: ListenOptions) Listen(@TypeOf(context)) {
-            return ex.asSender(Open(@TypeOf(context), true, true){ .config = self, .context = context, .output = {}, .options = options });
+            return fluent.asSender(Open(@TypeOf(context), true, true){ .config = self, .context = context, .output = {}, .options = options });
         }
         /// Escape hatch: initiate into a caller-managed Connection owner.
         pub fn initiateInto(self: Self, context: anytype, output: *Connection(@TypeOf(context)), options: InitiateOptions) InitiateInto(@TypeOf(context)) {
-            return ex.asSender(Open(@TypeOf(context), false, false){ .config = self, .context = context, .output = output, .options = options });
+            return fluent.asSender(Open(@TypeOf(context), false, false){ .config = self, .context = context, .output = output, .options = options });
         }
         /// Escape hatch: listen into a caller-managed Listener owner.
         pub fn listenInto(self: Self, context: anytype, output: *Listener(@TypeOf(context)), options: ListenOptions) ListenInto(@TypeOf(context)) {
-            return ex.asSender(Open(@TypeOf(context), true, false){ .config = self, .context = context, .output = output, .options = options });
+            return fluent.asSender(Open(@TypeOf(context), true, false){ .config = self, .context = context, .output = output, .options = options });
         }
 
         fn validate(self: Self, listening: bool, target: Endpoint) !void {
@@ -124,7 +128,7 @@ pub fn Preconnection(comptime F: type) type {
         fn Open(comptime C: type, comptime listening: bool, comptime owned: bool) type {
             const Owner = if (listening) Listener(C) else Connection(C);
             const View = Owner.View;
-            const ResultValues = if (owned) ex.Values(.{View}) else Empty;
+            const ResultValues = if (owned) @Tuple(&.{View}) else Empty;
             const Binding = union(enum) { next_remote, bind: ?Address };
             return struct {
                 config: Self,
@@ -136,20 +140,21 @@ pub fn Preconnection(comptime F: type) type {
 
                 pub fn Operation(comptime R: type) type {
                     const ResolveOp = Resolve(C);
-                    const Connect = ex.time.WithOptionalDeadline(C, ex.io.Connect(C));
-                    const Handshake = ex.time.WithOptionalDeadline(C, tls.Drive(C));
+                    const Connect = time.WithOptionalDeadline(C, io.Connect(C));
+                    const Handshake = time.WithOptionalDeadline(C, tls.Drive(C));
                     return struct {
                         sender: Sender,
-                        receiver: ex.TypedReceiver(ResultValues, R),
+                        receiver: core.TypedReceiver(ResultValues, R),
                         owner: if (owned) Owner else void = if (owned) .{} else {},
                         opened: if (owned) bool else void = if (owned) false else {},
                         result: if (owned) ResultValues else void = undefined,
-                        close_after: if (owned) core.CleanupBox(128) else void = undefined,
+                        close_after: if (owned) core.CleanupContinuation else void = if (owned) .noop else {},
+                        pending_result: core.Completion(Empty) = undefined,
                         child: union {
-                            resolver: ex.meta.OperationOf(ResolveOp, ResolveReceiver),
-                            connect: if (!listening) ex.meta.OperationOf(Connect, ConnectReceiver) else void,
-                            handshake: if (!listening and has_tls) ex.meta.OperationOf(Handshake, HandshakeReceiver) else void,
-                            close: if (owned) ex.meta.OperationOf(Owner.Close, CloseReceiver) else void,
+                            resolver: core.OperationOf(ResolveOp, ResolveReceiver),
+                            connect: if (!listening) core.OperationOf(Connect, ConnectReceiver) else void,
+                            handshake: if (!listening and has_tls) core.OperationOf(Handshake, HandshakeReceiver) else void,
+                            close: if (owned) core.OperationOf(Owner.Close, CloseReceiver) else void,
                         } = undefined,
                         list: ?candidates.Addresses = null,
                         local_list: if (!listening) ?candidates.Addresses else void = if (!listening) null else {},
@@ -161,7 +166,7 @@ pub fn Preconnection(comptime F: type) type {
                         encoded: Address.SockAddr = undefined,
                         secure: if (has_tls) ?tls.Context else void = if (has_tls) null else {},
                         session: if (!listening and has_tls) ?tls.Session else void = if (!listening and has_tls) null else {},
-                        task: ex.ScheduleTask = .{ .run = tryNext },
+                        task: ScheduleTask = .{ .run = tryNext },
                         target: Endpoint = undefined,
                         eligible: bool = false,
                         const Op = @This();
@@ -169,7 +174,7 @@ pub fn Preconnection(comptime F: type) type {
                         fn targetOwner(self: *Op) *Owner {
                             return if (comptime owned) &self.owner else self.sender.output;
                         }
-                        pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                        pub fn getEnv(self: *Op) core.EnvOf(R) {
                             return self.receiver.getEnv();
                         }
                         pub fn start(self: *Op) void {
@@ -204,7 +209,7 @@ pub fn Preconnection(comptime F: type) type {
                             if (comptime !owned) return continuation.run();
                             if (!self.opened) return continuation.run();
                             self.opened = false;
-                            self.close_after = .init(continuation);
+                            self.close_after = core.CleanupContinuation.fromValue(continuation);
                             self.child = .{ .close = undefined };
                             core.connectChild(&self.child.close, self.owner.close(), CloseReceiver{ .op = self });
                             self.child.close.start();
@@ -225,12 +230,12 @@ pub fn Preconnection(comptime F: type) type {
                         }
                         fn expired(self: *Op) bool {
                             const deadline = self.sender.options.deadline orelse return false;
-                            return ex.time.Instant.now().nanoseconds >= deadline.nanoseconds;
+                            return time.Instant.now().nanoseconds >= deadline.nanoseconds;
                         }
                         fn schedule(self: *Op) void {
-                            (ex.TrampolineScheduler{}).submit(&self.task);
+                            (TrampolineScheduler{}).submit(&self.task);
                         }
-                        fn tryNext(task: *ex.ScheduleTask) void {
+                        fn tryNext(task: *ScheduleTask) void {
                             const self: *Op = @fieldParentPtr("task", task);
                             if (self.getEnv().stop_token.stopRequested()) return self.finish(.stopped);
                             if (self.expired()) return self.finish(.{ .err = error.TimedOut });
@@ -290,9 +295,9 @@ pub fn Preconnection(comptime F: type) type {
                         fn connect(self: *Op) void {
                             comptime if (listening) unreachable;
                             const s = self.sender;
-                            const sender = ex.io.connect(s.context, self.fd, @ptrCast(self.encoded.ptr()), self.encoded.len);
+                            const sender = io.connect(s.context, self.fd, @ptrCast(self.encoded.ptr()), self.encoded.len);
                             self.child = .{ .connect = undefined };
-                            core.connectChild(&self.child.connect, ex.time.withOptionalDeadline(s.context, sender, s.options.deadline), ConnectReceiver{ .op = self });
+                            core.connectChild(&self.child.connect, time.withOptionalDeadline(s.context, sender, s.options.deadline), ConnectReceiver{ .op = self });
                             self.child.connect.start();
                         }
                         fn connected(self: *Op) void {
@@ -307,7 +312,7 @@ pub fn Preconnection(comptime F: type) type {
                             self.session = tls.Session.init(secure, self.fd, self.target, alpn) catch |err| return self.finish(.{ .err = err });
                             const handshake = tls.drive(s.context, &self.session.?, .handshake);
                             self.child = .{ .handshake = undefined };
-                            core.connectChild(&self.child.handshake, ex.time.withOptionalDeadline(s.context, handshake, s.options.deadline), HandshakeReceiver{ .op = self });
+                            core.connectChild(&self.child.handshake, time.withOptionalDeadline(s.context, handshake, s.options.deadline), HandshakeReceiver{ .op = self });
                             self.child.handshake.start();
                         }
                         fn promote(self: *Op) void {
@@ -343,7 +348,7 @@ pub fn Preconnection(comptime F: type) type {
                             if (self.fd >= 0) os.close(self.fd) catch {};
                             self.fd = -1;
                         }
-                        fn finish(self: *Op, result: ex.Completion(ResultValues)) void {
+                        fn finish(self: *Op, result: core.Completion(ResultValues)) void {
                             self.closeCandidate();
                             if (comptime has_tls) if (self.secure) |*secure| secure.deinit();
                             if (self.list) |*list| list.deinit();
@@ -386,7 +391,7 @@ pub fn Preconnection(comptime F: type) type {
                         };
                         const ResolveReceiver = struct {
                             op: *Op,
-                            pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                            pub fn getEnv(self: @This()) core.EnvOf(R) {
                                 return self.op.getEnv();
                             }
                             pub fn setValue(self: @This(), values: *const ResolveOp.Values) void {
@@ -396,34 +401,33 @@ pub fn Preconnection(comptime F: type) type {
                                 } else {
                                     self.op.list = addresses;
                                 }
-                                ex.cleanupOperation(&self.op.child.resolver, Resolved{ .op = self.op, .result = .{ .value = .{} } });
+                                self.op.pending_result = .{ .value = .{} };
+                                core.cleanupOperation(&self.op.child.resolver, core.CleanupContinuation.init(self.op, onResolved));
                             }
                             pub fn setError(self: @This(), err: anyerror) void {
-                                ex.cleanupOperation(&self.op.child.resolver, Resolved{ .op = self.op, .result = .{ .err = err } });
+                                self.op.pending_result = .{ .err = err };
+                                core.cleanupOperation(&self.op.child.resolver, core.CleanupContinuation.init(self.op, onResolved));
                             }
                             pub fn setStopped(self: @This()) void {
-                                ex.cleanupOperation(&self.op.child.resolver, Resolved{ .op = self.op, .result = .stopped });
+                                self.op.pending_result = .stopped;
+                                core.cleanupOperation(&self.op.child.resolver, core.CleanupContinuation.init(self.op, onResolved));
                             }
                         };
-                        const Resolved = struct {
-                            op: *Op,
-                            result: ex.Completion(Empty),
-                            pub fn run(self: @This()) void {
-                                if (self.result != .value) return self.op.finish(switch (self.result) {
-                                    .err => |err| .{ .err = err },
-                                    .stopped => .stopped,
-                                    .value => unreachable,
-                                });
-                                if (comptime !listening) if (self.op.resolving_local) {
-                                    self.op.resolving_local = false;
-                                    return self.op.remoteReady();
-                                };
-                                self.op.schedule();
-                            }
-                        };
+                        fn onResolved(self: *Op) void {
+                            if (self.pending_result != .value) return self.finish(switch (self.pending_result) {
+                                .err => |err| .{ .err = err },
+                                .stopped => .stopped,
+                                .value => unreachable,
+                            });
+                            if (comptime !listening) if (self.resolving_local) {
+                                self.resolving_local = false;
+                                return self.remoteReady();
+                            };
+                            self.schedule();
+                        }
                         const ConnectReceiver = struct {
                             op: *Op,
-                            pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                            pub fn getEnv(self: @This()) core.EnvOf(R) {
                                 return self.op.getEnv();
                             }
                             pub fn setValue(self: @This(), _: *const Empty) void {
@@ -435,28 +439,25 @@ pub fn Preconnection(comptime F: type) type {
                             pub fn setStopped(self: @This()) void {
                                 self.retire(.stopped);
                             }
-                            fn retire(self: @This(), result: ex.Completion(Empty)) void {
-                                ex.cleanupOperation(&self.op.child.connect, Connected{ .op = self.op, .result = result });
+                            fn retire(self: @This(), result: core.Completion(Empty)) void {
+                                self.op.pending_result = result;
+                                core.cleanupOperation(&self.op.child.connect, core.CleanupContinuation.init(self.op, onConnected));
                             }
                         };
-                        const Connected = struct {
-                            op: *Op,
-                            result: ex.Completion(Empty),
-                            pub fn run(self: @This()) void {
-                                switch (self.result) {
-                                    .value => self.op.connected(),
-                                    .stopped => self.op.finish(.stopped),
-                                    .err => |err| {
-                                        if (fatal(err)) return self.op.finish(.{ .err = err });
-                                        self.op.closeCandidate();
-                                        self.op.schedule();
-                                    },
-                                }
+                        fn onConnected(self: *Op) void {
+                            switch (self.pending_result) {
+                                .value => self.connected(),
+                                .stopped => self.finish(.stopped),
+                                .err => |err| {
+                                    if (fatal(err)) return self.finish(.{ .err = err });
+                                    self.closeCandidate();
+                                    self.schedule();
+                                },
                             }
-                        };
+                        }
                         const HandshakeReceiver = struct {
                             op: *Op,
-                            pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                            pub fn getEnv(self: @This()) core.EnvOf(R) {
                                 return self.op.getEnv();
                             }
                             pub fn setValue(self: @This(), _: *const tls.Drive(C).Values) void {
@@ -468,21 +469,18 @@ pub fn Preconnection(comptime F: type) type {
                             pub fn setStopped(self: @This()) void {
                                 self.retire(.stopped);
                             }
-                            fn retire(self: @This(), result: ex.Completion(Empty)) void {
-                                ex.cleanupOperation(&self.op.child.handshake, Handshaken{ .op = self.op, .result = result });
+                            fn retire(self: @This(), result: core.Completion(Empty)) void {
+                                self.op.pending_result = result;
+                                core.cleanupOperation(&self.op.child.handshake, core.CleanupContinuation.init(self.op, onHandshaken));
                             }
                         };
-                        const Handshaken = struct {
-                            op: *Op,
-                            result: ex.Completion(Empty),
-                            pub fn run(self: @This()) void {
-                                switch (self.result) {
-                                    .value => self.op.promote(),
-                                    .err => |err| self.op.finish(.{ .err = err }),
-                                    .stopped => self.op.finish(.stopped),
-                                }
+                        fn onHandshaken(self: *Op) void {
+                            switch (self.pending_result) {
+                                .value => self.promote(),
+                                .err => |err| self.finish(.{ .err = err }),
+                                .stopped => self.finish(.stopped),
                             }
-                        };
+                        }
                     };
                 }
                 pub fn connectInto(self: Sender, out: anytype, receiver: anytype) void {

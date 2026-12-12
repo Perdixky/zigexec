@@ -7,6 +7,8 @@ test {
     _ = @import("when_any.zig");
     _ = @import("counting_scope.zig");
     _ = @import("lifetime.zig");
+    _ = @import("lifecycle_contract.zig");
+    _ = @import("ownership.zig");
     _ = @import("repeat.zig");
     _ = @import("allocator.zig");
     _ = @import("expressions.zig");

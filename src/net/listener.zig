@@ -1,6 +1,9 @@
 //! Stream and datagram listeners, separated from Preconnection dialing logic.
 const std = @import("std");
-const ex = @import("../root.zig");
+const fluent = @import("../execution/sender.zig");
+const IoUring = @import("../backends/io_uring/context.zig");
+const io = @import("../io/root.zig");
+const time = @import("../time/root.zig");
 const core = @import("../execution/protocol.zig");
 const resource = @import("../io/resource.zig");
 const os = @import("../os/linux.zig");
@@ -10,7 +13,7 @@ const tls = @import("tls.zig");
 const owner = @import("owner.zig");
 const Address = @import("endpoint.zig").Address;
 const linux = std.os.linux;
-const Empty = ex.Values(.{});
+const Empty = @Tuple(&.{});
 
 pub fn setNonblocking(fd: i32) !void {
     const old = try os.checked(linux.fcntl(fd, linux.F.GETFL, 0));
@@ -21,7 +24,7 @@ pub fn setNonblocking(fd: i32) !void {
 pub fn StreamListener(comptime C: type, comptime F: type) type {
     const Connection = connection.Connection(C, F);
     const has_tls = tls.available();
-    const has_pool = C == *ex.IoUring;
+    const has_pool = C == *IoUring;
     return struct {
         slot: Slot = .{},
         const Self = @This();
@@ -43,15 +46,19 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
             framer: F,
             secure: if (has_tls) ?tls.Context else void = if (has_tls) null else {},
             timeout_ns: ?u64 = null,
-            pool: if (has_pool) ?*ex.IoUring.ProvidedBufferPool else void = if (has_pool) null else {},
+            pool: if (has_pool) ?*IoUring.ProvidedBufferPool else void = if (has_pool) null else {},
 
-            pub const Open = ex.Sender(OpenPending(true));
-            pub const OpenInto = ex.Sender(OpenPending(false));
+            pub const Open = fluent.Sender(OpenPending(true));
+            pub const OpenInto = fluent.Sender(OpenPending(false));
 
-            /// Configure an optional io_uring provided buffer pool before `open()`.
-            pub fn setReceivePool(self: *Pending, pool: ?*ex.IoUring.ProvidedBufferPool) void {
+            /// Optional performance hint requesting an io_uring provided buffer
+            /// pool for plaintext stream receives before `open()`. Ignored when
+            /// unsupported or when TLS is enabled.
+            pub fn preferReceivePool(self: *Pending, pool: ?*IoUring.ProvidedBufferPool) void {
                 if (comptime has_pool) self.pool = pool;
             }
+            /// Compatibility alias for `preferReceivePool`.
+            pub const setReceivePool = preferReceivePool;
 
             /// Close the accepted socket and release any retained TLS context if
             /// `open()` was never started (for example in `errdefer` on spawn failure).
@@ -68,12 +75,12 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
             /// borrowed `Connection.View`, and asynchronously closes on cleanup.
             /// Captures all state by value so the spawned task outlives the caller frame.
             pub fn open(self: Pending) Open {
-                return ex.asSender(OpenPending(true){ .pending = self, .output = {} });
+                return fluent.asSender(OpenPending(true){ .pending = self, .output = {} });
             }
 
             /// Escape hatch: complete handshake and install into a caller-managed owner.
             pub fn openInto(self: Pending, output: *Connection) OpenInto {
-                return ex.asSender(OpenPending(false){ .pending = self, .output = output });
+                return fluent.asSender(OpenPending(false){ .pending = self, .output = output });
             }
         };
 
@@ -113,26 +120,26 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
             pub const Context = C;
             pub const Pending = Self.Pending;
             pub const PendingTicket = Self.PendingTicket;
-            pub const AcceptPending = ex.Sender(AcceptPendingImpl);
-            pub const Accept = ex.Sender(AcceptCombined(true));
-            pub const AcceptInto = ex.Sender(AcceptCombined(false));
+            pub const AcceptPending = fluent.Sender(AcceptPendingImpl);
+            pub const Accept = fluent.Sender(AcceptCombined(true));
+            pub const AcceptInto = fluent.Sender(AcceptCombined(false));
 
             /// Accept one TCP/Unix connection and yield a one-shot `PendingTicket`
             /// before running any TLS handshake, so the accept loop can hand off
             /// handshake + session work to a spawned task immediately.
             pub fn acceptPending(self: @This()) AcceptPending {
-                return ex.asSender(AcceptPendingImpl{ .listener = self.owner });
+                return fluent.asSender(AcceptPendingImpl{ .listener = self.owner });
             }
 
             /// Resource-owning accept sender yielding a borrowed `Connection.View`
             /// after any TLS handshake completes; closes asynchronously on cleanup.
             pub fn accept(self: @This()) Accept {
-                return ex.asSender(AcceptCombined(true){ .listener = self.owner, .output = {} });
+                return fluent.asSender(AcceptCombined(true){ .listener = self.owner, .output = {} });
             }
 
             /// Escape hatch: accept and handshake into a caller-managed Connection owner.
             pub fn acceptInto(self: @This(), output: *Connection) AcceptInto {
-                return ex.asSender(AcceptCombined(false){ .listener = self.owner, .output = output });
+                return fluent.asSender(AcceptCombined(false){ .listener = self.owner, .output = output });
             }
 
             pub fn localEndpoint(self: @This()) !Address {
@@ -150,26 +157,26 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
         /// the TLS context from `listener.slot.data` cannot race with `listener.close()`.
         const AcceptRaw = struct {
             listener: *Self,
-            pub const Values = ex.Values(.{Pending});
+            pub const Values = @Tuple(&.{Pending});
             pub fn Operation(comptime R: type) type {
                 return struct {
                     listener: *Self,
-                    receiver: ex.TypedReceiver(Values, R),
-                    child: ex.meta.OperationOf(ex.io.Accept(C), *Op) = undefined,
+                    receiver: core.TypedReceiver(Values, R),
+                    child: core.OperationOf(io.Accept(C), *Op) = undefined,
                     output: Values = undefined,
                     const Op = @This();
 
-                    pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                    pub fn getEnv(self: *Op) core.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
                     pub fn start(self: *Op) void {
                         if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                         const fd = self.listener.slot.fd();
                         const ctx = self.listener.slot.context();
-                        core.connectChild(&self.child, ex.io.accept(ctx, fd, linux.SOCK.CLOEXEC), self);
+                        core.connectChild(&self.child, io.accept(ctx, fd, linux.SOCK.CLOEXEC), self);
                         self.child.start();
                     }
-                    pub fn setValue(self: *Op, value: *const ex.io.Accept(C).Values) void {
+                    pub fn setValue(self: *Op, value: *const io.Accept(C).Values) void {
                         const fd = value[0];
                         if (self.getEnv().stop_token.stopRequested()) {
                             os.close(fd) catch {};
@@ -198,26 +205,26 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
             }
         };
 
-        const GuardedAccept = ex.Sender(resource.Guard(ex.Sender(AcceptRaw)));
+        const GuardedAccept = fluent.Sender(resource.Guard(fluent.Sender(AcceptRaw)));
 
         const AcceptPendingImpl = struct {
             listener: *Self,
-            pub const Values = ex.Values(.{PendingTicket});
+            pub const Values = @Tuple(&.{PendingTicket});
 
             pub fn Operation(comptime R: type) type {
                 return struct {
                     listener: *Self,
-                    receiver: ex.TypedReceiver(Values, R),
+                    receiver: core.TypedReceiver(Values, R),
                     slot: PendingTicket.TicketSlot = .{},
                     output: Values = undefined,
-                    child: ex.meta.OperationOf(GuardedAccept, *Op) = undefined,
+                    child: core.OperationOf(GuardedAccept, *Op) = undefined,
                     const Op = @This();
 
-                    pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                    pub fn getEnv(self: *Op) core.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
                     pub fn start(self: *Op) void {
-                        const guarded = resource.guard(self.listener.slot.control(), ex.asSender(AcceptRaw{ .listener = self.listener }));
+                        const guarded = resource.guard(self.listener.slot.control(), fluent.asSender(AcceptRaw{ .listener = self.listener }));
                         core.connectChild(&self.child, guarded, self);
                         self.child.start();
                     }
@@ -250,7 +257,7 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
         };
 
         fn OpenPending(comptime owned: bool) type {
-            const ResultValues = if (owned) ex.Values(.{Connection.View}) else Empty;
+            const ResultValues = if (owned) @Tuple(&.{Connection.View}) else Empty;
             return struct {
                 pending: Pending,
                 output: if (owned) void else *Connection,
@@ -258,29 +265,34 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
                 pub const one_shot = true;
                 const Sender = @This();
 
+                pub fn deinit(self: *Sender) void {
+                    self.pending.deinit();
+                }
+
                 pub fn Operation(comptime R: type) type {
-                    const Handshake = ex.time.WithOptionalTimeout(C, tls.Drive(C));
+                    const Handshake = time.WithOptionalTimeout(C, tls.Drive(C));
                     return struct {
                         sender: Sender,
-                        receiver: ex.TypedReceiver(ResultValues, R),
+                        receiver: core.TypedReceiver(ResultValues, R),
                         connection: if (owned) Connection else void = if (owned) .{} else {},
                         opened: if (owned) bool else void = if (owned) false else {},
                         result: if (owned) ResultValues else void = undefined,
-                        close_after: if (owned) core.CleanupBox(128) else void = undefined,
+                        close_after: if (owned) core.CleanupContinuation else void = if (owned) .noop else {},
+                        handshake_result: if (has_tls) core.Completion(Empty) else void = undefined,
                         fd: i32 = -1,
                         secure: if (has_tls) ?tls.Context else void = if (has_tls) null else {},
                         session: if (has_tls) ?tls.Session else void = if (has_tls) null else {},
                         reserved: if (!owned) bool else void = if (!owned) false else {},
                         child: union {
-                            handshake: if (has_tls) ex.meta.OperationOf(Handshake, HandshakeReceiver) else void,
-                            close: if (owned) ex.meta.OperationOf(Connection.Close, CloseReceiver) else void,
+                            handshake: if (has_tls) core.OperationOf(Handshake, HandshakeReceiver) else void,
+                            close: if (owned) core.OperationOf(Connection.Close, CloseReceiver) else void,
                         } = undefined,
                         const Op = @This();
 
                         fn targetOwner(self: *Op) *Connection {
                             return if (comptime owned) &self.connection else self.sender.output;
                         }
-                        pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                        pub fn getEnv(self: *Op) core.EnvOf(R) {
                             return self.receiver.getEnv();
                         }
                         pub fn start(self: *Op) void {
@@ -302,7 +314,7 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
                                     const ctx = self.sender.pending.context;
                                     const handshake = tls.drive(ctx, &self.session.?, .handshake);
                                     self.child = .{ .handshake = undefined };
-                                    core.connectChild(&self.child.handshake, ex.time.withOptionalTimeout(ctx, handshake, self.sender.pending.timeout_ns), HandshakeReceiver{ .op = self });
+                                    core.connectChild(&self.child.handshake, time.withOptionalTimeout(ctx, handshake, self.sender.pending.timeout_ns), HandshakeReceiver{ .op = self });
                                     self.child.handshake.start();
                                     return;
                                 }
@@ -314,7 +326,7 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
                             if (comptime !owned) return continuation.run();
                             if (!self.opened) return continuation.run();
                             self.opened = false;
-                            self.close_after = .init(continuation);
+                            self.close_after = core.CleanupContinuation.fromValue(continuation);
                             self.child = .{ .close = undefined };
                             core.connectChild(&self.child.close, self.connection.close(), CloseReceiver{ .op = self });
                             self.child.close.start();
@@ -351,7 +363,7 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
                                 self.secure = null;
                             }
                         }
-                        fn finish(self: *Op, completion: ex.Completion(ResultValues)) void {
+                        fn finish(self: *Op, completion: core.Completion(ResultValues)) void {
                             if (comptime has_tls) {
                                 if (self.session) |*session| session.deinit();
                                 self.session = null;
@@ -397,7 +409,7 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
                         };
                         const HandshakeReceiver = struct {
                             op: *Op,
-                            pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                            pub fn getEnv(self: @This()) core.EnvOf(R) {
                                 return self.op.getEnv();
                             }
                             pub fn setValue(self: @This(), _: *const tls.Drive(C).Values) void {
@@ -409,21 +421,18 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
                             pub fn setStopped(self: @This()) void {
                                 self.retire(.stopped);
                             }
-                            fn retire(self: @This(), completion: ex.Completion(Empty)) void {
-                                ex.cleanupOperation(&self.op.child.handshake, Retired{ .op = self.op, .result = completion });
+                            fn retire(self: @This(), completion: core.Completion(Empty)) void {
+                                self.op.handshake_result = completion;
+                                core.cleanupOperation(&self.op.child.handshake, core.CleanupContinuation.init(self.op, onHandshaken));
                             }
                         };
-                        const Retired = struct {
-                            op: *Op,
-                            result: ex.Completion(Empty),
-                            pub fn run(self: @This()) void {
-                                switch (self.result) {
-                                    .value => self.op.promote(),
-                                    .err => |err| self.op.finish(.{ .err = err }),
-                                    .stopped => self.op.finish(.stopped),
-                                }
+                        fn onHandshaken(self: *Op) void {
+                            switch (self.handshake_result) {
+                                .value => self.promote(),
+                                .err => |err| self.finish(.{ .err = err }),
+                                .stopped => self.finish(.stopped),
                             }
-                        };
+                        }
                     };
                 }
                 pub fn connectInto(self: Sender, out: anytype, receiver: anytype) void {
@@ -435,7 +444,7 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
         /// Convenience accept sender: reserves external output upfront (when `!owned`),
         /// runs guarded `accept`, then hands off directly to `OpenPending`.
         fn AcceptCombined(comptime owned: bool) type {
-            const ResultValues = if (owned) ex.Values(.{Connection.View}) else Empty;
+            const ResultValues = if (owned) @Tuple(&.{Connection.View}) else Empty;
             const OpenSender = if (owned) Pending.Open else Pending.OpenInto;
             return struct {
                 listener: *Self,
@@ -446,16 +455,16 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
                 pub fn Operation(comptime R: type) type {
                     return struct {
                         sender: Sender,
-                        receiver: ex.TypedReceiver(ResultValues, R),
+                        receiver: core.TypedReceiver(ResultValues, R),
                         open_connected: bool = false,
                         reserved: if (!owned) bool else void = if (!owned) false else {},
                         child: union {
-                            accept: ex.meta.OperationOf(GuardedAccept, AcceptReceiver),
-                            open: ex.meta.OperationOf(OpenSender, ex.TypedReceiver(ResultValues, R)),
+                            accept: core.OperationOf(GuardedAccept, AcceptReceiver),
+                            open: core.OperationOf(OpenSender, core.TypedReceiver(ResultValues, R)),
                         } = undefined,
                         const Op = @This();
 
-                        pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                        pub fn getEnv(self: *Op) core.EnvOf(R) {
                             return self.receiver.getEnv();
                         }
                         pub fn start(self: *Op) void {
@@ -464,7 +473,7 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
                                 connection.reserveSlot(self.sender.output) catch |err| return self.receiver.setError(err);
                                 self.reserved = true;
                             }
-                            const guarded = resource.guard(self.sender.listener.slot.control(), ex.asSender(AcceptRaw{ .listener = self.sender.listener }));
+                            const guarded = resource.guard(self.sender.listener.slot.control(), fluent.asSender(AcceptRaw{ .listener = self.sender.listener }));
                             self.child = .{ .accept = undefined };
                             core.connectChild(&self.child.accept, guarded, AcceptReceiver{ .op = self });
                             self.child.accept.start();
@@ -472,7 +481,7 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
                         pub fn cleanup(self: *Op, continuation: anytype) void {
                             if (self.open_connected) {
                                 self.open_connected = false;
-                                return ex.cleanupOperation(&self.child.open, continuation);
+                                return core.cleanupOperation(&self.child.open, continuation);
                             }
                             continuation.run();
                         }
@@ -486,7 +495,7 @@ pub fn StreamListener(comptime C: type, comptime F: type) type {
                         }
                         const AcceptReceiver = struct {
                             op: *Op,
-                            pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                            pub fn getEnv(self: @This()) core.EnvOf(R) {
                                 return self.op.getEnv();
                             }
                             pub fn setValue(self: @This(), values: *const AcceptRaw.Values) void {
@@ -556,6 +565,9 @@ pub fn DatagramListener(comptime C: type, comptime F: type) type {
             }
             pub fn messagesOwned(self: @This(), options: message.ReceiveOptions) MessagesOwned {
                 return self.socket.messagesOwned(options);
+            }
+            pub fn messagesOwnedWithPool(self: @This(), options: message.ReceiveOptions, pool: *message.BufferPool) MessagesOwned {
+                return self.socket.messagesOwnedWithPool(options, pool);
             }
             pub fn messageSink(self: @This()) MessageSink {
                 return self.socket.messageSink();

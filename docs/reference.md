@@ -11,7 +11,7 @@ Use lower camel case to construct a sender or source and upper camel case to nam
 | Value expression | Return type |
 |---|---|
 | `stream.send(bytes, .{})` | `Stream.Send` |
-| `ex.sender(source, pipe, sink)` | `ex.Pipeline(Source, Pipe, Sink)` |
+| `ex.pipeline(source, pipe, sink)` / `ex.sender(source, pipe, sink)` | `ex.Pipeline(Source, Pipe, Sink)` |
 | `listener.acceptPending()` | `Listener.AcceptPending` |
 | `pending.open()` | `Listener.Pending.Open` |
 | `listener.accept()` | `Listener.Accept` |
@@ -19,10 +19,12 @@ Use lower camel case to construct a sender or source and upper camel case to nam
 | `ex.spawnFuture(work, token, env)` | `ex.SpawnFuture(Work, Token)` |
 | `file.readAt(buffer, offset)` | `File.ReadAt` |
 | `scheduler.schedule()` | `Scheduler.Schedule` |
+| `channel.sendOwned(&item)` | `Channel.SendOwned` |
 | `channel.receive()` | `Channel.Receive` |
 | `ex.io.readable(ctx, fd)` | `ex.io.Readable(Context)` |
 | `pc.initiate(ctx, options)` | `Preconnection.Initiate(Context)` |
 | `connection.send(message, context)` | `Connection.View.Send` |
+| `connection.messagesOwnedWithPool(options, &pool)` | `Connection.View.MessagesOwned` |
 | `connection.messages(options)` | `Connection.View.Messages` |
 | `work.withTimeout(ctx, ns)` | `Work.WithTimeout(Context)` |
 | `work.retire()` | `Work.Retire` |
@@ -39,7 +41,7 @@ Here `Stream`, `Listener`, `File` and `Socket` are view types specialized for a 
 | Visit a range of indices | `bulk` | Runs each index on the upstream completion thread. [Implementation](../src/algorithms/bulk.zig) |
 | Repeat work | `repeat`, `repeatUntil`, `getRepeatInlineRounds`, `setRepeatInlineRounds` | [Composition](combinators.md#scheduling-and-concurrency) · [Repeat](../src/algorithms/repeat.zig) |
 | Schedule work | `schedule`, `startsOn`, `continuesOn`, `ThreadPool`, `RunLoop`, `InlineScheduler`, `TrampolineScheduler` | [Composition](combinators.md#scheduling-and-concurrency) · [Schedulers](../src/schedulers/) |
-| Wait or connect manually | `syncWait`, `connectInto`, `Connection`, `cleanupOperation` | [Operation storage](lifetimes.md#stable-operation-storage) · [Connection](../src/execution/connect.zig) |
+| Wait or connect manually | `syncWait`, `connectInto`, `Connection`, `cleanupOperation`, `cleanupSequence`, `discardSender` | [Operation storage](lifetimes.md#stable-operation-storage) · [Connection](../src/execution/connect.zig) |
 | Read the environment or cancel | `readEnv`, `readAllocator`, `Env`, `UnstoppableEnv`, `StopSource`, `StopCallback`, `withStopToken` | [Cancellation](lifetimes.md#environment-and-cancellation) · [Environment](../src/execution/environment.zig) |
 | Share a result or own tasks | `split`, `splitWithScheduler`, `CountingScope`, `SimpleCountingScope`, `spawn`, `spawnFuture`, `associate` | [Ownership](lifetimes.md#shared-work-and-scopes) · [Scopes](../src/scopes/) |
 
@@ -52,7 +54,7 @@ Here `Stream`, `Listener`, `File` and `Socket` are view types specialized for a 
 | `ex.io` | Raw fd operations, `For`, `copy`, `readable`, `writable`, `Worker` | [Files and pipes](files.md) · [I/O exports](../src/io/root.zig) |
 | `ex.net` | `Endpoint`, `Address`, `preconnection`, `framing`, `Received`, `MessageContext` | [Networking](networking.md) · [Network exports](../src/net/root.zig) |
 | `ex.fs` | `File`, `Dir`, `open`, `openDir`, `openFile` | [File I/O](files.md) · [Filesystem exports](../src/fs/root.zig) |
-| `ex.pipe` | `open`, `openInto`, `readable`, `writable`, `copy` | [Pipes](files.md#copy-and-poll) · [Pipe exports](../src/io/pipe.zig) |
+| `ex.io.pipe` | `open`, `openInto`, `readable`, `writable`, `copy` | [Pipes](files.md#copy-and-poll) · [Pipe exports](../src/io/pipe.zig) |
 | `ex.sender`, `ex.Port`, `ex.source`, `ex.pipe`, `ex.sink` | `Pipeline`, `Port.pull`/`push`, `fromSlice`, `fromPull`, `map`, `filter`, `chunk`, `take`, `chain`, `discard`, `count` | [Pipelines](pipelines.md) |
 | `ex.time` | `Instant`, `sleepFor`, `sleepUntil`, `withTimeout`, `withDeadline`, `ticks` | [Timers](coordination.md#deadlines) · [Time exports](../src/time/root.zig) |
 | `ex.sync` | `Channel(T)`, `ChannelView(T)`, `channel`, `Semaphore` | [Bounded queues and permits](coordination.md#bound-a-queue-or-a-shared-resource) · [Sync exports](../src/sync/root.zig) |

@@ -99,6 +99,7 @@ pub fn Wait(comptime Spec: type) type {
         spec: Spec,
         pub const Values = Spec.Values;
         pub const can_error = if (@hasDecl(Spec, "can_error")) Spec.can_error else true;
+        pub const one_shot = if (@hasDecl(Spec, "one_shot")) Spec.one_shot else false;
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {

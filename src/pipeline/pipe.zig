@@ -1,6 +1,9 @@
 //! Synchronous data transforms. A cursor yields at most one output per step.
+//! POSIX pipe operations live canonically under `ex.io.pipe`; the aliases below
+//! are preserved for v0.1.0 compatibility.
 const cb = @import("../callbacks/init.zig");
 const callable = @import("../detail/callable.zig");
+const value_traits = @import("../execution/value_traits.zig");
 const files = @import("../io/pipe.zig");
 pub const ReadEnd = files.ReadEnd;
 pub const WriteEnd = files.WriteEnd;
@@ -144,7 +147,7 @@ pub fn Chunk(comptime capacity: usize) type {
     if (capacity == 0) @compileError("zigexec.pipe.chunk: capacity must be positive");
     return struct {
         pub fn State(comptime T: type) type {
-            if (hasBorrow(T)) @compileError("zigexec.pipe.chunk: map borrowed inputs to independent values before batching");
+            if (!value_traits.isIndependent(T)) @compileError("zigexec.pipe.chunk: map borrowed inputs to independent values before batching");
             return struct {
                 batch: Output = .{ .items = undefined, .len = 0 },
                 ended: bool = false,
@@ -180,21 +183,7 @@ pub fn Chunk(comptime capacity: usize) type {
 }
 
 pub fn hasBorrow(comptime T: type) bool {
-    switch (@typeInfo(T)) {
-        .pointer => return true,
-        .array => |a| return hasBorrow(a.child),
-        .optional => |o| return hasBorrow(o.child),
-        .error_union => |e| return hasBorrow(e.payload),
-        .vector => |v| return hasBorrow(v.child),
-        .@"struct" => |s| for (s.field_types) |field| {
-            if (hasBorrow(field)) return true;
-        },
-        .@"union" => |u| for (u.field_types) |field| {
-            if (hasBorrow(field)) return true;
-        },
-        else => {},
-    }
-    return false;
+    return !value_traits.isIndependent(T);
 }
 
 pub fn chain(left: anytype, right: anytype) Chain(@TypeOf(left), @TypeOf(right)) {

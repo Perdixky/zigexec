@@ -27,6 +27,8 @@ pub fn LetValue(comptime S: type, comptime Target: anytype, comptime arg_types: 
 /// A type or function operand is implicitly comptime in Zig, while a
 /// sender/expression operand can carry runtime state. args initializes only
 /// factory callbacks (or binds leading parameters on a function).
+/// Single canonical target normalization rule shared by `capture`, `letValue`,
+/// `Sender.letValue`, and `Expression.letValue`.
 pub fn capture(
     target: anytype,
     args: anytype,
@@ -52,11 +54,7 @@ pub fn letValue(
     sender: anytype,
     target: anytype,
     args: anytype,
-) LetValue(
-    @TypeOf(sender),
-    if (@TypeOf(target) == type) target else if (@typeInfo(@TypeOf(target)) == .@"fn") cb.Resolved(target, @TypeOf(args)) else @TypeOf(target),
-    .{},
-) {
+) LetValue(@TypeOf(sender), @TypeOf(capture(target, args)), .{}) {
     const state = capture(target, args);
     return switch (comptime kind(@TypeOf(state))) {
         .factory => .{ .sender = sender, .callback = state },

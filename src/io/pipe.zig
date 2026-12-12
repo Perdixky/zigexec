@@ -1,11 +1,11 @@
 //! Operation-owned POSIX pipes and explicit external-owner escape hatch.
 const std = @import("std");
-const ex = @import("../root.zig");
+const fluent = @import("../execution/sender.zig");
 const core = @import("../execution/protocol.zig");
 const os = @import("../os/linux.zig");
 const linux = std.os.linux;
 const FileView = @import("../fs/root.zig").FileView;
-const Empty = ex.Values(.{});
+const Empty = @Tuple(&.{});
 
 pub const ReadEnd = @import("../fs/root.zig").File;
 pub const WriteEnd = ReadEnd;
@@ -43,20 +43,20 @@ pub fn WriteView(comptime C: type) type {
 }
 
 pub fn Open(comptime C: type) type {
-    return ex.Sender(OpenImpl(C));
+    return fluent.Sender(OpenImpl(C));
 }
 
 /// Resource-owning sender yielding `(ReadView(C), WriteView(C))`. Both ends
 /// are asynchronously closed during cleanup (idempotent if closed early).
 pub fn open(context: anytype, options: Options) Open(@TypeOf(context)) {
-    return ex.asSender(OpenImpl(@TypeOf(context)){ .context = context, .options = options });
+    return fluent.asSender(OpenImpl(@TypeOf(context)){ .context = context, .options = options });
 }
 
 fn OpenImpl(comptime C: type) type {
     return struct {
         context: C,
         options: Options,
-        pub const Values = ex.Values(.{ ReadView(C), WriteView(C) });
+        pub const Values = @Tuple(&.{ ReadView(C), WriteView(C) });
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
@@ -65,7 +65,7 @@ fn OpenImpl(comptime C: type) type {
                 reader: ReadEnd(C) = .{},
                 writer: WriteEnd(C) = .{},
                 close_op: core.OperationOf(ReadEnd(C).Close, CloseReceiver) = undefined,
-                close_after: core.CleanupBox(128) = undefined,
+                close_after: core.CleanupContinuation = .noop,
                 close_stage: enum(u8) { idle, writer, reader } = .idle,
                 opened: bool = false,
                 receiver: core.TypedReceiver(Values, R),
@@ -93,7 +93,7 @@ fn OpenImpl(comptime C: type) type {
                 pub fn cleanup(self: *Op, continuation: anytype) void {
                     if (!self.opened) return continuation.run();
                     self.opened = false;
-                    self.close_after = .init(continuation);
+                    self.close_after = core.CleanupContinuation.fromValue(continuation);
                     self.close_stage = .writer;
                     core.connectChild(&self.close_op, self.writer.close(), CloseReceiver{ .op = self });
                     self.close_op.start();
@@ -146,9 +146,9 @@ pub fn openInto(context: anytype, reader: *ReadEnd(@TypeOf(context)), writer: *W
     writer.commitAdopt(context, fds[1]);
 }
 
-pub const Readable = ex.io.Readable;
-pub const Writable = ex.io.Writable;
-pub const Copy = ex.io.Copy;
-pub const readable = ex.io.readable;
-pub const writable = ex.io.writable;
-pub const copy = ex.io.copy;
+pub const Readable = @import("readiness.zig").Readable;
+pub const Writable = @import("readiness.zig").Writable;
+pub const Copy = @import("copy.zig").Copy;
+pub const readable = @import("readiness.zig").readable;
+pub const writable = @import("readiness.zig").writable;
+pub const copy = @import("copy.zig").copy;

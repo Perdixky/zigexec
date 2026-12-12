@@ -1,5 +1,9 @@
 const std = @import("std");
 const Address = @import("endpoint.zig").Address;
+const buffer_lease = @import("buffer_lease.zig");
+
+pub const BufferLease = buffer_lease.BufferLease;
+pub const BufferPool = buffer_lease.BufferPool;
 
 /// Peer and fragment metadata travel with the message, not the execution environment.
 pub const Context = struct {
@@ -28,64 +32,79 @@ pub fn Received(comptime Metadata: type) type {
 
 pub const ReceiveOptions = struct { partial: bool = false };
 
-/// Independently stored payload. Moving it leaves the previous handle empty.
+/// Independently stored payload backed by a `BufferLease` (allocator, pool, or
+/// custom release hook). Moving it via `take()` leaves the previous handle empty.
 pub fn OwnedMessage(comptime Metadata: type) type {
-    if (@import("../pipeline/pipe.zig").hasBorrow(Metadata))
+    if (!@import("../execution/value_traits.zig").isIndependent(Metadata))
         @compileError("messagesOwned requires metadata with independent value storage");
     return struct {
         pub const channel_owned = true;
 
         frame: Message(Metadata),
-        storage: ?[]u8,
-        allocator: std.mem.Allocator,
+        lease: BufferLease = .{},
 
         pub fn init(allocator: std.mem.Allocator, frame: Message(Metadata)) !@This() {
-            const storage = try allocator.dupe(u8, frame.payload);
+            const lease = try BufferLease.dupeAllocator(allocator, frame.payload);
+            return initWithLease(lease, frame);
+        }
+        pub fn initFromPool(pool: *BufferPool, frame: Message(Metadata)) !@This() {
+            const lease = try pool.dupe(frame.payload);
+            return initWithLease(lease, frame);
+        }
+        pub fn initWithLease(lease: BufferLease, frame: Message(Metadata)) @This() {
             var owned = frame;
-            owned.payload = storage;
-            return .{ .frame = owned, .storage = storage, .allocator = allocator };
+            owned.payload = lease.bytes();
+            return .{ .frame = owned, .lease = lease };
+        }
+        pub fn isOwned(self: @This()) bool {
+            return self.lease.isOwned();
         }
         pub fn take(self: *@This()) @This() {
             const item = self.*;
-            self.storage = null;
+            self.lease = .{};
             self.frame.payload = "";
             return item;
         }
         pub fn deinit(self: *@This()) void {
-            if (self.storage) |storage| self.allocator.free(storage);
-            self.storage = null;
+            self.lease.release();
             self.frame.payload = "";
         }
     };
 }
 
+pub const OwnedBacking = union(enum) {
+    allocator: *const std.mem.Allocator,
+    pool: *BufferPool,
+};
+
 /// Offer an owned handle for the duration of push. A recipient can take it
 /// during a successful admission, otherwise the source releases it.
 pub fn OwnedSource(comptime Source: type, comptime Metadata: type) type {
-    const ex = @import("../root.zig");
+    const fluent = @import("../execution/sender.zig");
+    const pipeline_source = @import("../pipeline/source.zig");
     const core = @import("../execution/protocol.zig");
     const Frame = Message(Metadata);
     const Owned = OwnedMessage(Metadata);
     return struct {
         source: Source,
-        allocator: *const std.mem.Allocator,
+        backing: OwnedBacking,
         pub const Item = *Owned;
 
         pub fn feed(self: @This(), consumer: anytype) @TypeOf(@as(Source, undefined).feed(@as(Adapter(@TypeOf(consumer)), undefined))) {
-            return self.source.feed(Adapter(@TypeOf(consumer)){ .consumer = consumer, .allocator = self.allocator });
+            return self.source.feed(Adapter(@TypeOf(consumer)){ .consumer = consumer, .backing = self.backing });
         }
 
         fn Adapter(comptime C: type) type {
             const Push = @TypeOf(@as(C, undefined).push(@as(Item, undefined)));
             return struct {
                 consumer: C,
-                allocator: *const std.mem.Allocator,
+                backing: OwnedBacking,
 
                 pub fn wantsInput(self: @This()) bool {
                     return !@hasDecl(C, "wantsInput") or self.consumer.wantsInput();
                 }
-                pub fn push(self: @This(), frame: Frame) ex.Sender(Transfer) {
-                    return ex.asSender(Transfer{ .adapter = self, .frame = frame });
+                pub fn push(self: @This(), frame: Frame) fluent.Sender(Transfer) {
+                    return fluent.asSender(Transfer{ .adapter = self, .frame = frame });
                 }
                 pub fn finish(self: @This()) @TypeOf(@as(C, undefined).finish()) {
                     return self.consumer.finish();
@@ -94,7 +113,7 @@ pub fn OwnedSource(comptime Source: type, comptime Metadata: type) type {
                 const Transfer = struct {
                     adapter: ThisAdapter(),
                     frame: Frame,
-                    pub const Values = ex.Values(.{ex.source.Flow});
+                    pub const Values = @Tuple(&.{pipeline_source.Flow});
 
                     pub fn connectInto(self: Transfer, out: anytype, receiver: anytype) void {
                         out.* = .{ .spec = self, .receiver = .init(receiver) };
@@ -102,7 +121,7 @@ pub fn OwnedSource(comptime Source: type, comptime Metadata: type) type {
                     pub fn Operation(comptime R: type) type {
                         return struct {
                             spec: Transfer,
-                            receiver: ex.TypedReceiver(Values, R),
+                            receiver: core.TypedReceiver(Values, R),
                             result: core.Completion(Values) = undefined,
                             item: Owned = undefined,
                             child: core.OperationOf(Push, *@This()) = undefined,
@@ -110,11 +129,14 @@ pub fn OwnedSource(comptime Source: type, comptime Metadata: type) type {
 
                             pub fn start(self: *Op) void {
                                 if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
-                                self.item = Owned.init(self.spec.adapter.allocator.*, self.spec.frame) catch |err| return self.receiver.setError(err);
+                                self.item = switch (self.spec.adapter.backing) {
+                                    .allocator => |alloc| Owned.init(alloc.*, self.spec.frame),
+                                    .pool => |pool| Owned.initFromPool(pool, self.spec.frame),
+                                } catch |err| return self.receiver.setError(err);
                                 core.connectChild(&self.child, self.spec.adapter.consumer.push(&self.item), self);
                                 self.child.start();
                             }
-                            pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                            pub fn getEnv(self: *Op) core.EnvOf(R) {
                                 return self.receiver.getEnv();
                             }
                             pub fn setValue(self: *Op, values: *const Values) void {
@@ -126,18 +148,14 @@ pub fn OwnedSource(comptime Source: type, comptime Metadata: type) type {
                             pub fn setStopped(self: *Op) void {
                                 self.retire(.stopped);
                             }
-                            fn retire(self: *Op, result: ex.Completion(Values)) void {
-                                core.cleanupOperation(&self.child, Retired{ .op = self, .result = result });
+                            fn retire(self: *Op, result: core.Completion(Values)) void {
+                                self.result = result;
+                                core.cleanupOperation(&self.child, core.CleanupContinuation.init(self, finishRetire));
                             }
-                            const Retired = struct {
-                                op: *Op,
-                                result: ex.Completion(Values),
-                                pub fn run(self: @This()) void {
-                                    self.op.item.deinit();
-                                    self.op.result = self.result;
-                                    self.op.receiver.complete(&self.op.result);
-                                }
-                            };
+                            fn finishRetire(self: *Op) void {
+                                self.item.deinit();
+                                self.receiver.complete(&self.result);
+                            }
                         };
                     }
                 };

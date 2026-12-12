@@ -20,6 +20,7 @@ pub fn WithStopToken(comptime S: type) type {
                     child: c.OperationOf(S, *Op) = undefined,
                     started: StartGuard = .{},
                     const Op = @This();
+                    pub const needs_cleanup = c.needsCleanup(c.OperationOf(S, *Op));
                     pub fn cleanup(self: *Op, continuation: anytype) void {
                         c.cleanupOperation(&self.child, continuation);
                     }
@@ -51,6 +52,7 @@ pub fn WithStopToken(comptime S: type) type {
                 mode: enum(u8) { upstream, added, merged } = .added,
                 started: StartGuard = .{},
                 const Op = @This();
+                pub const needs_cleanup = c.needsCleanup(c.OperationOf(S, *Op));
                 pub fn cleanup(self: *Op, continuation: anytype) void {
                     c.cleanupOperation(&self.child, continuation);
                 }

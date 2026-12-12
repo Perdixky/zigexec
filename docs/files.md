@@ -45,7 +45,7 @@ A partial read is normal. Exact reads return `UnexpectedEof` if they reach EOF b
 
 ## Work relative to a directory
 
-Open a directory with `fs.openDir(ctx, parent, path)` and borrow its `DirView` in `.letValue(...)` to call `statAt`, `renameAt`, or `unlinkAt`. To enumerate entries, use `ex.sender(dir.entries(.{ .worker = &worker, .scratch = &scratch }), ex.pipe.identity(), ex.sink.push(Visit, args))`. Each name borrows the enumeration buffer through its delivery and cleanup. See the [directory test](../tests/async_io.zig).
+Open a directory with `fs.openDir(ctx, parent, path)` and borrow its `DirView` in `.letValue(...)` to call `statAt`, `renameAt`, or `unlinkAt`. To enumerate entries, use `ex.pipeline(dir.entries(.{ .worker = &worker, .scratch = &scratch }), ex.pipe.identity(), ex.sink.push(Visit, args))`. Each name borrows the enumeration buffer through its delivery and cleanup. See the [directory test](../tests/async_io.zig).
 
 `fs.openFile` is useful when the fd should outlive the current operation. Take its ticket into an `fs.File(C)` owner in a continuation. A separately opened file can be handed out from an `openDir` chain while the directory itself closes on cleanup. See [I/O handoffs](lifetimes.md#io-handoffs).
 

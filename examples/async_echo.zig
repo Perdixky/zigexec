@@ -7,6 +7,8 @@ const support = @import("echo_support.zig");
 const QueueOptions = struct {
     allocator: std.mem.Allocator,
     peak: ?*std.atomic.Value(usize),
+    capacity: usize,
+    pool: ?*net.BufferPool,
 };
 
 fn echoStream(stream: anytype) ex.Pipeline(@TypeOf(stream).Messages, ex.pipe.Map(payload, .{}), @TypeOf(stream).MessageSink)
@@ -16,21 +18,22 @@ fn echoStream(stream: anytype) ex.Pipeline(@TypeOf(stream).Messages, ex.pipe.Map
 }
 
 fn queuedEcho(options: QueueOptions, stream: anytype) ex.sync.OpenChannel(@TypeOf(stream).OwnedMessage)
-    .LetValue(echoPair, .{@TypeOf(stream)})
+    .LetValue(echoPair, .{ @TypeOf(stream), ?*net.BufferPool })
     .LetValue(@TypeOf(stream).ShutdownWrite, .{}) {
     return ex.sync.channel(@TypeOf(stream).OwnedMessage, .{
-        .capacity = 64,
+        .capacity = options.capacity,
         .allocator = options.allocator,
         .peak_occupancy = options.peak,
-    }).letValue(echoPair, .{stream}).letValue(stream.shutdownWrite(), .{});
+    }).letValue(echoPair, .{ stream, options.pool }).letValue(stream.shutdownWrite(), .{});
 }
 
-fn echoPair(stream: anytype, queue: anytype) ex.WhenAll(.{
+fn echoPair(stream: anytype, pool: ?*net.BufferPool, queue: anytype) ex.WhenAll(.{
     ex.Pipeline(@TypeOf(stream).MessagesOwned, ex.pipe.Identity, @TypeOf(queue).Writer),
     ex.Pipeline(@TypeOf(queue).Reader, ex.pipe.Map(ownedPayload, .{}), @TypeOf(stream).MessageSink),
 }) {
+    const source = if (pool) |p| stream.messagesOwnedWithPool(.{}, p) else stream.messagesOwned(.{});
     return ex.whenAll(.{
-        ex.sender(stream.messagesOwned(.{}), ex.pipe.identity(), queue.writer()),
+        ex.sender(source, ex.pipe.identity(), queue.writer()),
         ex.sender(queue.reader(), ex.pipe.map(ownedPayload, .{}), stream.messageSink()),
     });
 }
@@ -77,9 +80,18 @@ fn announce(listener: anytype) !@TypeOf(listener) {
 pub fn main(init: std.process.Init.Minimal) !void {
     var options = (try support.Options.parse(init.args)) orelse return;
     var metrics: support.Metrics = .{};
+    const allocator = if (options.measure_pipeline) metrics.allocator() else std.heap.page_allocator;
+    // The pool outlives all session queues and their outstanding leases.
+    var pool = net.BufferPool.init(allocator, .{
+        .max_per_class = 512,
+        .max_cached_bytes = 4 * 1024 * 1024,
+    });
+    defer pool.deinit();
     const queue_options: QueueOptions = .{
-        .allocator = if (options.measure_pipeline) metrics.allocator() else std.heap.page_allocator,
+        .allocator = allocator,
         .peak = if (options.measure_pipeline) &metrics.peak_queue else null,
+        .capacity = options.queue_capacity,
+        .pool = if (options.pooled) &pool else null,
     };
     const context = try ex.IoUring.init(queue_options.allocator, options.ring);
     defer context.deinit();

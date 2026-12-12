@@ -87,6 +87,14 @@ pub fn build(b: *std.Build) void {
         .{ "listen_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
         .{ "accept_pending_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
         .{ "permit_ticket_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
+        .{ "nested_associate_clone", "zigexec.Associated.clone: cannot clone an associated one-shot or resource-owning sender" },
+        .{ "channel_lease_send", "zigexec.sync.Channel.send: use sendOwned(&item) for channel_owned types" },
+        .{ "channel_nested_owned_send", "zigexec.sync.Channel.send: wrap nested unique handles in a channel_owned type and use sendOwned" },
+        .{ "split_owned_receive", "zigexec.split: cannot share a unique owned result; consume it before split or share a one-shot ticket" },
+        .{ "channel_owned_send", "zigexec.sync.Channel.send: use sendOwned(&item) for channel_owned types" },
+        .{ "channel_send_owned_repeat", "zigexec.repeat: cannot repeat a one-shot resource-owning sender" },
+        .{ "sync_wait_borrowed_union", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
+        .{ "pipe_chunk_borrowed_struct", "map borrowed inputs to independent values before batching" },
     };
     inline for (diagnostic_cases) |case| {
         const check = b.addTest(.{ .root_module = b.createModule(.{
@@ -170,10 +178,12 @@ pub fn build(b: *std.Build) void {
     echo_test.addArtifactArg(echo_example);
     const test_echo = b.step("test-echo", "Test the TCP echo example on loopback (requires Python 3)");
     test_echo.dependOn(&echo_test.step);
-    const queued_echo_test = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
-    queued_echo_test.addArtifactArg(echo_example);
-    queued_echo_test.addArg("--queued");
-    test_echo.dependOn(&queued_echo_test.step);
+    for ([_][]const u8{ "--queued", "--pooled" }) |mode| {
+        const queued_echo_test = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
+        queued_echo_test.addArtifactArg(echo_example);
+        queued_echo_test.addArg(mode);
+        test_echo.dependOn(&queued_echo_test.step);
+    }
     const pipe_echo_test = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
     pipe_echo_test.addArtifactArg(echo_example);
     pipe_echo_test.addArg("--pipe-accept");

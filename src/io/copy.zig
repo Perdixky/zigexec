@@ -1,5 +1,8 @@
 const std = @import("std");
-const ex = @import("../root.zig");
+const fluent = @import("../execution/sender.zig");
+const ScheduleTask = @import("../detail/task.zig").Task;
+const TrampolineScheduler = @import("../schedulers/trampoline.zig").TrampolineScheduler;
+const io = @import("root.zig");
 const core = @import("../execution/protocol.zig");
 
 pub const Options = struct { max_bytes: ?u64 = null };
@@ -8,9 +11,9 @@ pub fn Reader(comptime Context: type) type {
     return struct {
         context: Context,
         fd: i32,
-        pub const ReadSome = ex.io.ReadSome(Context);
+        pub const ReadSome = io.ReadSome(Context);
         pub fn readSome(self: @This(), buffer: []u8) ReadSome {
-            return ex.io.readSome(self.context, self.fd, buffer, ex.io.current_offset);
+            return io.readSome(self.context, self.fd, buffer, io.current_offset);
         }
     };
 }
@@ -19,9 +22,9 @@ pub fn Writer(comptime Context: type) type {
     return struct {
         context: Context,
         fd: i32,
-        pub const WriteAll = ex.io.WriteAll(Context);
+        pub const WriteAll = io.WriteAll(Context);
         pub fn writeAll(self: @This(), buffer: []const u8) WriteAll {
-            return ex.io.writeAll(self.context, self.fd, buffer, ex.io.current_offset);
+            return io.writeAll(self.context, self.fd, buffer, io.current_offset);
         }
     };
 }
@@ -34,20 +37,21 @@ fn CopyImpl(comptime Source: type, comptime Destination: type) type {
         writer: Destination,
         scratch: []u8,
         options: Options,
-        pub const Values = ex.Values(.{u64});
+        pub const Values = @Tuple(&.{u64});
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
             return struct {
                 sender: Self,
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: core.TypedReceiver(Values, R),
                 child: union {
-                    read: ex.meta.OperationOf(Read, ReadReceiver),
-                    write: ex.meta.OperationOf(Write, WriteReceiver),
+                    read: core.OperationOf(Read, ReadReceiver),
+                    write: core.OperationOf(Write, WriteReceiver),
                 } = undefined,
                 completed: Values = .{0},
                 chunk: usize = 0,
-                task: ex.ScheduleTask = .{ .run = resumeCopy },
+                pending_result: core.Completion(@Tuple(&.{usize})) = undefined,
+                task: ScheduleTask = .{ .run = resumeCopy },
                 const Op = @This();
 
                 pub fn start(self: *Op) void {
@@ -71,9 +75,9 @@ fn CopyImpl(comptime Source: type, comptime Destination: type) type {
                     self.child.read.start();
                 }
                 fn queue(self: *Op) void {
-                    (ex.TrampolineScheduler{}).submit(&self.task);
+                    (TrampolineScheduler{}).submit(&self.task);
                 }
-                fn resumeCopy(task: *ex.ScheduleTask) void {
+                fn resumeCopy(task: *ScheduleTask) void {
                     const self: *Op = @fieldParentPtr("task", task);
                     self.advance();
                 }
@@ -83,10 +87,10 @@ fn CopyImpl(comptime Source: type, comptime Destination: type) type {
                     return struct {
                         op: *Op,
                         const Child = @This();
-                        pub fn getEnv(self: Child) ex.EnvOf(R) {
+                        pub fn getEnv(self: Child) core.EnvOf(R) {
                             return self.op.receiver.getEnv();
                         }
-                        pub fn setValue(self: Child, values: *const ex.Values(.{usize})) void {
+                        pub fn setValue(self: Child, values: *const @Tuple(&.{usize})) void {
                             self.retire(.{ .value = values.* });
                         }
                         pub fn setError(self: Child, err: anyerror) void {
@@ -95,33 +99,29 @@ fn CopyImpl(comptime Source: type, comptime Destination: type) type {
                         pub fn setStopped(self: Child) void {
                             self.retire(.stopped);
                         }
-                        fn retire(self: Child, result: ex.Completion(ex.Values(.{usize}))) void {
-                            ex.cleanupOperation(if (writing) &self.op.child.write else &self.op.child.read, Retired{ .op = self.op, .result = result });
+                        fn retire(self: Child, result: core.Completion(@Tuple(&.{usize}))) void {
+                            self.op.pending_result = result;
+                            core.cleanupOperation(if (writing) &self.op.child.write else &self.op.child.read, core.CleanupContinuation.init(self.op, onRetired));
                         }
-                        const Retired = struct {
-                            op: *Op,
-                            result: ex.Completion(ex.Values(.{usize})),
-                            pub fn run(self: @This()) void {
-                                const op = self.op;
-                                switch (self.result) {
-                                    .err => |err| op.receiver.setError(err),
-                                    .stopped => op.receiver.setStopped(),
-                                    .value => |v| {
-                                        if (writing) {
-                                            if (v[0] != op.chunk) return op.receiver.setError(error.ShortWrite);
-                                            op.completed[0] += v[0];
-                                            op.chunk = 0;
-                                        } else {
-                                            if (v[0] == 0) return op.receiver.setValue(&op.completed);
-                                            if (v[0] > @min(op.sender.scratch.len, (op.sender.options.max_bytes orelse std.math.maxInt(u64)) - op.completed[0]))
-                                                return op.receiver.setError(error.InvalidReadCount);
-                                            op.chunk = v[0];
-                                        }
-                                        op.queue();
-                                    },
-                                }
+                        fn onRetired(op: *Op) void {
+                            switch (op.pending_result) {
+                                .err => |err| op.receiver.setError(err),
+                                .stopped => op.receiver.setStopped(),
+                                .value => |v| {
+                                    if (writing) {
+                                        if (v[0] != op.chunk) return op.receiver.setError(error.ShortWrite);
+                                        op.completed[0] += v[0];
+                                        op.chunk = 0;
+                                    } else {
+                                        if (v[0] == 0) return op.receiver.setValue(&op.completed);
+                                        if (v[0] > @min(op.sender.scratch.len, (op.sender.options.max_bytes orelse std.math.maxInt(u64)) - op.completed[0]))
+                                            return op.receiver.setError(error.InvalidReadCount);
+                                        op.chunk = v[0];
+                                    }
+                                    op.queue();
+                                },
                             }
-                        };
+                        }
                     };
                 }
             };
@@ -133,9 +133,9 @@ fn CopyImpl(comptime Source: type, comptime Destination: type) type {
 }
 
 pub fn Copy(comptime Source: type, comptime Destination: type) type {
-    return ex.Sender(CopyImpl(Source, Destination));
+    return fluent.Sender(CopyImpl(Source, Destination));
 }
 
 pub fn copy(reader: anytype, writer: anytype, scratch: []u8, options: Options) Copy(@TypeOf(reader), @TypeOf(writer)) {
-    return ex.asSender(CopyImpl(@TypeOf(reader), @TypeOf(writer)){ .reader = reader, .writer = writer, .scratch = scratch, .options = options });
+    return fluent.asSender(CopyImpl(@TypeOf(reader), @TypeOf(writer)){ .reader = reader, .writer = writer, .scratch = scratch, .options = options });
 }

@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".bench-cache"
 LIBRARIES = ["zigexec", "libxev", "zio"]
-PIPELINE_MODES = ["zigexec-serial", "zigexec-queued"]
+PIPELINE_MODES = ["zigexec-serial", "zigexec-queued", "zigexec-pooled"]
 SCENARIOS = [(64, 1), (64, 32), (64, 256), (4096, 1), (4096, 32), (16384, 32)]
 
 
@@ -54,7 +54,7 @@ def stop(process):
 @contextlib.contextmanager
 def server(library, cpu, server_args=()):
     binary = "zigexec" if library in PIPELINE_MODES else library
-    mode_args = ["--queued"] if library == "zigexec-queued" else []
+    mode_args = {"zigexec-queued": ["--queued"], "zigexec-pooled": ["--pooled"]}.get(library, [])
     process = subprocess.Popen(
         ["taskset", "-c", str(cpu), str(CACHE / f"{binary}-echo"), "0", *mode_args, *server_args],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -163,6 +163,11 @@ def trial(library, size, connections, args):
     if framed and library in ("zigexec", *PIPELINE_MODES):
         options.append("--length-prefixed")
     pipeline_metrics = library in PIPELINE_MODES
+    load_options = ["--framed"] if framed else []
+    if getattr(args, "inflight", 1) != 1:
+        load_options.extend(("--inflight", str(args.inflight)))
+    if getattr(args, "read_delay_us", 0):
+        load_options.extend(("--read-delay-us", str(args.read_delay_us)))
     if pipeline_metrics:
         options.extend(("--pipeline-metrics", "--sessions", str(connections + 1)))
     with server(library, args.server_cpu, options) as (process, port):
@@ -173,7 +178,7 @@ def trial(library, size, connections, args):
             for i in range(workers):
                 count = connections // workers + (i < connections % workers)
                 client = subprocess.Popen(
-                    ["taskset", "-c", str(args.client_cpus[i]), str(CACHE / "echo-load"), str(port), str(count), str(size), *(["--framed"] if framed else [])],
+                    ["taskset", "-c", str(args.client_cpus[i]), str(CACHE / "echo-load"), str(port), str(count), str(size), *load_options],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
                 clients.append(client)
@@ -216,6 +221,9 @@ def trial(library, size, connections, args):
             completed = sum(r["completed"] for r in outputs)
             if completed == 0 or sum(histogram.values()) != completed:
                 raise RuntimeError("invalid completion count")
+            if pipeline_metrics:
+                metrics["validated"] = sum(r["validated"] for r in outputs)
+                metrics["allocations_per_echo"] = metrics["allocations"] / metrics["validated"]
             server_cpu = after["cpu_seconds"] - before["cpu_seconds"]
             sample_seconds = (after["time_ns"] - before["time_ns"]) / 1e9
             return {
@@ -248,7 +256,24 @@ def report(data):
     groups = defaultdict(list)
     for row in data["trials"]:
         groups[(row["bytes"], row["connections"], row["library"])].append(row)
-    lines = ["# TCP echo benchmark", "", "Medians across independent trials. RPS counts complete validated echoes; MiB/s counts payload in one direction. p50/p99 are medians of each trial's RTT percentiles (1 µs histogram buckets).", "", "| Bytes | Connections | Library | Echoes/s | Min–max | MiB/s | p50 µs | p99 µs | Server CPU % | CPU µs/echo | RSS MiB |", "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    config = data.get("config", {})
+    inflight = config.get("inflight", 1)
+    delay = config.get("read_delay_us", 0)
+    lines = [
+        "# TCP echo benchmark", "",
+        "RPS counts complete validated echoes. MiB/s counts payload in one direction. "
+        "Each column shows the median across trials, with latency percentiles computed per trial (1 µs buckets).",
+    ]
+    if inflight > 1:
+        lines.extend(["", f"Each connection submits {inflight} requests per burst. "
+                      "Latency runs from burst submission to each reply."])
+    if delay:
+        lines.extend(["", f"The client requests a {delay} µs pause after each reply."])
+    lines.extend([
+        "",
+        "| Bytes | Connections | Library | Echoes/s | Min–max | MiB/s | p50 µs | p99 µs | Server CPU % | CPU µs/echo | RSS MiB |",
+        "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
     for (size, connections, library), rows in sorted(groups.items()):
         def median(key):
             return statistics.median(r[key] for r in rows)
@@ -257,17 +282,20 @@ def report(data):
         lines.extend([
             "",
             "Allocator metrics cover startup, warmup, measured traffic and drain, including one idle session. "
-            "Peak live bytes counts allocations through the server allocator. "
+            "Allocations/echo uses all validated replies, including warmup and drain. "
+            "Peak live bytes counts storage held through the server allocator. "
             "Peak queued items is the high-water mark of a single session's queue.",
             "",
-            "| Bytes | Connections | Mode | Allocations | Peak live bytes | Peak queued items |",
-            "|---:|---:|---|---:|---:|---:|",
+            "| Bytes | Connections | Mode | Allocations | Peak live bytes | Peak queued items | Allocations/echo |",
+            "|---:|---:|---|---:|---:|---:|---:|",
         ])
         for (size, connections, library), rows in sorted(groups.items()):
             if library not in PIPELINE_MODES:
                 continue
             metrics = [statistics.median(row[key] for row in rows) for key in ("allocations", "peak_live_bytes", "peak_queue_items")]
-            lines.append(f"| {size} | {connections} | {library} | " + " | ".join(f"{metric:,.0f}" for metric in metrics) + " |")
+            ratio = statistics.median(row["allocations_per_echo"] for row in rows) if "allocations_per_echo" in rows[0] else None
+            ratio_text = f"{ratio:.5f}" if ratio is not None else "n/a"
+            lines.append(f"| {size} | {connections} | {library} | " + " | ".join(f"{metric:,.0f}" for metric in metrics) + f" | {ratio_text} |")
     return "\n".join(lines) + "\n"
 
 
@@ -283,7 +311,9 @@ def main():
     parser.add_argument("--scenarios", help="Comma-separated bytes:connections; default includes six cases")
     parser.add_argument("--server-arg", action="append", default=[], help="Pass an argument to each server, for example --server-arg=--tcp-nodelay")
     parser.add_argument("--framed", action="store_true", help="Send identical u32 big-endian length-prefixed traffic to each server")
-    parser.add_argument("--pipeline-compare", action="store_true", help="Compare serial and queued zigexec echo with allocator and queue metrics")
+    parser.add_argument("--pipeline-compare", action="store_true", help="Compare serial, queued and pooled zigexec echo")
+    parser.add_argument("--inflight", type=int, default=1, help="Requests per burst, per connection. Latency starts at batch submission")
+    parser.add_argument("--read-delay-us", type=int, default=0, help="Pause between replies, one connection per client CPU")
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--output", type=Path, default=ROOT / "benchmarks/results/latest.json")
     args = parser.parse_args()
@@ -300,6 +330,10 @@ def main():
         parser.error("unknown library")
     if any(len(s) != 2 or not 8 <= s[0] <= 1048576 or not 1 <= s[1] <= 65536 for s in scenarios):
         parser.error("invalid bytes:connections")
+    if not 1 <= args.inflight <= 65536 or not 0 <= args.read_delay_us < 1_000_000:
+        parser.error("invalid burst depth or read delay")
+    if args.read_delay_us and any(count > len(args.client_cpus) for _, count in scenarios):
+        parser.error("delayed reads require at least one client CPU per connection")
     # Keep load on physical cores separate from the server, including SMT siblings.
     siblings = {cpu: Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip() for cpu in [args.server_cpu, *args.client_cpus]}
     if len(set(siblings.values())) != len(siblings):

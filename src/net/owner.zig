@@ -1,12 +1,12 @@
 //! A stable output slot. The reservation covers all work before publication.
 const std = @import("std");
-const ex = @import("../root.zig");
+const fluent = @import("../execution/sender.zig");
 const core = @import("../execution/protocol.zig");
 const resource = @import("../io/resource.zig");
 const linux = std.os.linux;
 const os = @import("../os/linux.zig");
 const Address = @import("endpoint.zig").Address;
-const Empty = ex.Values(.{});
+const Empty = @Tuple(&.{});
 
 pub fn Slot(comptime C: type, comptime Data: type) type {
     const RawView = struct { context: C, fd: i32, control: ?*resource.Control };
@@ -54,9 +54,9 @@ pub fn Slot(comptime C: type, comptime Data: type) type {
             _ = try os.checked(if (peer) linux.getpeername(descriptor, address.ptr(), &address.len) else linux.getsockname(descriptor, address.ptr(), &address.len));
             return Address.decode(&address);
         }
-        pub const Close = ex.Sender(Closer);
+        pub const Close = fluent.Sender(Closer);
         pub fn close(self: *Self) Close {
-            return ex.asSender(Closer{ .slot = self });
+            return fluent.asSender(Closer{ .slot = self });
         }
         const Closer = struct {
             slot: *Self,
@@ -64,8 +64,8 @@ pub fn Slot(comptime C: type, comptime Data: type) type {
             pub fn Operation(comptime R: type) type {
                 return struct {
                     slot: *Self,
-                    receiver: ex.TypedReceiver(Empty, R),
-                    child: ex.meta.OperationOf(Raw.Close, *@This()) = undefined,
+                    receiver: core.TypedReceiver(Empty, R),
+                    child: core.OperationOf(Raw.Close, *@This()) = undefined,
                     const Op = @This();
                     pub fn start(self: *Op) void {
                         if (self.slot.phase.cmpxchgStrong(.open, .closing, .acq_rel, .acquire)) |phase|
@@ -73,8 +73,8 @@ pub fn Slot(comptime C: type, comptime Data: type) type {
                         core.connectChild(&self.child, self.slot.socket.close(), self);
                         self.child.start();
                     }
-                    pub fn getEnv(self: *Op) ex.UnstoppableEnv {
-                        return self.receiver.getEnv().withStopToken(ex.NeverStopToken{});
+                    pub fn getEnv(self: *Op) core.UnstoppableEnv {
+                        return self.receiver.getEnv().withStopToken(core.NeverStopToken{});
                     }
                     pub fn setValue(self: *Op, _: *const Empty) void {
                         self.finish(.{ .value = .{} });
@@ -85,7 +85,7 @@ pub fn Slot(comptime C: type, comptime Data: type) type {
                     pub fn setStopped(_: *Op) void {
                         unreachable;
                     }
-                    fn finish(self: *Op, completion: ex.Completion(Empty)) void {
+                    fn finish(self: *Op, completion: core.Completion(Empty)) void {
                         self.slot.data.deinit();
                         self.slot.abandon();
                         self.receiver.complete(&completion);

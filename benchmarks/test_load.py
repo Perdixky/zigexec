@@ -12,7 +12,7 @@ BINARY = Path(__file__).resolve().parents[1] / ".bench-cache/echo-load"
 
 
 class LoadGeneratorTest(unittest.TestCase):
-    def exchange(self, *, corrupt=False, size=64):
+    def exchange(self, *, corrupt=False, size=64, options=()):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
@@ -41,7 +41,7 @@ class LoadGeneratorTest(unittest.TestCase):
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
                 serving = executor.submit(echo)
-                process = subprocess.Popen([str(BINARY), str(listener.getsockname()[1]), "1", str(size)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                process = subprocess.Popen([str(BINARY), str(listener.getsockname()[1]), "1", str(size), *options], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
                     self.assertEqual(process.stdout.readline(), "ready\n")
                     start = time.monotonic_ns() + 100_000_000
@@ -65,6 +65,14 @@ class LoadGeneratorTest(unittest.TestCase):
         code, _, stderr = self.exchange(corrupt=True)
         self.assertNotEqual(code, 0)
         self.assertIn("echo mismatch", stderr)
+
+    def test_burst_drains_every_frame_even_with_a_slow_reader(self):
+        code, stdout, stderr = self.exchange(size=4096, options=("--framed", "--inflight", "16", "--read-delay-us", "25"))
+        self.assertEqual(code, 0, stderr)
+        result = json.loads(stdout)
+        self.assertGreater(result["validated"], result["completed"])
+        self.assertEqual(result["validated"] % 16, 0)
+        self.assertEqual(result["completed"], sum(count for _, count in result["histogram_us"]))
 
 
 if __name__ == "__main__":

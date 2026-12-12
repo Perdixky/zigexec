@@ -11,7 +11,7 @@
 | 调用 | 返回类型 |
 |---|---|
 | `stream.send(bytes, .{})` | `Stream.Send` |
-| `ex.sender(source, pipe, sink)` | `ex.Pipeline(Source, Pipe, Sink)` |
+| `ex.pipeline(source, pipe, sink)` / `ex.sender(source, pipe, sink)` | `ex.Pipeline(Source, Pipe, Sink)` |
 | `listener.acceptPending()` | `Listener.AcceptPending` |
 | `pending.open()` | `Listener.Pending.Open` |
 | `listener.accept()` | `Listener.Accept` |
@@ -19,10 +19,12 @@
 | `ex.spawnFuture(work, token, env)` | `ex.SpawnFuture(Work, Token)` |
 | `file.readAt(buffer, offset)` | `File.ReadAt` |
 | `scheduler.schedule()` | `Scheduler.Schedule` |
+| `channel.sendOwned(&item)` | `Channel.SendOwned` |
 | `channel.receive()` | `Channel.Receive` |
 | `ex.io.readable(ctx, fd)` | `ex.io.Readable(Context)` |
 | `pc.initiate(ctx, options)` | `Preconnection.Initiate(Context)` |
 | `connection.send(message, context)` | `Connection.View.Send` |
+| `connection.messagesOwnedWithPool(options, &pool)` | `Connection.View.MessagesOwned` |
 | `connection.messages(options)` | `Connection.View.Messages` |
 | `work.withTimeout(ctx, ns)` | `Work.WithTimeout(Context)` |
 | `work.retire()` | `Work.Retire` |
@@ -39,7 +41,7 @@
 | 逐个处理索引 | `bulk` | 在上游完成线程依次运行各索引。[实现](../src/algorithms/bulk.zig) |
 | 重复执行 | `repeat`、`repeatUntil`、`getRepeatInlineRounds`、`setRepeatInlineRounds` | [调度与并发](combinators.zh-CN.md) · [Repeat 实现](../src/algorithms/repeat.zig) |
 | 调度任务 | `schedule`、`startsOn`、`continuesOn`、`ThreadPool`、`RunLoop`、`InlineScheduler`、`TrampolineScheduler` | [调度与并发](combinators.zh-CN.md) · [调度器](../src/schedulers/) |
-| 等待或手动连接 | `syncWait`、`connectInto`、`Connection`、`cleanupOperation` | [稳定存储](lifetimes.zh-CN.md) · [连接协议](../src/execution/connect.zig) |
+| 等待或手动连接 | `syncWait`、`connectInto`、`Connection`、`cleanupOperation`、`cleanupSequence`、`discardSender` | [稳定存储](lifetimes.zh-CN.md) · [连接协议](../src/execution/connect.zig) |
 | 查询环境或取消 | `readEnv`、`readAllocator`、`Env`、`UnstoppableEnv`、`StopSource`、`StopCallback`、`withStopToken` | [环境与取消](lifetimes.zh-CN.md) · [环境类型](../src/execution/environment.zig) |
 | 共享结果或管理任务 | `split`、`splitWithScheduler`、`CountingScope`、`SimpleCountingScope`、`spawn`、`spawnFuture`、`associate` | [执行与所有权](lifetimes.zh-CN.md) · [计数作用域](../src/scopes/) |
 
@@ -52,7 +54,7 @@
 | `ex.io` | 裸 fd 操作、`For`、`copy`、`readable`、`writable`、`Worker` | [文件与管道](files.zh-CN.md) · [I/O 导出](../src/io/root.zig) |
 | `ex.net` | `Endpoint`、`Address`、`preconnection`、`framing`、`Received`、`MessageContext` | [网络](networking.zh-CN.md) · [网络导出](../src/net/root.zig) |
 | `ex.fs` | `File`、`Dir`、`open`、`openDir`、`openFile` | [文件 I/O](files.zh-CN.md) · [文件系统导出](../src/fs/root.zig) |
-| `ex.pipe` | `open`、`openInto`、`readable`、`writable`、`copy` | [管道](files.zh-CN.md) · [管道导出](../src/io/pipe.zig) |
+| `ex.io.pipe` | `open`、`openInto`、`readable`、`writable`、`copy` | [管道](files.zh-CN.md) · [管道导出](../src/io/pipe.zig) |
 | `ex.sender`, `ex.Port`, `ex.source`, `ex.pipe`, `ex.sink` | `Pipeline`, `Port.pull`/`push`, `fromSlice`, `fromPull`, `map`, `filter`, `chunk`, `take`, `chain`, `discard`, `count` | [流水线](pipelines.zh-CN.md) |
 | `ex.time` | `Instant`、`sleepFor`、`sleepUntil`、`withTimeout`、`withDeadline`、`ticks` | [定时器](coordination.zh-CN.md) · [定时器导出](../src/time/root.zig) |
 | `ex.sync` | `Channel(T)`、`ChannelView(T)`、`channel`、`Semaphore` | [队列和许可](coordination.zh-CN.md) · [同步原语导出](../src/sync/root.zig) |

@@ -17,18 +17,29 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
         pub fn Operation(comptime R: type) type {
             return struct {
                 receiver: core.TypedReceiver(Values, R),
-                input: core.OperationOf(Input, Child(true)) = undefined,
-                output: core.OperationOf(Output, Child(false)) = undefined,
+                input: core.ConnectedChild(Input, Child(true)) = .{},
+                output: core.ConnectedChild(Output, Child(false)) = .{},
+                cleanup_pair: core.PairCleanup(
+                    core.ConnectedChild(Input, Child(true)),
+                    core.ConnectedChild(Output, Child(false)),
+                ) = .{},
                 bridge: StopBridge(R, 3) = .{},
                 winner: std.atomic.Value(bool) = .init(false),
                 result: core.Completion(Values) = undefined,
                 const Op = @This();
+                pub const needs_cleanup = @TypeOf(@as(Op, undefined).cleanup_pair).needs_cleanup;
+
+                pub fn cleanup(self: *Op, continuation: anytype) void {
+                    self.cleanup_pair.run(self, "cleanup_pair", "input", "output", continuation);
+                }
 
                 pub fn start(self: *Op) void {
                     self.bridge.bindParent(self.receiver.getEnv().stop_token, self, cancel);
                     if (self.bridge.token().stopRequested()) {
                         self.result = .stopped;
-                        self.bridge.discardRemaining(2);
+                        const done = core.CleanupContinuation.init(self, finishOne);
+                        self.input.cleanup(done);
+                        self.output.cleanup(done);
                     } else {
                         self.input.start();
                         self.output.start();
@@ -44,6 +55,7 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
                             return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
                         }
                         pub fn setValue(self: @This(), values: *const V) void {
+                            if (is_input) core.discardOwned(values);
                             self.retire(if (is_input) null else .{ .value = values.* });
                         }
                         pub fn setError(self: @This(), err: anyerror) void {
@@ -60,17 +72,13 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
                                 if (!op.winner.swap(true, .acq_rel)) {
                                     op.result = result;
                                     op.bridge.requestStop();
+                                } else {
+                                    result.discardValue();
                                 }
                             }
-                            const retired = Retired{ .op = op };
-                            if (is_input) core.cleanupOperation(&op.input, retired) else core.cleanupOperation(&op.output, retired);
+                            const retired = core.CleanupContinuation.init(op, finishOne);
+                            if (is_input) op.input.cleanup(retired) else op.output.cleanup(retired);
                         }
-                        const Retired = struct {
-                            op: *Op,
-                            pub fn run(self: @This()) void {
-                                self.op.finishOne();
-                            }
-                        };
                     };
                 }
 
@@ -82,7 +90,10 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
                 fn finishOne(self: *Op) void {
                     if (!self.bridge.release()) return;
                     self.bridge.deinit();
-                    if (self.receiver.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
+                    if (self.receiver.getEnv().stop_token.stopRequested()) {
+                        self.result.discardValue();
+                        return self.receiver.setStopped();
+                    }
                     self.receiver.complete(&self.result);
                 }
             };
@@ -90,8 +101,8 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
         pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
             const Op = Operation(@TypeOf(receiver));
             out.* = .{ .receiver = .init(receiver) };
-            core.connectChild(&out.input, self.input, Op.Child(true){ .op = out });
-            core.connectChild(&out.output, self.output, Op.Child(false){ .op = out });
+            out.input.connect(self.input, Op.Child(true){ .op = out });
+            out.output.connect(self.output, Op.Child(false){ .op = out });
         }
     };
 }

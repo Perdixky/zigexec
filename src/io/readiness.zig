@@ -1,8 +1,9 @@
 const std = @import("std");
+const fluent = @import("../execution/sender.zig");
 const raw = @import("sender.zig");
 
 pub fn Poll(comptime Context: type) type {
-    return @import("../root.zig").Sender(raw.Sender(Context, .poll));
+    return fluent.Sender(raw.Sender(Context, .poll));
 }
 
 pub const Readable = Poll;

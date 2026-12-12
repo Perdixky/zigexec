@@ -9,7 +9,7 @@ The examples in this guide were verified on Linux with Zig 0.17.1. Internal bloc
 TLS builds use OpenSSL development headers and the Zig 0.17 branch of `ziglang/translate-c`. Use `-Dtls=false` for a plaintext-only build. `zig build test-tls` also needs the OpenSSL CLI and Python 3.
 
 ```sh
-git clone https://github.com/Perdixky/zigexec.git
+git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
 cd zigexec
 zig build run
 ```

@@ -1,7 +1,9 @@
 //! Fill or flush a borrowed byte slice using one short-transfer operation at a time.
 //! Error and stopped completions can follow an already transferred prefix.
 const std = @import("std");
-const ex = @import("../../root.zig");
+const fluent = @import("../../execution/sender.zig");
+const ScheduleTask = @import("../../detail/task.zig").Task;
+const TrampolineScheduler = @import("../../schedulers/trampoline.zig").TrampolineScheduler;
 const core = @import("../../execution/protocol.zig");
 const StartGuard = @import("../../detail/start_guard.zig").StartGuard;
 const io = @import("../root.zig");
@@ -23,22 +25,22 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
         buffer: if (reading) []u8 else []const u8,
         offset: if (file) u64 else void = if (file) io.current_offset else {},
         flags: if (mode == .send) u32 else void = if (mode == .send) 0 else {},
-        pub const Values = ex.Values(.{usize});
+        pub const Values = @Tuple(&.{usize});
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
             return struct {
                 sender: Self,
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: core.TypedReceiver(Values, R),
                 output: Values = .{0},
-                child: ex.meta.OperationOf(Leaf, *Op) = undefined,
-                resume_task: ex.ScheduleTask = .{ .run = resumeTransfer },
+                child: core.OperationOf(Leaf, *Op) = undefined,
+                resume_task: ScheduleTask = .{ .run = resumeTransfer },
                 started: StartGuard = .{},
                 const Op = @This();
                 comptime {
                     std.debug.assert(!@hasDecl(@FieldType(Op, "child"), "cleanup"));
                 }
-                pub fn getEnv(self: *Op) ex.EnvOf(R) {
+                pub fn getEnv(self: *Op) core.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn start(self: *Op) void {
@@ -70,7 +72,7 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
                     core.connectChild(&self.child, next, self);
                     self.child.start();
                 }
-                fn resumeTransfer(task: *ex.ScheduleTask) void {
+                fn resumeTransfer(task: *ScheduleTask) void {
                     const self: *Op = @fieldParentPtr("resume_task", task);
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     self.issue();
@@ -81,7 +83,7 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
                     std.debug.assert(count <= self.sender.buffer.len - self.output[0]);
                     self.output[0] += count;
                     if (self.output[0] == self.sender.buffer.len) return self.receiver.setValue(&self.output);
-                    (ex.TrampolineScheduler{}).submit(&self.resume_task);
+                    (TrampolineScheduler{}).submit(&self.resume_task);
                 }
                 pub fn setError(self: *Op, err: anyerror) void {
                     self.receiver.setError(err);
@@ -98,15 +100,15 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
 }
 
 pub fn readExact(context: anytype, fd: io.Handle, buffer: []u8, offset: u64) io.ReadExact(@TypeOf(context)) {
-    return ex.asSender(Transfer(@TypeOf(context), .read){ .context = context, .fd = fd, .buffer = buffer, .offset = offset });
+    return fluent.asSender(Transfer(@TypeOf(context), .read){ .context = context, .fd = fd, .buffer = buffer, .offset = offset });
 }
 pub fn writeAll(context: anytype, fd: io.Handle, buffer: []const u8, offset: u64) io.WriteAll(@TypeOf(context)) {
-    return ex.asSender(Transfer(@TypeOf(context), .write){ .context = context, .fd = fd, .buffer = buffer, .offset = offset });
+    return fluent.asSender(Transfer(@TypeOf(context), .write){ .context = context, .fd = fd, .buffer = buffer, .offset = offset });
 }
 /// Fill the slice from a connected byte stream. Zero bytes before it is full means EOF.
 pub fn recvExact(context: anytype, fd: io.Handle, buffer: []u8) io.RecvExact(@TypeOf(context)) {
-    return ex.asSender(Transfer(@TypeOf(context), .recv){ .context = context, .fd = fd, .buffer = buffer });
+    return fluent.asSender(Transfer(@TypeOf(context), .recv){ .context = context, .fd = fd, .buffer = buffer });
 }
 pub fn sendAll(context: anytype, fd: io.Handle, buffer: []const u8, flags: u32) io.SendAll(@TypeOf(context)) {
-    return ex.asSender(Transfer(@TypeOf(context), .send){ .context = context, .fd = fd, .buffer = buffer, .flags = flags });
+    return fluent.asSender(Transfer(@TypeOf(context), .send){ .context = context, .fd = fd, .buffer = buffer, .flags = flags });
 }

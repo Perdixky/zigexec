@@ -3,11 +3,10 @@
 //! borrowed results at compile time so views cannot escape their owners.
 const traits = @import("../detail/completion_traits.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const Connection = @import("../execution/connect.zig").Connection;
 const c = @import("../execution/protocol.zig");
 
 pub fn Retire(comptime S: type) type {
-    if (@import("../execution/borrowed_result.zig").contains(S.Values))
+    if (@import("../execution/value_traits.zig").borrowsOperation(S.Values))
         @compileError("zigexec.retire: completion values must survive cleanup; consume borrowed views before retiring");
     return struct {
         sender: S,
@@ -20,10 +19,11 @@ pub fn Retire(comptime S: type) type {
             return struct {
                 pub const defers_cleanup = true;
                 receiver: c.TypedReceiver(Values, R),
-                child: Connection(S, *Op) = undefined,
+                child: c.ConnectedChild(S, *Op) = .{},
                 result: c.Completion(Values) = undefined,
                 started: StartGuard = .{},
                 const Op = @This();
+                pub const needs_cleanup = c.ConnectedChild(S, *Op).needs_cleanup;
 
                 pub fn getEnv(self: *Op) c.EnvOf(R) {
                     return self.receiver.getEnv();
@@ -31,6 +31,9 @@ pub fn Retire(comptime S: type) type {
                 pub fn start(self: *Op) void {
                     self.started.begin();
                     self.child.start();
+                }
+                pub fn cleanup(self: *Op, continuation: anytype) void {
+                    self.child.cleanup(continuation);
                 }
                 pub fn setValue(self: *Op, values: *const Values) void {
                     self.finish(.{ .value = values.* });
@@ -43,20 +46,17 @@ pub fn Retire(comptime S: type) type {
                 }
                 fn finish(self: *Op, result: c.Completion(Values)) void {
                     self.result = result;
-                    c.cleanupOperation(&self.child, Retired{ .op = self });
+                    self.child.cleanup(c.CleanupContinuation.init(self, completeOuter));
                 }
-                const Retired = struct {
-                    op: *Op,
-                    pub fn run(self: @This()) void {
-                        self.op.receiver.complete(&self.op.result);
-                    }
-                };
+                fn completeOuter(self: *Op) void {
+                    self.receiver.complete(&self.result);
+                }
             };
         }
 
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .receiver = .init(receiver) };
-            c.connectInto(&out.child, self.sender, out);
+            out.child.connect(self.sender, out);
         }
     };
 }

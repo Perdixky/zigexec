@@ -19,6 +19,8 @@ pub const Options = struct {
     credentials: ?net.TlsServer = null,
     framed: bool = false,
     queued: bool = false,
+    pooled: bool = false,
+    queue_capacity: usize = 64,
     pipe_accept: bool = false,
     stats: bool = false,
     measure_pipeline: bool = false,
@@ -28,6 +30,8 @@ pub const Options = struct {
         sessions,
         @"pipeline-metrics",
         queued,
+        pooled,
+        @"queue-capacity",
         @"pipe-accept",
         multishot,
         @"provided-single",
@@ -68,6 +72,14 @@ pub const Options = struct {
                 },
                 .@"pipeline-metrics" => options.measure_pipeline = true,
                 .queued => options.queued = true,
+                .pooled => {
+                    options.queued = true;
+                    options.pooled = true;
+                },
+                .@"queue-capacity" => {
+                    options.queue_capacity = try number(usize, &args);
+                    if (options.queue_capacity == 0) return error.InvalidArgument;
+                },
                 .@"pipe-accept" => options.pipe_accept = true,
                 .multishot => provided = true,
                 .@"provided-single" => provided = false,
@@ -80,7 +92,7 @@ pub const Options = struct {
                 .@"tls-cert" => cert = args.next() orelse return error.InvalidArgument,
                 .@"tls-key" => key = args.next() orelse return error.InvalidArgument,
                 .help => {
-                    std.debug.print("usage: zigexec-async-echo [port] [--once|--sessions N] [--queued] [--pipe-accept] [--pipeline-metrics] [--multishot|--provided-single] [--entries N] [--cq-entries N] [--buffers N] [--stats] [--tcp-nodelay] [--length-prefixed] [--tls-cert FILE --tls-key FILE]\n", .{});
+                    std.debug.print("usage: zigexec-async-echo [port] [--once|--sessions N] [--queued|--pooled] [--queue-capacity N] [--pipe-accept] [--pipeline-metrics] [--multishot|--provided-single] [--entries N] [--cq-entries N] [--buffers N] [--stats] [--tcp-nodelay] [--length-prefixed] [--tls-cert FILE --tls-key FILE]\n", .{});
                     return null;
                 },
             }

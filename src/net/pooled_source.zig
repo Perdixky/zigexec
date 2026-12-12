@@ -1,21 +1,26 @@
 //! Decode each provided buffer through the connection's shared framing state.
-const ex = @import("../root.zig");
+const fluent = @import("../execution/sender.zig");
+const types = @import("../types.zig");
+const immediate = @import("../senders/immediate.zig");
+const pipeline_source = @import("../pipeline/source.zig");
+const port = @import("../pipeline/port.zig");
+const IoUring = @import("../backends/io_uring/context.zig");
 const core = @import("../execution/protocol.zig");
 const message = @import("message.zig");
-const FromPull = ex.source.FromPull;
-const Flow = ex.source.Flow;
-const FlowValues = ex.Values(.{Flow});
+const FromPull = pipeline_source.FromPull;
+const Flow = pipeline_source.Flow;
+const FlowValues = @Tuple(&.{Flow});
 
 pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read: type, comptime Consumed: type) type {
     return struct {
         owner: *Owner,
         options: message.ReceiveOptions,
-        pub const port_direction: ex.Port.Direction = .pull;
+        pub const port_direction: port.Direction = .pull;
         pub const Item = FromPull(Producer).Item;
         const Self = @This();
 
-        pub fn feed(self: Self, consumer: anytype) ex.Sender(Receive(@TypeOf(consumer))) {
-            return ex.asSender(Receive(@TypeOf(consumer)){ .source = self, .consumer = consumer });
+        pub fn feed(self: Self, consumer: anytype) fluent.Sender(Receive(@TypeOf(consumer))) {
+            return fluent.asSender(Receive(@TypeOf(consumer)){ .source = self, .consumer = consumer });
         }
 
         fn Receive(comptime C: type) type {
@@ -34,7 +39,7 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                     return struct {
                         source: Self,
                         consumer: C,
-                        receiver: ex.TypedReceiver(Values, R),
+                        receiver: core.TypedReceiver(Values, R),
                         active: union { plain: core.OperationOf(Plain, Forward), selected: Selected } = undefined,
                         const Op = @This();
 
@@ -42,7 +47,7 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                             const slot = &self.source.owner.slot;
                             const data = &slot.data;
                             if (data.pool == null or data.hasSession()) {
-                                const plain = ex.source.fromPull(Producer{ .owner = self.source.owner, .options = self.source.options });
+                                const plain = pipeline_source.fromPull(Producer{ .owner = self.source.owner, .options = self.source.options });
                                 self.active = .{ .plain = undefined };
                                 core.connectChild(&self.active.plain, plain.feed(self.consumer), Forward{ .op = self });
                                 return self.active.plain.start();
@@ -55,7 +60,7 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
 
                         const Forward = struct {
                             op: *Op,
-                            pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                            pub fn getEnv(self: @This()) core.EnvOf(R) {
                                 return self.op.receiver.getEnv();
                             }
                             pub fn setValue(self: @This(), values: *const Values) void {
@@ -71,10 +76,10 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
 
                         const Selected = struct {
                             parent: *Op,
-                            result: ex.Completion(Values) = undefined,
+                            result: core.Completion(Values) = undefined,
                             initial: core.OperationOf(Decode, InitialReceiver) = undefined,
-                            raw: core.OperationOf(ex.IoUring.RecvSource.Feed(RawConsumer), ResultReceiver) = undefined,
-                            final: core.OperationOf(ex.Sender(Final), ResultReceiver) = undefined,
+                            raw: core.OperationOf(IoUring.RecvSource.Feed(RawConsumer), ResultReceiver) = undefined,
+                            final: core.OperationOf(fluent.Sender(Final), ResultReceiver) = undefined,
                             early: bool = false,
                             failure: ?anyerror = null,
 
@@ -89,7 +94,7 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                                 self.initial.start();
                             }
                             fn chunk(self: *Selected, bytes: []const u8) Decode {
-                                return ex.source.fromPull(ChunkProducer{ .selected = self, .bytes = bytes }).feed(ChunkConsumer{ .selected = self });
+                                return pipeline_source.fromPull(ChunkProducer{ .selected = self, .bytes = bytes }).feed(ChunkConsumer{ .selected = self });
                             }
                             fn keep(self: *Selected, bytes: []const u8) void {
                                 if (bytes.len == 0 or self.failure != null) return;
@@ -108,7 +113,7 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                                 slot.data.poison(slot.fd());
                                 self.failure = err;
                             }
-                            fn complete(self: *Selected, result: ex.Completion(Values)) void {
+                            fn complete(self: *Selected, result: core.Completion(Values)) void {
                                 const parent = self.parent;
                                 self.result = result;
                                 parent.source.owner.slot.data.reader.store(false, .release);
@@ -120,12 +125,12 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                                 selected: *Selected,
                                 bytes: []const u8,
                                 pending: ?Consumed = null,
-                                pub fn pull(self: *@This()) ex.Sender(Read) {
+                                pub fn pull(self: *@This()) fluent.Sender(Read) {
                                     const source = self.selected.parent.source;
-                                    return ex.asSender(Read{ .owner = source.owner, .options = source.options, .chunk = &self.bytes, .pending = &self.pending });
+                                    return fluent.asSender(Read{ .owner = source.owner, .options = source.options, .chunk = &self.bytes, .pending = &self.pending });
                                 }
                                 pub fn commitItem(self: *@This()) void {
-                                    self.pending.?.commit(&self.selected.parent.source.owner.slot.data.receive, &self.bytes);
+                                    self.selected.parent.source.owner.slot.data.receive.commit(self.pending.?, &self.bytes);
                                     self.pending = null;
                                 }
                                 pub fn earlyEnd(self: *@This()) void {
@@ -143,8 +148,8 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                                 pub fn push(self: @This(), item: Item) @TypeOf(@as(C, undefined).push(@as(Item, undefined))) {
                                     return self.selected.parent.consumer.push(item);
                                 }
-                                pub fn finish(self: @This()) ex.Just(.{Flow}) {
-                                    return ex.just(.{@as(Flow, if (self.selected.early) .end_input else .more)});
+                                pub fn finish(self: @This()) types.Just(.{Flow}) {
+                                    return fluent.asSender(immediate.just(.{@as(Flow, if (self.selected.early) .end_input else .more)}));
                                 }
                             };
 
@@ -159,14 +164,14 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                                 pub fn preserveBytes(self: @This(), bytes: []const u8) void {
                                     self.selected.keep(bytes);
                                 }
-                                pub fn finish(self: @This()) ex.Sender(Final) {
-                                    return ex.asSender(Final{ .selected = self.selected });
+                                pub fn finish(self: @This()) fluent.Sender(Final) {
+                                    return fluent.asSender(Final{ .selected = self.selected });
                                 }
                             };
 
                             const InitialReceiver = struct {
                                 selected: *Selected,
-                                pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                                pub fn getEnv(self: @This()) core.EnvOf(R) {
                                     return self.selected.parent.receiver.getEnv();
                                 }
                                 pub fn setValue(self: @This(), flow: *const FlowValues) void {
@@ -177,7 +182,7 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                                         core.connectChild(&selected.final, consumer.finish(), ResultReceiver{ .selected = selected });
                                         return selected.final.start();
                                     }
-                                    const receive = ex.IoUring.RecvSource{ .pool = slot.data.pool.?, .fd = slot.fd() };
+                                    const receive = IoUring.RecvSource{ .pool = slot.data.pool.?, .fd = slot.fd() };
                                     core.connectChild(&selected.raw, receive.feed(consumer), ResultReceiver{ .selected = selected });
                                     selected.raw.start();
                                 }
@@ -191,7 +196,7 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
 
                             const ResultReceiver = struct {
                                 selected: *Selected,
-                                pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                                pub fn getEnv(self: @This()) core.EnvOf(R) {
                                     return self.selected.parent.receiver.getEnv();
                                 }
                                 pub fn setValue(self: @This(), values: *const Values) void {
@@ -211,9 +216,9 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                                 pub fn Operation(comptime A: type) type {
                                     return struct {
                                         selected: *Selected,
-                                        receiver: ex.TypedReceiver(Finish.Values, A),
+                                        receiver: core.TypedReceiver(Finish.Values, A),
                                         child: core.OperationOf(Finish, *FinalOp) = undefined,
-                                        result: ex.Completion(Finish.Values) = undefined,
+                                        result: core.Completion(Finish.Values) = undefined,
                                         const FinalOp = @This();
 
                                         pub fn start(self: *FinalOp) void {
@@ -230,7 +235,7 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                                             core.connectChild(&self.child, selected.parent.consumer.finish(), self);
                                             self.child.start();
                                         }
-                                        pub fn getEnv(self: *FinalOp) ex.EnvOf(A) {
+                                        pub fn getEnv(self: *FinalOp) core.EnvOf(A) {
                                             return self.receiver.getEnv();
                                         }
                                         pub fn setValue(self: *FinalOp, values: *const Finish.Values) void {
@@ -242,7 +247,7 @@ pub fn PooledSource(comptime Owner: type, comptime Producer: type, comptime Read
                                         pub fn setStopped(self: *FinalOp) void {
                                             self.retire(.stopped);
                                         }
-                                        fn retire(self: *FinalOp, result: ex.Completion(Finish.Values)) void {
+                                        fn retire(self: *FinalOp, result: core.Completion(Finish.Values)) void {
                                             self.result = result;
                                             core.cleanupOperation(&self.child, Retired{ .op = self });
                                         }

@@ -1,13 +1,15 @@
 //! P3149 + P3815 `spawn_future`: eagerly launch work into an async scope and
 //! return a directly composable value-owning one-shot Sender to observe its result.
 const std = @import("std");
-const ex = @import("../root.zig");
 const blocking = @import("../detail/blocking.zig");
 const traits = @import("../detail/completion_traits.zig");
 const diagnostics = @import("../detail/diagnostics.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const c = @import("../execution/protocol.zig");
+const Connection = @import("../execution/connect.zig").Connection;
 const fluent = @import("../execution/sender.zig");
+const with_stop_token = @import("../algorithms/with_stop_token.zig");
+const types = @import("../types.zig");
 
 pub fn SpawnFuture(comptime S: type, comptime Token: type) type {
     comptime diagnostics.requireScopeToken(Token, "spawnFuture");
@@ -162,7 +164,13 @@ pub fn spawnFuture(sender: anytype, token: anytype, env: anytype) !SpawnFuture(@
     const Control = Future.Implementation.SharedControl;
 
     var association = token.tryAssociate();
-    if (!association.isEngaged()) return .{ .inner = .{ .control = null } };
+    if (!association.isEngaged()) {
+        // A stopped future is a successful handoff. Errors below instead
+        // leave ownership with the caller, just like a failed spawn.
+        var rejected = sender;
+        c.discardSender(&rejected);
+        return .{ .inner = .{ .control = null } };
+    }
     errdefer association.deinit();
 
     const E = @import("../execution/environment.zig").Normalize(@TypeOf(env));
@@ -171,14 +179,14 @@ pub fn spawnFuture(sender: anytype, token: anytype, env: anytype) !SpawnFuture(@
 
     const wrapped = token.wrap(sender);
     const Wrapped = @TypeOf(wrapped);
-    const Inner = ex.WithStopToken(Wrapped);
+    const Inner = types.WithStopToken(Wrapped);
     const Association = @TypeOf(association);
 
     const Node = struct {
         control: Control,
         env: E,
         association: Association,
-        operation: ex.Connection(Inner, *@This()) = undefined,
+        operation: Connection(Inner, *@This()) = undefined,
         const Self = @This();
 
         pub fn getEnv(self: *Self) E {
@@ -196,7 +204,7 @@ pub fn spawnFuture(sender: anytype, token: anytype, env: anytype) !SpawnFuture(@
 
         fn completeBackground(self: *Self, result: c.Completion(Wrapped.Values)) void {
             self.control.result = result;
-            ex.cleanupOperation(&self.operation, Cleaned{ .node = self });
+            c.cleanupOperation(&self.operation, Cleaned{ .node = self });
         }
 
         const Cleaned = struct {
@@ -228,6 +236,9 @@ pub fn spawnFuture(sender: anytype, token: anytype, env: anytype) !SpawnFuture(@
             const node: *Self = @fieldParentPtr("control", ctrl);
             var assoc = node.association.take();
             const alloc = ctrl.allocator;
+            // The last reference implies the background completion is published.
+            // A ready or abandoned result was never handed to a receiver.
+            if (ctrl.phase != .consumed) ctrl.result.discardValue();
             ctrl.stop_source.deinit();
             alloc.destroy(node);
             assoc.deinit(); // Only after ALL uses of the allocator end.
@@ -243,8 +254,8 @@ pub fn spawnFuture(sender: anytype, token: anytype, env: anytype) !SpawnFuture(@
         .env = normalized,
         .association = association.take(),
     };
-    const inner = ex.withStopToken(wrapped, node.control.stop_source.token());
-    ex.connectInto(&node.operation, inner, node);
+    const inner = fluent.asSender(with_stop_token.withStopToken(wrapped, node.control.stop_source.token()));
+    c.connectInto(&node.operation, inner, node);
     node.operation.start(); // May complete inline; consumer ref (refs >= 1) keeps node alive.
     return .{ .inner = .{ .control = &node.control } };
 }

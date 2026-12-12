@@ -24,6 +24,26 @@ Keep the connected operation immovable from connection through cleanup. Completi
 
 When managing a connection directly, call `cleanupOperation(&operation, continuation)` after consuming the result and before releasing or reusing storage. Cleanup may be asynchronous. `syncWait` drives its caller-thread run loop through cleanup and copies the completion tuple. Copies of pointers and slices still refer to their original storage.
 
+Call `ex.discardSender(&sender)` once to abandon an unconnected sender. After `connectInto`, the operation owns all resources, even if it never starts. Its cleanup must detach them before calling the continuation, which may immediately destroy the operation. A synchronous cleanup hook can accept a generic callback. An asynchronous hook can store a two-word `ex.CleanupContinuation` made with `init(self, resumeFn)`.
+
+For synchronous hooks, `ex.cleanupOperations(.{ &a, &b }, after)` runs them in order. When hooks need to save the next step, keep the sequence and both operations at stable addresses until `after.run()`. The sequence stores the final callback by value and requires no allocator.
+
+```zig
+var sequence = ex.cleanupSequence(.{ &a, &b }, after);
+sequence.start();
+```
+
+## Unique success values
+
+`ex.meta.containsOwned(T)` checks for `channel_owned` handles inside tuples, structs, arrays, optionals, error unions and unions. A pointer borrows its target. Use tagged unions so cleanup can select the active field. A marked handle's own `deinit` releases its contents.
+
+- Passing a handle to `just` transfers it to a one-shot sender. Use `ex.just(handle.take())` to clear the old owner. An unstarted operation or discarded sender releases it.
+- On success the receiver owns each handle, even though it borrows the tuple storage. A consuming callback such as `then` or a `letValue` factory must forward or release each handle, including on error. A `bulk` callback only borrows the values for each iteration. The final receiver gets them on success.
+- If `whenAll` fails or stops, it releases successful siblings' handles. `whenAny` and deadlines release losing handles and release the winner if cancellation suppresses delivery. `split` rejects unique results. Consume them before sharing or use a one-shot ticket.
+- Passing a sender to `spawnFuture` transfers ownership on success. A closed scope returns a stopped future and discards the input. A returned error leaves the sender with the caller. Abandoning the future also releases an undelivered result.
+
+See the [ownership tests](../tests/ownership.zig) for examples.
+
 ## Shared work and scopes
 
 - `split(allocator)` starts one upstream operation when the first subscriber starts. Every subscriber sees its cached result. Keep a shared owner until each borrowed sender starts. Use `clone()` for a second owner and call `deinit()` once per owner. Any subscriber can request stop of the shared operation.
@@ -31,7 +51,7 @@ When managing a connection directly, call `cleanupOperation(&operation, continua
 - `SimpleCountingScope` tracks associations and `CountingScope` adds cooperative stop (following P3149 + P3815). `close()` closes admission, `requestStop()` requests cancellation, and `join()` waits for associations to retire. Pending joins use the start scheduler in their environment, which `syncWait` provides when absent.
 - `spawn(sender, scope.getToken(), env)` creates independently owned work. Supply an allocator and handle the child’s errors and values before spawning.
 - `spawnFuture(sender, scope.getToken(), env)` eagerly launches work associated with a scope token and returns a directly composable value-owning one-shot sender delivering its result (supporting `move()` and `deinit()` to cancel and abandon unconsumed futures).
-- `associate(sender, scope.getToken())` acquires an explicit scope association and returns a directly composable value-owning one-shot sender (supporting `move()`, `clone()`, `isEngaged()`, and `deinit()` for unconnected paths). Custom scope tokens and associations are checked at compile time via `meta.isScopeToken` and `meta.isScopeAssociation`.
+- `associate(sender, scope.getToken())` acquires an explicit scope association and returns a directly composable value-owning one-shot sender (supporting `move()`, `clone()`, `isEngaged()`, and `deinit()` for unconnected paths). Cloning requires a reusable wrapped sender without pre-connect resources. Check `ex.meta.isCloneable(S)` first. Custom scope tokens and associations are checked at compile time via `meta.isScopeToken` and `meta.isScopeAssociation`.
 
 See [scope examples and tests](../tests/counting_scope.zig), [shared state tests](../tests/shared.zig), and the [public exports](../src/root.zig).
 

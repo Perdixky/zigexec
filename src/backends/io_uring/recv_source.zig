@@ -1,6 +1,11 @@
 //! Reactor-owned receive buffers stay borrowed through downstream operation cleanup.
 const std = @import("std");
-const ex = @import("../../root.zig");
+const core = @import("../../execution/protocol.zig");
+const fluent = @import("../../execution/sender.zig");
+const pipeline_source = @import("../../pipeline/source.zig");
+const ScheduleTask = @import("../../detail/task.zig").Task;
+const TrampolineScheduler = @import("../../schedulers/trampoline.zig").TrampolineScheduler;
+const io = @import("../../io/root.zig");
 const StartGuard = @import("../../detail/start_guard.zig").StartGuard;
 const buffer_pool = @import("buffer_pool.zig");
 const Request = @import("request.zig");
@@ -15,11 +20,11 @@ pub const RecvSource = struct {
     pub const Item = []const u8;
 
     pub fn Feed(comptime C: type) type {
-        return ex.Sender(Receive(C));
+        return fluent.Sender(Receive(C));
     }
 
     pub fn feed(self: RecvSource, consumer: anytype) Feed(@TypeOf(consumer)) {
-        return ex.asSender(Receive(@TypeOf(consumer)){ .source = self, .consumer = consumer });
+        return fluent.asSender(Receive(@TypeOf(consumer)){ .source = self, .consumer = consumer });
     }
 
     fn Receive(comptime C: type) type {
@@ -27,8 +32,7 @@ pub const RecvSource = struct {
         const preserves_bytes = @hasDecl(Consumer, "preserveBytes");
         const Push = @TypeOf(@as(C, undefined).push(@as(Item, undefined)));
         const Finish = @TypeOf(@as(C, undefined).finish());
-        const Flow = ex.source.Flow;
-        const core = @import("../../execution/protocol.zig");
+        const Flow = pipeline_source.Flow;
         return struct {
             source: RecvSource,
             consumer: C,
@@ -48,8 +52,8 @@ pub const RecvSource = struct {
                     const Self = @This();
                     source: RecvSource,
                     consumer: C,
-                    receiver: ex.TypedReceiver(Values, R),
-                    result: ex.Completion(Values) = undefined,
+                    receiver: core.TypedReceiver(Values, R),
+                    result: core.Completion(Values) = undefined,
                     selection: Request.BufferSelection,
                     rx: Request = undefined,
                     receiving: bool = false,
@@ -66,16 +70,16 @@ pub const RecvSource = struct {
                     delivery: core.OperationOf(Push, PushReceiver) = undefined,
                     final: core.OperationOf(Finish, FinishReceiver) = undefined,
                     delivery_active: bool = false,
-                    terminal: ?ex.io.Result = null,
+                    terminal: ?io.Result = null,
                     need_private: bool = false,
                     private: ?[]u8 = null,
                     private_length: usize = 0,
-                    resume_task: ex.ScheduleTask = .{ .run = resumeDelivery },
-                    launch_task: ex.ScheduleTask = .{ .run = launch },
-                    stop_task: ex.ScheduleTask = .{ .run = stopOnReactor },
-                    stop_callback: ex.StopCallbackFor(R) = .{},
+                    resume_task: ScheduleTask = .{ .run = resumeDelivery },
+                    launch_task: ScheduleTask = .{ .run = launch },
+                    stop_task: ScheduleTask = .{ .run = stopOnReactor },
+                    stop_callback: core.StopCallbackFor(R) = .{},
                     stop_queued: std.atomic.Value(bool) = .init(false),
-                    delivery_result: core.Completion(ex.Values(.{Flow})) = undefined,
+                    delivery_result: core.Completion(@Tuple(&.{Flow})) = undefined,
                     preserve: bool = false,
                     started: StartGuard = .{},
 
@@ -92,7 +96,7 @@ pub const RecvSource = struct {
                         if (context.isReactorThread()) launch(&self.launch_task) else context.postRetirement(&self.launch_task);
                     }
 
-                    fn launch(task: *ex.ScheduleTask) void {
+                    fn launch(task: *ScheduleTask) void {
                         const self: *Self = @fieldParentPtr("launch_task", task);
                         const token = self.receiver.getEnv().stop_token;
                         self.stop_callback.init(token, self, cancel);
@@ -106,7 +110,7 @@ pub const RecvSource = struct {
                         self.source.pool.context.postRetirement(&self.stop_task);
                     }
 
-                    fn stopOnReactor(task: *ex.ScheduleTask) void {
+                    fn stopOnReactor(task: *ScheduleTask) void {
                         const self: *Self = @fieldParentPtr("stop_task", task);
                         self.stop_queued.store(false, .release);
                         self.preserve = true;
@@ -114,7 +118,7 @@ pub const RecvSource = struct {
                         self.advance();
                     }
 
-                    fn end(self: *Self, result: ex.io.Result) void {
+                    fn end(self: *Self, result: io.Result) void {
                         self.terminal = result;
                         // The head buffer remains borrowed until downstream cleanup.
                         if (!self.delivery_active) self.discard();
@@ -201,7 +205,7 @@ pub const RecvSource = struct {
                         if (!self.delivery_active) self.offer();
                     }
 
-                    fn received(ptr: *anyopaque, result: ex.io.Result) void {
+                    fn received(ptr: *anyopaque, result: io.Result) void {
                         const self: *Self = @ptrCast(@alignCast(ptr));
                         self.receiving = false;
                         const was_paused = self.paused_backpressure;
@@ -269,10 +273,10 @@ pub const RecvSource = struct {
 
                     const PushReceiver = struct {
                         op: *Self,
-                        pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                        pub fn getEnv(self: @This()) core.EnvOf(R) {
                             return self.op.receiver.getEnv();
                         }
-                        pub fn setValue(self: @This(), value: *const ex.Values(.{Flow})) void {
+                        pub fn setValue(self: @This(), value: *const @Tuple(&.{Flow})) void {
                             self.retire(.{ .value = value.* });
                         }
                         pub fn setStopped(self: @This()) void {
@@ -281,25 +285,20 @@ pub const RecvSource = struct {
                         pub fn setError(self: @This(), err: anyerror) void {
                             self.retire(.{ .err = err });
                         }
-                        fn retire(self: @This(), result: core.Completion(ex.Values(.{Flow}))) void {
-                            ex.cleanupOperation(&self.op.delivery, Retire{ .op = self.op, .result = result });
+                        fn retire(self: @This(), result: core.Completion(@Tuple(&.{Flow}))) void {
+                            self.op.delivery_result = result;
+                            core.cleanupOperation(&self.op.delivery, core.CleanupContinuation.init(self.op, onDeliveryRetired));
                         }
 
-                        const Retire = struct {
-                            op: *Self,
-                            result: core.Completion(ex.Values(.{Flow})),
-                            pub fn run(self: @This()) void {
-                                const op = self.op;
-                                op.delivery_result = self.result;
-                                const context = op.source.pool.context;
-                                if (context.isReactorThread()) {
-                                    (ex.TrampolineScheduler{}).submit(&op.resume_task);
-                                } else context.postRetirement(&op.resume_task);
-                            }
-                        };
+                        fn onDeliveryRetired(op: *Self) void {
+                            const context = op.source.pool.context;
+                            if (context.isReactorThread()) {
+                                (TrampolineScheduler{}).submit(&op.resume_task);
+                            } else context.postRetirement(&op.resume_task);
+                        }
                     };
 
-                    fn resumeDelivery(task: *ex.ScheduleTask) void {
+                    fn resumeDelivery(task: *ScheduleTask) void {
                         const self: *Self = @fieldParentPtr("resume_task", task);
                         switch (self.offering) {
                             .slot => self.pop(self.head.?),
@@ -316,7 +315,7 @@ pub const RecvSource = struct {
                         }
                         self.offering = .none;
                         self.delivery_active = false;
-                        const result: ?ex.io.Result = switch (self.delivery_result) {
+                        const result: ?io.Result = switch (self.delivery_result) {
                             .value => |value| if (value[0] == .more) null else .{ .value = 0 },
                             .err => |err| .{ .err = err },
                             .stopped => .stopped,
@@ -346,7 +345,7 @@ pub const RecvSource = struct {
                         self.receive(private);
                     }
 
-                    fn finish(self: *Self, result: ex.io.Result) void {
+                    fn finish(self: *Self, result: io.Result) void {
                         self.terminal = result;
                         self.stop_callback.deinit();
                         if (self.stop_queued.load(.acquire)) return;
@@ -372,7 +371,7 @@ pub const RecvSource = struct {
 
                     const FinishReceiver = struct {
                         op: *Self,
-                        pub fn getEnv(self: @This()) ex.EnvOf(R) {
+                        pub fn getEnv(self: @This()) core.EnvOf(R) {
                             return self.op.receiver.getEnv();
                         }
                         pub fn setValue(self: @This(), values: *const Values) void {
@@ -385,16 +384,12 @@ pub const RecvSource = struct {
                             self.retire(.stopped);
                         }
                         fn retire(self: @This(), result: core.Completion(Values)) void {
-                            core.cleanupOperation(&self.op.final, Retired{ .op = self.op, .result = result });
+                            self.op.result = result;
+                            core.cleanupOperation(&self.op.final, core.CleanupContinuation.init(self.op, onFinalRetired));
                         }
-                        const Retired = struct {
-                            op: *Self,
-                            result: core.Completion(Values),
-                            pub fn run(self: @This()) void {
-                                self.op.result = self.result;
-                                self.op.receiver.complete(&self.op.result);
-                            }
-                        };
+                        fn onFinalRetired(op: *Self) void {
+                            op.receiver.complete(&op.result);
+                        }
                     };
                 };
             }

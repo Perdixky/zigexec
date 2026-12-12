@@ -1,7 +1,9 @@
 //! Deferred expression graph. Runtime captures are stored by value, while the
 //! graph and callbacks are types. Binding supplies the nearest letValue input.
-const ex = @import("../root.zig");
+const types = @import("../types.zig");
+const time = @import("../time/root.zig");
 const cb = @import("../callbacks/init.zig");
+const core = @import("../execution/protocol.zig");
 const continuation = @import("../algorithms/let_value.zig");
 const Kind = enum { then, let_value, upon_error, upon_stopped, let_error, let_stopped, starts_on, continues_on, with_stop_token, retire, with_timeout, with_deadline, bulk, repeat, repeat_until };
 
@@ -9,7 +11,11 @@ pub fn Expression(comptime Impl: type) type {
     return struct {
         inner: Impl,
         pub const __zigexec_expression = true;
+        pub const needs_discard = core.senderNeedsDiscard(Impl);
         const Self = @This();
+        pub fn discard(self: *Self) void {
+            core.discardSender(&self.inner);
+        }
         pub fn Bound(comptime Input: type) type {
             return Impl.Bound(Input);
         }
@@ -48,7 +54,7 @@ pub fn Expression(comptime Impl: type) type {
         pub fn Bulk(comptime Callback: anytype, comptime arg_types: anytype) type {
             return Step(Self, BulkState(cb.Type(Callback, arg_types)), .bulk);
         }
-        pub const WithStopToken = Step(Self, ex.StopToken, .with_stop_token);
+        pub const WithStopToken = Step(Self, core.StopToken, .with_stop_token);
         pub const Retire = Step(Self, void, .retire);
         pub fn WithTimeout(comptime Context: type) type {
             return Step(Self, TimeoutState(Context), .with_timeout);
@@ -66,7 +72,7 @@ pub fn Expression(comptime Impl: type) type {
             self: Self,
             target: anytype,
             args: anytype,
-        ) LetValue(if (@TypeOf(target) == type) target else if (@typeInfo(@TypeOf(target)) == .@"fn") cb.Resolved(target, @TypeOf(args)) else @TypeOf(target), .{}) {
+        ) LetValue(@TypeOf(continuation.capture(target, args)), .{}) {
             return step(self, continuation.capture(target, args), .let_value);
         }
         pub fn uponError(self: Self, comptime callback: anytype, args: anytype) UponError(cb.Resolved(callback, @TypeOf(args)), .{}) {
@@ -93,7 +99,7 @@ pub fn Expression(comptime Impl: type) type {
         pub fn continuesOn(self: Self, scheduler: anytype) ContinuesOn(@TypeOf(scheduler)) {
             return step(self, scheduler, .continues_on);
         }
-        pub fn withStopToken(self: Self, token: ex.StopToken) WithStopToken {
+        pub fn withStopToken(self: Self, token: core.StopToken) WithStopToken {
             return step(self, token, .with_stop_token);
         }
         pub fn retire(self: Self) Retire {
@@ -102,7 +108,7 @@ pub fn Expression(comptime Impl: type) type {
         pub fn withTimeout(self: Self, context: anytype, nanoseconds: u64) WithTimeout(@TypeOf(context)) {
             return step(self, TimeoutState(@TypeOf(context)){ .context = context, .nanoseconds = nanoseconds }, .with_timeout);
         }
-        pub fn withDeadline(self: Self, context: anytype, deadline: ex.time.Instant) WithDeadline(@TypeOf(context)) {
+        pub fn withDeadline(self: Self, context: anytype, deadline: time.Instant) WithDeadline(@TypeOf(context)) {
             return step(self, DeadlineState(@TypeOf(context)){ .context = context, .deadline = deadline }, .with_deadline);
         }
         pub fn bulk(self: Self, count: usize, comptime callback: anytype, args: anytype) Bulk(cb.Resolved(callback, @TypeOf(args)), .{}) {
@@ -129,7 +135,7 @@ fn TimeoutState(comptime Context: type) type {
 fn DeadlineState(comptime Context: type) type {
     return struct {
         context: Context,
-        deadline: ex.time.Instant,
+        deadline: time.Instant,
         pub const Ctx = Context;
     };
 }
@@ -140,6 +146,11 @@ fn Step(comptime Parent: type, comptime State: type, comptime kind: Kind) type {
     return Expression(struct {
         parent: Parent,
         state: State,
+        pub const needs_discard = core.senderNeedsDiscard(Parent) or (kind == .let_value and core.senderNeedsDiscard(State));
+        pub fn discard(self: *@This()) void {
+            core.discardSender(&self.parent);
+            if (comptime kind == .let_value) core.discardSender(&self.state);
+        }
         pub fn Bound(comptime Input: type) type {
             return Result(Parent.Bound(Input));
         }
@@ -148,21 +159,21 @@ fn Step(comptime Parent: type, comptime State: type, comptime kind: Kind) type {
         }
         fn Result(comptime S: type) type {
             return switch (kind) {
-                .then => ex.Then(S, State, .{}),
-                .let_value => ex.LetValue(S, State, .{}),
-                .upon_error => ex.UponError(S, State, .{}),
-                .upon_stopped => ex.UponStopped(S, State, .{}),
-                .let_error => ex.LetError(S, State, .{}),
-                .let_stopped => ex.LetStopped(S, State, .{}),
-                .starts_on => ex.StartsOn(State, S),
-                .continues_on => ex.ContinuesOn(S, State),
-                .with_stop_token => ex.WithStopToken(S),
-                .retire => ex.Retire(S),
-                .with_timeout => ex.time.WithTimeout(State.Ctx, S),
-                .with_deadline => ex.time.WithDeadline(State.Ctx, S),
-                .bulk => ex.Bulk(S, State.Callback, .{}),
-                .repeat => ex.Repeat(S),
-                .repeat_until => ex.RepeatUntil(S),
+                .then => types.Then(S, State, .{}),
+                .let_value => types.LetValue(S, State, .{}),
+                .upon_error => types.UponError(S, State, .{}),
+                .upon_stopped => types.UponStopped(S, State, .{}),
+                .let_error => types.LetError(S, State, .{}),
+                .let_stopped => types.LetStopped(S, State, .{}),
+                .starts_on => types.StartsOn(State, S),
+                .continues_on => types.ContinuesOn(S, State),
+                .with_stop_token => types.WithStopToken(S),
+                .retire => types.Retire(S),
+                .with_timeout => time.WithTimeout(State.Ctx, S),
+                .with_deadline => time.WithDeadline(State.Ctx, S),
+                .bulk => types.Bulk(S, State.Callback, .{}),
+                .repeat => types.Repeat(S),
+                .repeat_until => types.RepeatUntil(S),
             };
         }
         pub fn bindInput(self: @This(), input: anytype) Bound(@typeInfo(@TypeOf(input)).pointer.child) {

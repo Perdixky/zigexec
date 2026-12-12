@@ -33,6 +33,7 @@ pub fn Transform(comptime S: type, comptime F: type, comptime channel: Channel) 
                 child: c.OperationOf(S, *Op) = undefined,
                 started: StartGuard = .{},
                 const Op = @This();
+                pub const needs_cleanup = c.needsCleanup(c.OperationOf(S, *Op));
                 pub fn cleanup(self: *Op, continuation: anytype) void {
                     c.cleanupOperation(&self.child, continuation);
                 }

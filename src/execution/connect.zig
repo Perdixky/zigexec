@@ -12,6 +12,7 @@ pub fn Connection(comptime S: type, comptime R: type) type {
         child: receiver.OperationOf(S, *State) = undefined,
         started: StartGuard = .{},
         const Self = @This();
+        pub const needs_cleanup = @import("cleanup.zig").needsCleanup(receiver.OperationOf(S, *State));
         pub fn cleanup(self: *Self, continuation: anytype) void {
             @import("cleanup.zig").cleanupOperation(&self.child, continuation);
         }

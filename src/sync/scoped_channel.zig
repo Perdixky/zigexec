@@ -17,6 +17,7 @@ pub fn View(comptime Channel: type) type {
         const Self = @This();
 
         pub const Send = Channel.Send;
+        pub const SendOwned = Channel.SendOwned;
         pub const Receive = Channel.Receive;
         pub const Reader = Channel.Reader;
         pub const Writer = Channel.Writer;
@@ -24,6 +25,9 @@ pub fn View(comptime Channel: type) type {
 
         pub fn send(self: Self, value: anytype) Send {
             return self.channel.send(value);
+        }
+        pub fn sendOwned(self: Self, item: anytype) SendOwned {
+            return self.channel.sendOwned(item);
         }
         pub fn receive(self: Self) Receive {
             return self.channel.receive();
