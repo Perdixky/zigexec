@@ -142,19 +142,25 @@ def homepage(t, root):
             <span class="plate die"><img src="{root}assets/die.webp" width="1040" height="676" alt="" draggable="false"></span>
             <span class="plate substrate"><img src="{root}assets/substrate.webp" width="1040" height="676" alt="" draggable="false"></span>
           </span>
+          <span class="tilt-hint" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 10h16M6 6l-4 4 4 4M14 6l4 4-4 4"/>
+            </svg>
+            {t("Hold and drag", "按住拖动可倾斜")}
+          </span>
           <span class="stack-action">
-            <span>{t("Explore chip", "拆解芯片")}</span>
-            <span>{t("Reassemble", "合上芯片")}</span>
+            <span>{t("Show flow", "查看执行流程")}</span>
+            <span>{t("Hide flow", "收起执行流程")}</span>
           </span>
         </button>
         <span id="chip-description" hidden>{t(
-            "The metal lid with the zigexec logo covers a patterned silicon die and a silicon base with gold pins.",
-            "金属顶盖上是橙色的 zigexec 标志，下方依次是带电路纹理的硅晶粒、硅基板和镀金引脚。"
+            "The three layers of the chip represent the sender, operation and receiver in zigexec, from top to bottom.",
+            "芯片的三层展示了 zigexec 的执行模型，从上到下依次是 Sender、Operation 和 Receiver。"
         )}</span>
         <span class="legend" id="layers" aria-hidden="true">
-          <span>{t('Metal lid', '金属顶盖')}<small>{t('Heat spreader', '保护与散热')}</small></span>
-          <span>{t('Silicon die', '硅晶粒')}<small>{t('Logic &amp; cache', '逻辑电路与缓存')}</small></span>
-          <span>{t('Silicon base', '硅基板')}<small>{t('Gold pin array', '镀金引脚阵列')}</small></span>
+          <span>Sender<small>{t('Describes work', '描述任务')}</small></span>
+          <span>Operation<small>{t('Holds state', '保存执行状态')}</small></span>
+          <span>Receiver<small>{t('Handles results', '处理结果')}</small></span>
         </span>
       </div>
       <script type="module" src="{root}assets/stack.js?v={STACK_VERSION}"></script>

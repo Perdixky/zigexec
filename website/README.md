@@ -34,4 +34,12 @@ blender -b --factory-startup --python-exit-code 1 --python website/render_stack.
 python3 website/build.py
 ```
 
-For a quick preview, replace `website/assets` with `website/dist/draft draft` to render smaller PNG files. Keep the shared camera angle and aspect ratio across the three layers. The highlights in [site.css](assets/site.css) use the lid and die images as masks. [stack.js](assets/stack.js) measures the pointer against the fixed illustration area. The CSS variable `--reveal` runs from 0 (closed) to 1 (fully separated) and drives the spacing and label opacity. Test both homepages by approaching and retreating slowly, scrolling, pressing Escape, tapping and using the keyboard. With reduced motion enabled, the chip should open on demand without tracking the pointer.
+For a quick preview, replace `website/assets` with `website/dist/draft draft` to render smaller PNG files. Keep the shared camera angle and aspect ratio across the three layers. The highlights in [site.css](assets/site.css) use the lid and die images as masks.
+
+## Check the interaction
+
+The lid, die and substrate represent Sender, Operation and Receiver. [stack.js](assets/stack.js) measures the pointer against the fixed illustration area. The CSS variable `--reveal` runs from 0 (closed) to 1 (fully separated) and controls the spacing and label opacity.
+
+- On desktop, move the pointer from the introduction to the chip and back. The layers should separate gradually, then close as you move away.
+- On a touch screen, scroll the chip into view. Hold and drag to tilt it, then release to center it. A quick vertical swipe should still scroll the page.
+- Tap or use Enter or Space to toggle the view. Escape closes it. With reduced motion enabled, only explicit controls should open the chip.

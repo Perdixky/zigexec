@@ -62,7 +62,8 @@ main:has(.hero) { overflow: clip }
 .stack {
   position: absolute; inset-inline-end: 2%; top: 50%; transform: translateY(-50%);
   inline-size: min(50%, 44rem); aspect-ratio: 5 / 4; container-type: inline-size;
-  user-select: none; isolation: isolate; --x: 0; --y: 0; --reveal: 0;
+  -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
+  isolation: isolate; --x: 0; --y: 0; --reveal: 0;
 }
 .stack::before, .stack::after {
   content: ""; position: absolute; inset: -4%; z-index: -1; pointer-events: none;
@@ -81,9 +82,14 @@ main:has(.hero) { overflow: clip }
 .stack button:focus-visible .stack-action { outline: 2px solid var(--accent); outline-offset: 5px; border-radius: 1rem }
 .stack button:disabled { cursor: default }
 .stack button:disabled .stack-action { display: none }
-.stack-action {
-  display: flex; position: absolute; align-items: center; gap: .68em;
-  inset-inline-end: 6%; inset-block-end: 6%; color: #a2a3aa; font: 450 .77rem var(--mono);
+.stack-action, .tilt-hint {
+  position: absolute; align-items: center; gap: .68em;
+  inset-block-end: 6%; color: #a2a3aa; font: 450 .77rem var(--mono);
+}
+.stack-action { display: flex; inset-inline-end: 6% }
+.tilt-hint { display: none; inset-inline-start: 6%; block-size: 1.5rem }
+@media (hover: none) and (pointer: coarse) and (prefers-reduced-motion: no-preference) {
+  .stack button:enabled[aria-expanded=true] .tilt-hint { display: flex }
 }
 .stack-action::before {
   content: "+"; content: "+" / ""; display: grid; place-content: center; border: 1px solid #53545a;
@@ -100,7 +106,7 @@ main:has(.hero) { overflow: clip }
   position: absolute; inset: 0; transform-style: preserve-3d;
   /* The closed offset seats the lid on the base at the camera's elevation. */
   --spread: calc(2.2cqi + 33.3cqi * var(--reveal));
-  --depth: calc(3cqi * var(--reveal));
+  --depth: calc(6cqi * var(--reveal));
   translate: max(-8%, calc(-12% * var(--reveal))) calc(-1% * var(--reveal));
   scale: calc(1.1 - .405 * var(--reveal));
 }
@@ -126,22 +132,23 @@ main:has(.hero) { overflow: clip }
   background: radial-gradient(ellipse at calc(50% + 50% * var(--x)) calc(50% + 50% * var(--y)), #ffffff4a, transparent 56%);
 }
 .legend {
-  position: absolute; inset: 0; pointer-events: none; font: 520 clamp(.75rem,2.35cqi,1rem) var(--mono);
+  position: absolute; inset: 0; pointer-events: none; font: 540 clamp(.83rem,2.65cqi,1.125rem) var(--mono);
 }
 .legend > span {
   position: absolute; inset-inline-start: calc(79% - 7% * var(--reveal)); transform: translateY(-50%); text-align: start;
   opacity: calc((var(--reveal) - var(--start)) * 2.7);
 }
-.legend > span:nth-child(1) { --start: .36; top: calc(47% - 29.25% * var(--reveal)) }
-.legend > span:nth-child(2) { --start: .48; top: 48% }
-.legend > span:nth-child(3) { --start: .6; top: calc(48% + 31% * var(--reveal)) }
-.legend small { display: block; color: #b2b4bc; font: 400 .88em Geist,sans-serif; margin-block-start: .32em }
+/* Let the line endpoints follow the tilt while keeping the text upright. */
+.legend > span:nth-child(1) { --start: .36; --leader: calc(13cqi - 5.5cqi * var(--x)); top: calc(47% - 29.25% * var(--reveal)) }
+.legend > span:nth-child(2) { --start: .48; --leader: 13cqi; top: 48% }
+.legend > span:nth-child(3) { --start: .6; --leader: calc(11cqi + 5cqi * var(--x)); top: calc(48% + 31% * var(--reveal)) }
+.legend small { display: block; color: #b2b4bc; font: 400 .9em Geist,sans-serif; margin-block-start: .32em }
 .legend > span::before {
   content: ""; position: absolute; inset-inline-end: calc(100% + 1.5cqi); top: 50%;
-  block-size: 1px; inline-size: 11cqi; background: linear-gradient(90deg,#ff913e,#ff913e47);
+  block-size: 1px; inline-size: var(--leader); background: linear-gradient(90deg,#ff913e,#ff913e47);
 }
 .legend > span::after {
-  content: ""; position: absolute; inset-inline-end: calc(100% + 12.5cqi); top: 50%; transform: translateY(-50%);
+  content: ""; position: absolute; inset-inline-end: calc(100% + 1.5cqi + var(--leader)); top: 50%; transform: translateY(-50%);
   background: #ff9e60; border-radius: 50%; inline-size: .36em; aspect-ratio: 1; box-shadow: 0 0 .6rem #ff6a00;
 }
 @media(prefers-reduced-motion: no-preference) {
@@ -155,11 +162,11 @@ main:has(.hero) { overflow: clip }
   .die::after { opacity: calc(var(--reveal) * .6) }
 }
 @container (max-width: 32rem) {
-  .stack-action { inset-inline-end: 6%; inset-block-end: 0; font-size: .7rem }
-  .legend { font-size: clamp(.67rem,3.1cqi,.84rem) }
+  .stack-action, .tilt-hint { inset-block-end: 0; font-size: .7rem }
+  .legend { font-size: clamp(.72rem,3.45cqi,.94rem) }
 }
 @container (max-width: 21rem) {
-  .stack-action { inset-block-end: -.7rem }
+  .stack-action, .tilt-hint { inset-block-end: -.7rem }
 }
 
 .meta, .meta a, .eyebrow { display: flex; align-items: center; font: 500 .82rem var(--mono) }
