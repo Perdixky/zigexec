@@ -1,56 +1,60 @@
 # zigexec
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文**　 / 　[网站](https://perdixky.github.io/zigexec/zh/) · [文档](https://perdixky.github.io/zigexec/zh/docs/) · [API](https://perdixky.github.io/zigexec/zh/docs/reference/) · [v0.2.0](https://github.com/Perdixky/zigexec/releases/tag/v0.2.0)
 
-面向 Linux 的 Zig sender/receiver 执行库和异步 I/O 库。线程池任务、定时器、文件以及 TCP、UDP 和 Unix 套接字使用同一套组合接口。
+**在 Zig 中组合并发任务和异步 I/O。** zigexec 面向 Linux。你可以用同一套 sender/receiver 接口调度线程池任务、设置超时、读写文件，或处理 TCP、UDP 和 Unix 套接字。
 
-## 快速开始
+## 先运行一个例子
 
-使用仓库已验证的 Zig 0.17.1。
-
-TLS 构建需要 OpenSSL 开发头文件，由 `ziglang/translate-c` 的 Zig 0.17 分支生成绑定。纯明文构建可用 `-Dtls=false`。`zig build test-tls` 还需要 OpenSSL CLI 和 Python 3。
+在 Linux 上使用 **Zig 0.17.1**。这个例子只需要线程池，可以关闭 TLS。
 
 ```sh
-zig build run                     # 运行并行任务示例
-zig build test                    # 运行单元测试
-zig build run-async-echo -- 9000    # 在 127.0.0.1:9000 启动 TCP echo
+git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
+cd zigexec
+zig build --fetch=all
+zig build run -Dtls=false
 ```
 
-Sender 描述待执行的工作，由 `syncWait` 等消费者启动。
+[示例](examples/pipeline.zig)把三个平方运算交给线程池，等结果到齐再相加。输出为
+
+```text
+3² + 4² + 5² = 50
+```
+
+## 执行从哪一行开始？
+
+构造 sender 时只描述工作。下面的 `double` 在 `syncWait` 启动任务后才会运行。
 
 ```zig
 const std = @import("std");
 const ex = @import("zigexec");
 
-const Double = struct {
-    pub fn call(_: @This(), value: i64) i64 {
-        return value * 2;
-    }
-};
+fn double(value: i64) i64 {
+    return value * 2;
+}
 
 pub fn main() !void {
-    const result = (try ex.just(21).then(Double, .{}).syncWait(.{})) orelse return;
-    std.debug.print("{d}\n", .{result[0]}); // 42
+    const work = ex.just(21).then(double, .{});
+    const result = (try work.syncWait(.{})) orelse return;
+    std.debug.print("{d}\n", .{result[0]});
 }
 ```
 
-在其他项目里使用本地 checkout 时，先将 `.zigexec = .{ .path = "../zigexec" }` 加入该项目 `build.zig.zon` 的 `.dependencies`，再在 `build.zig` 中为可执行模块添加导入。
+程序打印 `42`。`try` 传递错误，`orelse` 处理停止，成功时从元组的第一项取值。参见[接入项目](docs/getting_started.zh-CN.md)。
 
-```zig
-const dep = b.dependency("zigexec", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("zigexec", dep.module("zigexec"));
-```
+## 按任务查文档
 
-## 文档
+| 我想做什么 | 从哪里开始 |
+|---|---|
+| 并行计算、等待最快的结果 | [组合 sender](docs/combinators.zh-CN.md) · [定时与限流](docs/coordination.zh-CN.md) |
+| 逐批处理输入，向有界队列移交消息 | [数据流水线](docs/pipelines.zh-CN.md) · [所有权与取消](docs/lifetimes.zh-CN.md) |
+| 启动 TCP 回显服务或读写文件 | [网络](docs/networking.zh-CN.md) · [文件与管道](docs/files.zh-CN.md) |
+| 查询类型、排查内核错误 | [API 索引](docs/reference.zh-CN.md) · [io_uring](docs/io_uring.zh-CN.md) |
 
-[文档目录](docs/README.zh-CN.md)按入门、异步 I/O 实战和接口参考组织。
+**从 0.1 升级**　`ex.sender` 仍可用。新版推荐 `ex.pipeline`，唯一所有权句柄需通过 `sendOwned(&item)` 移交。参见[升级指南](docs/migration.zh-CN.md)和[缓冲池实测](benchmarks/results/2026-12-12-owned-pipeline.md)。
 
-- [快速开始](docs/getting_started.zh-CN.md)说明如何接入 Zig 项目并运行示例。
-- [网络指南](docs/networking.zh-CN.md)提供 TCP echo、套接字和域名解析的用法。
-- [API 索引](docs/reference.zh-CN.md)按命名空间列出入口，并链接到相应指南。
+## 验证环境
 
-`zig build test-all` 运行单元测试、编译诊断和真实 io_uring 集成测试。内核要求见[后端配置](docs/io_uring.zh-CN.md)。
+`zig build test -Dtls=false` 可运行基础测试。默认 TLS 构建需要 OpenSSL 开发头文件。完整的 `zig build test-all` 还要求系统允许 io_uring，并安装 Python 3 和 OpenSSL 命令行工具。
 
-## 许可证
-
-[Mozilla Public License 2.0](LICENSE)
+[全部文档](docs/README.zh-CN.md) · [Mozilla Public License 2.0](LICENSE)

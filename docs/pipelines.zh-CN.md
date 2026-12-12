@@ -11,7 +11,20 @@ const batches = try ex.pipeline(input, first_five, ex.sink.count()).syncWait(.{}
 // 成功值为 .{2}，依次交付一个三项批次和一个两项尾批。
 ```
 
-`ex.pipe.map(Callback, args)` 和 `ex.pipe.filter(Callback, args)` 接受同步回调（函数加捕获参数或回调结构体），回调可返回错误。`ex.pipe.chain(left, right)` 顺序组合两个游标。`chunk(n)` 在内联数组中保存至多 n 个独立值，借用的切片或指针须先转换为独立值再分批。`ex.source.pull(Callback, args)` 与 `ex.sink.push(Callback, args)` 是镜像对称的 `ex.Port` 端点（即 `ex.Port.pull` / `ex.Port.push`），均支持同步（`?T`/`!?T` 或 `void`/`!void`）或异步（`Sender`/`!Sender`）回调，包括带可变状态 `self: *@This()` 的回调结构体。`ex.sink.discard()` 消费输出后返回空成功值。
+## 跟踪这六个输入
+
+| 阶段 | 输出 |
+|---|---|
+| `fromSlice` | 依次提供 1 到 6。 |
+| `take(5)` | 取前五项，剩下的 6 不进入分批阶段。 |
+| `chunk(3)` | 先交付 `[1, 2, 3]`，输入结束后再交付 `[4, 5]`。 |
+| `count()` | 数的是批次，结果为 `2`。 |
+
+`ex.pipe.chain` 按顺序连接变换。`map` 和 `filter` 支持会返回错误的同步回调。`chunk(n)` 内联保存至多 n 个独立值，借用的切片或指针要先转换为独立值。无需结果时可用 `ex.sink.discard()`。
+
+## 实现自定义组件
+
+`ex.source.pull` 与 `ex.sink.push` 分别对应 `ex.Port.pull` 和 `ex.Port.push`。同步回调返回 `?T`、`!?T` 或 `void`、`!void`，异步回调返回 `Sender` 或 `!Sender`。两者都支持带捕获参数的函数和接收 `self: *@This()` 的有状态回调。
 
 | 组件 | 契约 |
 |---|---|
@@ -20,6 +33,8 @@ const batches = try ex.pipeline(input, first_five, ex.sink.count()).syncWait(.{}
 | Sink | `push(output)` 返回空成功值的 sender，并可借用输出直至清理完成。尾项全部交付后调用 `finish()`，其 sender 产生整个管道的成功值。成功值在收尾 sender 清理后仍须有效。若接收到资源 Ticket，应在 sink 内取走资源并返回独立值。 |
 
 `ex.source.fromPull(producer)`（或直接把声明了 `pull()` 的有状态 producer 传给 `ex.sender`）适配已有单次读取操作。`pull()` 返回只含一个可选值的 sender，`null` 表示 EOF。producer 可用 `commitItem()` 在交付前标记该项已消费，用 `retire()` 返回交付后的释放 sender，用 `earlyEnd()` 记录交付中断，并用 `finish()` 在所有终止路径释放读取状态。借用项在读取清理之后仍须有效，直到交付与释放结束。
+
+## 在流水线之间排队
 
 两个管道之间可用 channel 作有界交接。正常 EOF 时，writer 关闭 channel。默认的 `writer()` 接受独立值或可移交的句柄。若调用者能保证底层存储一直有效到下游交付和清理完成，可显式使用 `borrowedWriter()`。带 `pub const channel_owned = true` 的元素类型实现 `take(*T) T` 和 `deinit(*T)`。writer 接受可移交的 `*T`，只有入队成功才取走拥有权。reader 交付同样的句柄，并在交付清理后释放。用 `ex.sync.channel(T, .{ .capacity = capacity })` 配合 `.letValue(...)` 在启动时创建 channel 并将借用的 `ChannelView(T)` 交给下游，在清理时自动排空并销毁 channel；需要提前回收时接 `.retire()`。参见[排队回显示例](../examples/async_echo.zig)。
 

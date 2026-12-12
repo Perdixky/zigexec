@@ -2,21 +2,23 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Repository](../README.md)
 
-## Start here
+Start with [Getting started](getting_started.md) for a working program, or look up a name in the [API reference](reference.md). If you already use zigexec, see [Upgrading to 0.2](migration.md).
 
-- [Getting started](getting_started.md) — build the examples, add zigexec to another Zig project, and run your first sender.
-- [Compose senders](combinators.md) — pass values between stages, recover from errors, join tasks, and choose a scheduler.
+## Follow a value
 
-## Build with asynchronous I/O
+1. [Compose senders](combinators.md) to transform a value, recover from errors and join concurrent tasks.
+2. [Build a pipeline](pipelines.md) that takes five inputs and counts two batches.
+3. [Trace ownership](lifetimes.md) from the first connection to the last cleanup callback.
 
-- [TCP, UDP, and Unix sockets](networking.md) — run a bounded echo service, handle streams and datagrams, and resolve hostnames.
-- [Data pipelines](pipelines.md) — compose sources, synchronous transforms, and asynchronous sinks.
-- [Files, directories, and pipes](files.md) — open a file in a scope, transfer bytes, enumerate a directory, or copy from one fd to another.
-- [Timers, channels, and permits](coordination.md) — race an operation against a deadline, consume periodic ticks, and apply backpressure.
+## Build an application
 
-## Reference and internals
+| Goal | Guide |
+|---|---|
+| Accept connections, select a framing format or reuse buffers | [Networking](networking.md) |
+| Handle short reads, enumerate directories or copy bytes between descriptors | [Files, directories and pipes](files.md) |
+| Race a deadline, limit sessions or put a bound on a queue | [Timers, channels and permits](coordination.md) |
+| Size the rings, move work off the reactor or diagnose setup failures | [io_uring backend](io_uring.md) |
 
-- [Execution and ownership](lifetimes.md) — cancellation, shared senders, scope lifetime, and the custom sender protocol.
-- [io_uring backend](io_uring.md) — queue sizing, reactor scheduling, cancellation, and integration tests.
-- [API index](reference.md) — find a public entry point by namespace, with result and error details.
-- [Benchmarks](../benchmarks/README.md) — measurements and instructions for reproducing them.
+## Check the evidence
+
+Read the [runnable examples](../examples/), inspect the [ownership tests](../tests/ownership.zig) or reproduce the [benchmarks](../benchmarks/README.md). The [queue comparison](../benchmarks/results/2026-12-12-owned-pipeline.md) reports payload size, concurrency, throughput and tail latency for each configuration.

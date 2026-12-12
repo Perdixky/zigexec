@@ -6,7 +6,7 @@
 
 ## 方法名和返回类型
 
-构造 sender 或 source时使用小驼峰方法，在函数返回值或字段里用对应的大驼峰类型。
+构造 sender 或 source 时使用小驼峰方法，在函数返回值或字段里用对应的大驼峰类型。
 
 | 调用 | 返回类型 |
 |---|---|
@@ -52,10 +52,10 @@
 | 命名空间 | 入口 | 指南与源码 |
 |---|---|---|
 | `ex.io` | 裸 fd 操作、`For`、`copy`、`readable`、`writable`、`Worker` | [文件与管道](files.zh-CN.md) · [I/O 导出](../src/io/root.zig) |
-| `ex.net` | `Endpoint`、`Address`、`preconnection`、`framing`、`Received`、`MessageContext` | [网络](networking.zh-CN.md) · [网络导出](../src/net/root.zig) |
+| `ex.net` | `Endpoint`、`Address`、`preconnection`、`framing`、`BufferPool`, `BufferLease`, `Received`、`MessageContext` | [网络](networking.zh-CN.md) · [网络导出](../src/net/root.zig) |
 | `ex.fs` | `File`、`Dir`、`open`、`openDir`、`openFile` | [文件 I/O](files.zh-CN.md) · [文件系统导出](../src/fs/root.zig) |
 | `ex.io.pipe` | `open`、`openInto`、`readable`、`writable`、`copy` | [管道](files.zh-CN.md) · [管道导出](../src/io/pipe.zig) |
-| `ex.sender`, `ex.Port`, `ex.source`, `ex.pipe`, `ex.sink` | `Pipeline`, `Port.pull`/`push`, `fromSlice`, `fromPull`, `map`, `filter`, `chunk`, `take`, `chain`, `discard`, `count` | [流水线](pipelines.zh-CN.md) |
+| `ex.pipeline`, `ex.sender`, `ex.Port`, `ex.source`, `ex.pipe`, `ex.sink` | `Pipeline`, `Port.pull`/`push`, `fromSlice`, `fromPull`, `map`, `filter`, `chunk`, `take`, `chain`, `discard`, `count` | [流水线](pipelines.zh-CN.md) |
 | `ex.time` | `Instant`、`sleepFor`、`sleepUntil`、`withTimeout`、`withDeadline`、`ticks` | [定时器](coordination.zh-CN.md) · [定时器导出](../src/time/root.zig) |
 | `ex.sync` | `Channel(T)`、`ChannelView(T)`、`channel`、`Semaphore` | [队列和许可](coordination.zh-CN.md) · [同步原语导出](../src/sync/root.zig) |
 | `ex.IoUring` | `init`、`getScheduler`、`shutdown`、`deinit`、`ProvidedBufferPool`、`RecvSource` | [后端](io_uring.zh-CN.md) · [Context 实现](../src/backends/io_uring/context.zig) |

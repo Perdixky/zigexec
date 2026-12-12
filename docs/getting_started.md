@@ -2,65 +2,92 @@
 
 **English** · [简体中文](getting_started.zh-CN.md) · [Documentation](README.md)
 
+Run the parallel example, then add zigexec to your own application. This guide uses Linux, Zig 0.17.1 and zigexec 0.2.0.
+
 ## Build this checkout
 
-The examples in this guide were verified on Linux with Zig 0.17.1. Internal blocking synchronization uses Zig’s standard library. File and network examples also require io_uring to be permitted.
-
-TLS builds use OpenSSL development headers and the Zig 0.17 branch of `ziglang/translate-c`. Use `-Dtls=false` for a plaintext-only build. `zig build test-tls` also needs the OpenSSL CLI and Python 3.
+Leave TLS off for the first run. This example uses a thread pool and does not need an io_uring context.
 
 ```sh
 git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
 cd zigexec
-zig build run
+zig build --fetch=all
+zig build run -Dtls=false
 ```
 
-The parallel example prints `3² + 4² + 5² = 50`. Run `zig build test` for the unit tests and `zig build test-all` to include compile-time diagnostics and kernel I/O tests. Use [io_uring setup](io_uring.md) to diagnose kernel or sandbox failures.
+The build script imports `translate_c` during configuration, even with TLS disabled. Fetch all dependencies once per project to avoid a missing module error.
+
+Expect `3² + 4² + 5² = 50`. Open [pipeline.zig](../examples/pipeline.zig) and follow three calls.
+
+1. `startsOn(cpu)` sends each square to the thread pool.
+2. `whenAll` waits for the branches and passes the results to `Sum` in argument order.
+3. `syncWait` starts the entire chain and returns the result after cleanup.
 
 ## Add zigexec to a Zig project
 
-With the app and zigexec checked out side by side, add this entry to the app's `.dependencies` in `build.zig.zon`.
+Place your app and `zigexec` in the same parent directory. Add this entry to `.dependencies` in the app’s `build.zig.zon`.
 
 ```zig
 .zigexec = .{ .path = "../zigexec" },
 ```
 
-In the app's `build.zig`, pass the same target and optimization mode you use for the executable.
+In the app’s `build.zig`, import the module after creating `exe`. Reuse the executable’s target and optimization mode.
 
 ```zig
-const dep = b.dependency("zigexec", .{ .target = target, .optimize = optimize });
+const dep = b.dependency("zigexec", .{
+    .target = target,
+    .optimize = optimize,
+    .tls = false,
+});
 exe.root_module.addImport("zigexec", dep.module("zigexec"));
 ```
 
+For TLS, remove `.tls = false` and install OpenSSL development headers. The build uses `ziglang/translate-c` to generate bindings.
+
 ## Run a sender
 
-Use the following as the app's entry point. It prints `42`.
+Use this program as the application entry point. Run `zig build --fetch=all` once in the app directory, then `zig build run` and expect `42`.
 
 ```zig
 const std = @import("std");
 const ex = @import("zigexec");
 
-const Double = struct {
-    pub fn call(_: @This(), value: i64) i64 {
-        return value * 2;
-    }
-};
+fn double(value: i64) i64 {
+    return value * 2;
+}
 
 pub fn main() !void {
-    const result = (try ex.just(21).then(Double, .{}).syncWait(.{})) orelse return;
-    std.debug.print("{d}\n", .{result[0]}); // 42
+    const work = ex.just(21).then(double, .{});
+    const result = (try work.syncWait(.{})) orelse return;
+    std.debug.print("{d}\n", .{result[0]});
 }
 ```
 
-`just(21)` supplies an `i64`. `then(Double, .{})` consumes it and stores the result for the next stage. `syncWait` starts the pipeline and waits through cleanup. `try` handles the error channel and `orelse` handles stopped. On success, the tuple's first field contains the result.
+`just(21)` supplies an `i64` and `then` passes it to `double`. Only a successful operation reaches the print statement.
+
+| Completion | What the program does |
+|---|---|
+| Value | `result[0]` reads the first field of the success tuple. |
+| Error | `try` propagates the error to the caller. |
+| Stopped | `syncWait` returns `null` and `orelse return` exits early. |
 
 ## Run the I/O examples
 
-| Command | What you can observe |
+Return to the zigexec checkout and check that the system allows [io_uring](io_uring.md).
+
+| Command | What to expect |
 |---|---|
-| `zig build run-io` | Write to an anonymous file and read back exactly the number of bytes written. |
-| `zig build run-async-echo -- 9000` | Echo TCP bytes over loopback using scoped connections. |
-| `zig build run-async-echo -- 9000 --multishot` | Run the same service with provided receive buffers. |
+| `zig build run-io -Dtls=false` | `read 14 bytes: hello io_uring` |
+| `zig build run-async-echo -Dtls=false -- 9000` | Echo bytes on `127.0.0.1:9000`. |
+| `zig build run-async-echo -Dtls=false -- 9000 --pooled` | Queue messages in reusable buffers. |
+| `zig build run-async-echo -Dtls=false -- 9000 --multishot` | Receive with io_uring provided buffers. |
 
-To use the echo server from another terminal, run `nc 127.0.0.1 9000` and type a line. Press Ctrl+C in the server terminal to exit the example. For cooperative shutdown inside an application, see [service cancellation](networking.md#configure-and-serve).
+Run one echo mode at a time. In another terminal, run `nc 127.0.0.1 9000`, type a line and check the reply. Press Ctrl+C in the server terminal to exit.
 
-Next, [compose senders](combinators.md) or follow the [networking guide](networking.md).
+## Choose a test suite
+
+- `zig build test -Dtls=false` runs the unit tests.
+- `zig build test-all` includes compile-time diagnostics, kernel I/O and TLS tests. Install Python 3, the OpenSSL CLI and development headers.
+- `zig build test-echo test-echo-multishot` checks loopback services and buffer exhaustion.
+
+Continue with [sender composition](combinators.md) or [build a TCP service](networking.md).

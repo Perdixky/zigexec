@@ -115,4 +115,4 @@ return conn.messages(.{}).transformEach(respond).ignoreAllValues();
 
 ## 仓库落点
 
-公开入口和导出集中于 [net/root.zig](../src/net/root.zig)；从 [resolve.zig](../src/net/resolve.zig) 迁入解析和候选尝试，从 [serve.zig](../src/net/serve.zig) 迁入接纳与排空策略。[recv_sequence.zig](../src/backends/io_uring/recv_sequence.zig) 管理 ring 借用和退休，[resource.zig](../src/io/resource.zig) 提供通用资源管理。基准复用 [run.py](../benchmarks/run.py)，真实网络验证进入 [async_io_uring.zig](../tests/async_io_uring.zig) 和 [tcp_echo.py](../tests/tcp_echo.py)。
+公开入口和导出集中于 [net/root.zig](../src/net/root.zig)；从 [resolve.zig](https://github.com/Perdixky/zigexec/blob/bb287f8/src/net/resolve.zig) 迁入解析和候选尝试，从 [serve.zig](https://github.com/Perdixky/zigexec/blob/bb287f8/src/net/serve.zig) 迁入接纳与排空策略。[recv_sequence.zig](https://github.com/Perdixky/zigexec/blob/bb287f8/src/backends/io_uring/recv_sequence.zig) 管理 ring 借用和退休，[resource.zig](../src/io/resource.zig) 提供通用资源管理。基准复用 [run.py](../benchmarks/run.py)，真实网络验证进入 [async_io_uring.zig](../tests/async_io_uring.zig) 和 [tcp_echo.py](../tests/tcp_echo.py)。

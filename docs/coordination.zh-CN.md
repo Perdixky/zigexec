@@ -2,6 +2,8 @@
 
 [English](coordination.md) · **简体中文** · [文档目录](README.zh-CN.md)
 
+想限制等待时间，用截止时间。想限制排队数量，用通道。想限制同时占用资源的任务数，用信号量。
+
 ## 截止时间
 
 用 `.withTimeout(ctx, ns)`（或 `time.withTimeout`）为 sender 设置相对超时。示例从已打开的流中读取消息到 16 字节缓冲区，从启动起最多等待两秒。

@@ -2,6 +2,14 @@
 
 **English** · [简体中文](networking.zh-CN.md) · [Documentation](README.md)
 
+Try the [byte-stream echo server](../examples/async_echo.zig) on a Linux host with io_uring. In another terminal, run `nc 127.0.0.1 9000` and type a line.
+
+```sh
+zig build run-async-echo -Dtls=false -- 9000
+```
+
+The walkthrough below uses length-prefixed messages. A client for that version needs to send a four-byte big-endian length before each payload.
+
 ## Configure and serve
 
 A preconnection stores the endpoints, transport, security policy, and message format by value. Creating it performs no I/O. `Endpoint` can carry a hostname and numeric port, a concrete `Address`, or a Unix name. Use `Endpoint.host`, `ip4`, `ip6`, `unixPath`, or `unixAbstract` to build it. Resolve with `pc.resolve(ctx, .{ .worker = &worker })` when you need to inspect candidates before dialing. Take the candidate list in a continuation and call `deinit` on the owned list.
@@ -82,9 +90,23 @@ fn run(ctx: *ex.IoUring, env: ex.Env) !void {
 }
 ```
 
-Set the port to `0` to let the OS choose one and read it from `listener.localEndpoint()` in a `.then(...)` stage. `pc.listen(ctx, opts)`, `pc.initiate(ctx, opts)`, and `listener.accept()` are resource-owning senders: they deliver a borrowed view on the value channel and asynchronously close the resource during operation cleanup. For concurrent servers, use `listener.acceptPending()` to accept a TCP connection and hand off a one-shot `PendingTicket`: call `ticket.take()` in `then` and immediately `ex.spawn(pending.open()...)` so TLS handshakes and session I/O run inside spawned tasks without stalling the accept loop. Close admission with `sessions.close()`, request stop on failure or cancellation with `sessions.requestStop()`, and wait for all spawned sessions with `sessions.join()`. To bound concurrency, acquire a scoped permit with `permits.acquirePermit()` before `acceptPending()`, transfer it with `permit_ticket.take()` in `then`, and wrap the spawned session in `permit.hold().letValue(pending.open(), .{}).letValue(...)` so the socket closes before the permit is released automatically on cleanup. Use `listenInto`, `initiateInto`, `acceptInto`, and `pending.openInto` when explicitly managing external owners.
+### Manage sessions
 
-Run the byte-stream [echo example](../examples/async_echo.zig) with `zig build run-async-echo -- 9000`. `--provided-single` and `--multishot` use provided buffers with the same echo code. Pass `--queued` for independent read and write branches with a 64-item queue per session. Use `--pooled` to queue messages with reusable storage. Set the queue capacity with `--queue-capacity N`.
+Set the port to `0` and read `listener.localEndpoint()` in a `.then(...)` stage to discover the assigned address. The senders from `pc.listen`, `pc.initiate` and `listener.accept` lend views and close the resource asynchronously during cleanup. Use `listenInto`, `initiateInto`, `acceptInto` or `pending.openInto` for external owners.
+
+1. **Accept.** Use `listener.acceptPending()` for a one-shot ticket. Call `ticket.take()` in `then` and spawn `pending.open()` so a slow handshake stays off the accept loop.
+2. **Limit concurrency.** If needed, call `permits.acquirePermit()` before accepting. Transfer with `permit_ticket.take()` and wrap the session in `permit.hold().letValue(pending.open(), .{}).letValue(...)` so the socket closes before the permit returns.
+3. **Shut down.** Close admission with `sessions.close()`. On failure or cancellation, call `sessions.requestStop()`. Wait for every session with `sessions.join()`.
+
+## Choose a buffer strategy
+
+| Echo flag | Behavior per session |
+|---|---|
+| Default | Borrow a message and finish sending it before reading the next. |
+| `--queued` | Run independent reads and writes with per-message allocation and a default queue of 64. |
+| `--pooled` | Use the same queue with reusable message storage. |
+| `--queue-capacity N` | Set the item limit in either queued mode. |
+| `--provided-single` or `--multishot` | Use io_uring provided buffers on receive. |
 
 `view.messagesOwned(.{})` allocates per message. `view.messagesOwnedWithPool(.{}, &pool)` copies the payload into reusable storage from an `ex.net.BufferPool`. Keep the pool and allocator alive until queues drain and all leases return. Power-of-two size classes span 64 B through 64 KiB. Larger messages go directly to the allocator. `max_per_class` limits idle blocks per class and `max_cached_bytes` caps their combined capacity. Active leases and allocator overhead are outside the budget.
 
@@ -107,7 +129,6 @@ Each owner stays at one address until its close sender finishes. Close cancels a
 | `framing.datagram` | One native datagram per message, including empty packets. A truncated packet carries `context.truncated` and is consumed. |
 
 `view.send(payload, message_context)` completes after the whole message is submitted to the local transport. `view.receive(&buffer, .{})` copies into `buffer` and yields a `Received` union (`.message`, `.fragment`, or `.eof`) on the value channel. With length-prefixed framing, `MessageBufferTooSmall` keeps the frame pending so you can retry with a larger buffer. `view.messages(.{})` borrows a message until its processing sender and cleanup complete. One receive or message source and one write can be active on the same connection. A second operation in either direction reports `ResourceBusy`.
-
 
 `messages(.{})` returns a source and `messageSink()` accepts outgoing stream payloads. For datagrams, the sink accepts a complete `Message` with its peer metadata. Use `ex.pipe.identity()` to connect a datagram listener's messages directly to its sink. Serial delivery waits for send cleanup before handing out another message. After early success with `ex.pipe.take(n)`, the same connection can read any pending suffix.
 

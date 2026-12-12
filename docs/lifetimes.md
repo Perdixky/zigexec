@@ -2,6 +2,8 @@
 
 **English** · [简体中文](lifetimes.zh-CN.md) · [Documentation](README.md)
 
+Keep three lifetimes separate. A sender describes **what to run**, a connected operation owns **execution state**, and a successful receiver may own **the result**. A request to stop does not end any of these lifetimes by itself.
+
 ## Environment and cancellation
 
 Use `syncWait(.{})` for work with no extra environment requirements. Pass `.{ .allocator = allocator }` for tasks that allocate through their environment. `readEnv()` and `readAllocator()` expose the environment to a pipeline. APIs such as `IoUring.init` and `split` take their own allocator, whose lifetime extends through release of those resources.

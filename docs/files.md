@@ -2,6 +2,8 @@
 
 **English** · [简体中文](files.zh-CN.md) · [Documentation](README.md)
 
+Use a scoped file view when a single chain can finish the entire transfer. Use an owner when the descriptor needs to outlive that chain.
+
 ## Write a file in a scope
 
 This program creates or truncates `notes.txt` in the current directory and writes `hello` followed by a newline. The callback borrows the file and the scope closes it after the write.

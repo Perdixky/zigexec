@@ -1,0 +1,26 @@
+# zigexec website
+
+[English site](https://perdixky.github.io/zigexec/) · [中文网站](https://perdixky.github.io/zigexec/zh/)
+
+## Preview
+
+Use Python 3.11+ and Pandoc 3.11. From the repository root, run
+
+```sh
+python3 website/build.py
+python3 -m http.server 8000 --bind 127.0.0.1 --directory website/dist
+```
+
+Visit [localhost](http://127.0.0.1:8000/). Rebuild after edits. The generator checks links, section anchors and repository file paths before deployment.
+
+## Update a chapter
+
+Edit the matching Markdown files in [docs](../docs). Keep a title, a blank line, the language links and another blank line above the chapter. Add new bilingual chapters to `GROUPS` in [build.py](build.py). English routes start at `/` and Chinese routes at `/zh/` relative to the project site.
+
+The generator takes release and compiler versions from `build.zig.zon` and `.zigversion`. Source links target the matching release tag. Update the versioned clone commands and migration notes when releasing. Keep the code excerpts in sync with the examples.
+
+## Publish
+
+[GitHub Actions](../.github/workflows/pages.yml) builds the site from changes on `main` and publishes the static artifact to Pages. The workflow can also be run manually. Keep `dist/` out of Git.
+
+The Latin font subsets come from Fontsource. The [Geist](assets/geist-LICENSE.txt) and [Geist Mono](assets/geist-mono-LICENSE.txt) licenses travel with the font files.

@@ -1,56 +1,60 @@
 # zigexec
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md)　 / 　[Website](https://perdixky.github.io/zigexec/) · [Docs](https://perdixky.github.io/zigexec/docs/) · [API](https://perdixky.github.io/zigexec/docs/reference/) · [v0.2.0](https://github.com/Perdixky/zigexec/releases/tag/v0.2.0)
 
-Composable sender/receiver execution and async I/O for Zig on Linux. Use the same pipeline API for thread-pool work, timers, files, and TCP, UDP, or Unix sockets.
+**Compose concurrent tasks and asynchronous I/O in Zig.** On Linux, the same sender/receiver API schedules work on a thread pool, sets deadlines, reads files and handles TCP, UDP and Unix sockets.
 
-## Quick start
+## Run the example
 
-Use Zig 0.17.1, the version verified by this repository.
-
-TLS builds use OpenSSL development headers and the Zig 0.17 branch of `ziglang/translate-c`. Use `-Dtls=false` for a plaintext-only build. `zig build test-tls` also needs the OpenSSL CLI and Python 3.
+Use **Zig 0.17.1** on Linux. The first example uses only a thread pool, so you can leave TLS off.
 
 ```sh
-zig build run                     # Run the parallel pipeline example
-zig build test                    # Run unit tests
-zig build run-async-echo -- 9000    # Listen on 127.0.0.1:9000
+git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
+cd zigexec
+zig build --fetch=all
+zig build run -Dtls=false
 ```
 
-A sender describes work. It starts when a consumer such as `syncWait` runs it.
+The [example](examples/pipeline.zig) schedules three squares on a thread pool, waits for all three results and adds them up. It prints
+
+```text
+3² + 4² + 5² = 50
+```
+
+## When does the work start?
+
+A sender describes work. In this small program, `double` runs only after `syncWait` starts the operation.
 
 ```zig
 const std = @import("std");
 const ex = @import("zigexec");
 
-const Double = struct {
-    pub fn call(_: @This(), value: i64) i64 {
-        return value * 2;
-    }
-};
+fn double(value: i64) i64 {
+    return value * 2;
+}
 
 pub fn main() !void {
-    const result = (try ex.just(21).then(Double, .{}).syncWait(.{})) orelse return;
-    std.debug.print("{d}\n", .{result[0]}); // 42
+    const work = ex.just(21).then(double, .{});
+    const result = (try work.syncWait(.{})) orelse return;
+    std.debug.print("{d}\n", .{result[0]});
 }
 ```
 
-To use a local checkout from another project, add `.zigexec = .{ .path = "../zigexec" }` to its `.dependencies` in `build.zig.zon`. Then add the module to your executable in `build.zig`.
+The program prints `42`. `try` propagates errors, `orelse` handles a stop and the first tuple field holds the value. See [project setup](docs/getting_started.md).
 
-```zig
-const dep = b.dependency("zigexec", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("zigexec", dep.module("zigexec"));
-```
+## Find a guide
 
-## Documentation
+| Task | Start here |
+|---|---|
+| Run work in parallel or race a deadline | [Composition](docs/combinators.md) · [Timers and concurrency limits](docs/coordination.md) |
+| Batch inputs or move messages through a bounded queue | [Data pipelines](docs/pipelines.md) · [Ownership and cancellation](docs/lifetimes.md) |
+| Serve TCP connections or read a file | [Networking](docs/networking.md) · [Files and pipes](docs/files.md) |
+| Look up a type or diagnose kernel errors | [API index](docs/reference.md) · [io_uring](docs/io_uring.md) |
 
-Browse the [documentation index](docs/README.md) for tutorials and reference pages.
+**Upgrading from 0.1?** `ex.sender` still works. New code can use `ex.pipeline` and must move unique handles through `sendOwned(&item)`. See the [migration guide](docs/migration.md) and [buffer pool measurements](benchmarks/results/2026-12-12-owned-pipeline.md).
 
-- [Getting started](docs/getting_started.md) covers integration into a Zig build and running the examples.
-- [Networking](docs/networking.md) walks through a TCP echo service, sockets, and DNS.
-- [API index](docs/reference.md) lists entry points by namespace and links to their guides.
+## Verify your setup
 
-`zig build test-all` runs unit tests, compile-time diagnostics, and real io_uring integration tests. See [backend setup](docs/io_uring.md) for the kernel requirements.
+Run `zig build test -Dtls=false` for unit tests. The default TLS build needs OpenSSL development headers. The full `zig build test-all` suite also requires access to io_uring, Python 3 and the OpenSSL CLI.
 
-## License
-
-[Mozilla Public License 2.0](LICENSE)
+[All documentation](docs/README.md) · [Mozilla Public License 2.0](LICENSE)

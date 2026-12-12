@@ -2,6 +2,14 @@
 
 [English](networking.md) · **简体中文** · [文档首页](README.zh-CN.md)
 
+在允许 io_uring 的 Linux 主机上启动[字节流回显服务](../examples/async_echo.zig)。在另一终端执行 `nc 127.0.0.1 9000`，输入一行文字即可看到回显。
+
+```sh
+zig build run-async-echo -Dtls=false -- 9000
+```
+
+下方的代码示范改用带长度前缀的消息。对应客户端需要在每段负载前发送四字节大端长度。
+
 ## 配置并启动服务
 
 `preconnection` 按值保存端点、传输、安全策略和分帧配置，构造时没有 I/O。用 `Endpoint.host`、`ip4`、`ip6`、`unixPath` 或 `unixAbstract` 描述端点。`Address` 表示解析结果或内核返回的具体地址。需要在连接前查看候选地址时，调用 `pc.resolve(ctx, .{ .worker = &worker })`，在 continuation 中取走候选列表，用完后调用 `deinit()`。
@@ -82,9 +90,23 @@ fn run(ctx: *ex.IoUring, env: ex.Env) !void {
 }
 ```
 
-监听端口可以设为 `0`，在 `.then(...)` 里用 `listener.localEndpoint()` 查询实际地址。`pc.listen(ctx, opts)`、`pc.initiate(ctx, opts)` 和 `listener.accept()` 都是持有内部资源的普通 sender：成功时通过值通道产出借用视图，在所属 operation 清理时自动异步关闭。并发服务端使用 `listener.acceptPending()` 接纳 TCP 连接并交付一次性 `PendingTicket`：在 `then` 里 `ticket.take()` 取走 `Pending` 后立即 `ex.spawn(pending.open()...)`，由子任务完成 TLS 握手与会话收发，避免慢握手阻塞接纳循环；在退出或取消时用 `sessions.close()`、`sessions.requestStop()` 和 `sessions.join()` 停止接纳并等待所有会话退出。需要并发上限时，在 `acceptPending()` 前用 `permits.acquirePermit()` 获取许可票据，在 `then` 里通过 `permit_ticket.take()` 移交并用 `permit.hold().letValue(pending.open(), .{}).letValue(...)` 包住子任务，清理时会自动先关闭连接再归还许可。需要外部长期托管 owner 时，可使用 `listenInto`、`initiateInto`、`acceptInto` 和 `pending.openInto`。
+### 管理会话
 
-运行 `zig build run-async-echo -- 9000` 可启动[字节回显示例](../examples/async_echo.zig)。`--provided-single` 和 `--multishot` 让同一个服务使用内核提供的缓冲区。加上 `--queued` 可为每个会话启动独立的读写分支，默认可以排队 64 条消息。`--pooled` 开启排队并复用消息缓冲区。`--queue-capacity N` 设置队列容量。
+端口设为 `0` 时，系统会自动分配端口。可以在 `.then(...)` 中用 `listener.localEndpoint()` 读取地址。`pc.listen`、`pc.initiate` 和 `listener.accept` 持有底层资源，向下游借出视图，在清理时异步关闭。需长期持有资源时使用 `listenInto`、`initiateInto`、`acceptInto` 或 `pending.openInto`。
+
+1. **接纳**　用 `listener.acceptPending()` 取得一次性票据。在 `then` 中调用 `ticket.take()`，用 `ex.spawn(pending.open()...)` 把 TLS 握手与会话收发交给子任务。
+2. **限流**　如需并发上限，在接纳前用 `permits.acquirePermit()` 取得许可。通过 `permit_ticket.take()` 移交许可，用 `permit.hold().letValue(pending.open(), .{}).letValue(...)` 保证先关闭连接再释放许可。
+3. **退出**　调用 `sessions.close()` 停止接纳。失败或取消时再调用 `sessions.requestStop()`。最后用 `sessions.join()` 等待会话全部退出。
+
+## 选择缓冲区策略
+
+| 回显示例参数 | 每个会话如何处理数据 |
+|---|---|
+| 默认 | 借用一条消息，发完再读下一条。 |
+| `--queued` | 读写分开，每条消息单独分配，默认队列容量为 64。 |
+| `--pooled` | 同样排队，但复用消息存储。 |
+| `--queue-capacity N` | 设置排队模式下的消息数量上限。 |
+| `--provided-single` 或 `--multishot` | 使用 io_uring 提供的接收缓冲区。 |
 
 `view.messagesOwned(.{})` 为每条消息分配独立存储。`view.messagesOwnedWithPool(.{}, &pool)` 通过 `ex.net.BufferPool` 复用存储，仍会复制负载。缓冲池和分配器应保持有效，直到所有队列排空且所有借出的缓冲区都已归还。缓存按 64 B 至 64 KiB 的二次幂分档，超大消息直接向分配器申请。`max_per_class` 限制每档空闲块数量，`max_cached_bytes` 限制所有空闲块的容量之和。使用中的内存和分配器额外开销另计。
 
@@ -107,7 +129,6 @@ owner 必须保持地址稳定，直到 `close()` 完成。关闭会取消并排
 | `framing.datagram` | 每次交付一个原生数据报，包括空报文。被截断的报文携带 `context.truncated`，同时从接收队列消费。 |
 
 `view.send(payload, message_context)` 在整条消息提交给本地传输栈后成功。`view.receive(&buffer, .{})` 把数据复制到调用方提供的 `buffer`，并在值通道返回 `Received` 联合体（`.message`、`.fragment` 或 `.eof`）。长度前缀帧遇到 `MessageBufferTooSmall` 时可换大缓冲重试。`view.messages(.{})` 借出消息，等处理 sender 完成并清理后归还。当一个方向已有操作时，同方向操作返回 `ResourceBusy`，读写可以同时推进。
-
 
 `messages(.{})` 返回 source，`messageSink()` 接收流的待编码 payload。数据报 sink 接收带 peer 的完整 `Message`，可直接用 `ex.pipe.identity()` 接到 listener 的 `messages(.{})`。串行管道会等发送操作清理后再交付下一条。用 `ex.pipe.take(n)` 提前成功结束时，已收到的后缀仍可由同一连接续读。
 

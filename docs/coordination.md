@@ -2,6 +2,8 @@
 
 **English** · [简体中文](coordination.zh-CN.md) · [Documentation](README.md)
 
+A deadline bounds waiting time, a channel bounds queued values and a semaphore bounds concurrent users. Choose the limit that matches the resource under pressure.
+
 ## Deadlines
 
 Apply a relative timeout to a sender with `.withTimeout(ctx, ns)` (or `time.withTimeout`). For example, receive a message into a 16-byte buffer and allow up to two seconds from start.

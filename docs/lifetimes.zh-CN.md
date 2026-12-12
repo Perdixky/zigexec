@@ -2,6 +2,8 @@
 
 [English](lifetimes.md) · **简体中文** · [文档目录](README.zh-CN.md)
 
+先分清三种生命周期。**Sender** 描述工作，**operation** 保存连接后的执行状态，**receiver** 在成功时可能接管结果。发出停止请求后，仍要等待清理完成。
+
 ## 环境与取消
 
 无需额外环境的任务可用 `syncWait(.{})`。依赖执行环境进行分配时，传入 `.{ .allocator = allocator }`。流水线可用 `readEnv()` 或 `readAllocator()` 查询环境。 `IoUring.init`、`split` 等入口接收各自的分配器，分配器须存活到相关资源释放。

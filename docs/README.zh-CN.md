@@ -2,22 +2,27 @@
 
 [English](README.md) · **简体中文** · [仓库首页](../README.zh-CN.md)
 
-## 入门
+第一次使用可以从[快速开始](getting_started.zh-CN.md)运行一个完整程序。查函数和返回类型请看 [API 索引](reference.zh-CN.md)。已有项目请看[升级到 0.2](migration.zh-CN.md)。
 
-- [快速开始](getting_started.zh-CN.md) — 构建示例、接入已有 Zig 项目、运行第一个 sender。
-- [组合 sender](combinators.zh-CN.md) — 传值、恢复错误、等待并发任务和选择调度器。
+## 跟踪一个值
 
-## 异步 I/O 实战
+1. [组合 sender](combinators.zh-CN.md)，学习传值、错误恢复和并发汇合。
+2. [搭建数据流水线](pipelines.zh-CN.md)，观察五项输入怎样组成两个批次。
+3. [跟踪所有权](lifetimes.zh-CN.md)，从连接开始，到最后一次清理回调结束。
 
-- [TCP、UDP 和 Unix 套接字](networking.zh-CN.md) — 编写有并发上限的 echo 服务，处理流和报文，解析域名。
-- [数据流水线](pipelines.zh-CN.md) — 组合数据源、同步变换与异步写入。
-- [文件、目录和管道](files.zh-CN.md) — 在作用域里打开文件、传输数据、枚举目录和复制 fd 数据。
-- [定时器、队列和许可](coordination.zh-CN.md) — 给任务设置截止时间、消费周期 tick 和控制背压。
+## 按场景选指南
 
-## 接口与实现
+| 要做的事 | 指南 |
+|---|---|
+| 接受连接、选择帧格式、复用缓冲区 | [网络](networking.zh-CN.md) |
+| 处理短读、枚举目录、在描述符之间复制字节 | [文件、目录与管道](files.zh-CN.md) |
+| 设置超时、限制会话数、给队列设置容量 | [定时器、队列与许可](coordination.zh-CN.md) |
+| 调整队列大小、转移耗时任务、排查初始化失败 | [io_uring 后端](io_uring.zh-CN.md) |
 
-- [执行与所有权](lifetimes.zh-CN.md) — 取消、共享 sender、任务作用域和自定义 sender 协议。
-- [io_uring 后端](io_uring.zh-CN.md) — 队列大小、reactor 调度、取消语义和集成测试。
-- [API 索引](reference.zh-CN.md) — 按命名空间查询入口、结果和常见错误。
-- [用普通 sender 承载数据管道](sender-pipeline-proposal.zh-CN.md) — 设计记录与验收条件，包含可续读 echo 与有界队列。
-- [性能基准](../benchmarks/README.md) — 测量报告和复现方法。
+## 验证行为
+
+可以直接读[示例](../examples/)和[所有权测试](../tests/ownership.zig)，也可以按[基准说明](../benchmarks/README.md)复现实测结果。[队列对比](../benchmarks/results/2026-12-12-owned-pipeline.md)列出了每种配置下的载荷、连接数、吞吐量和尾延迟。
+
+## 设计记录
+
+[网络接口设计](network-api-plan.zh-CN.md)和[数据流水线提案](sender-pipeline-proposal.zh-CN.md)保留了设计过程。当前接口以 [API 索引](reference.zh-CN.md)为准。

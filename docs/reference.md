@@ -52,10 +52,10 @@ Here `Stream`, `Listener`, `File` and `Socket` are view types specialized for a 
 | Namespace | Entry points | Guide and source |
 |---|---|---|
 | `ex.io` | Raw fd operations, `For`, `copy`, `readable`, `writable`, `Worker` | [Files and pipes](files.md) · [I/O exports](../src/io/root.zig) |
-| `ex.net` | `Endpoint`, `Address`, `preconnection`, `framing`, `Received`, `MessageContext` | [Networking](networking.md) · [Network exports](../src/net/root.zig) |
+| `ex.net` | `Endpoint`, `Address`, `preconnection`, `framing`, `BufferPool`, `BufferLease`, `Received`, `MessageContext` | [Networking](networking.md) · [Network exports](../src/net/root.zig) |
 | `ex.fs` | `File`, `Dir`, `open`, `openDir`, `openFile` | [File I/O](files.md) · [Filesystem exports](../src/fs/root.zig) |
 | `ex.io.pipe` | `open`, `openInto`, `readable`, `writable`, `copy` | [Pipes](files.md#copy-and-poll) · [Pipe exports](../src/io/pipe.zig) |
-| `ex.sender`, `ex.Port`, `ex.source`, `ex.pipe`, `ex.sink` | `Pipeline`, `Port.pull`/`push`, `fromSlice`, `fromPull`, `map`, `filter`, `chunk`, `take`, `chain`, `discard`, `count` | [Pipelines](pipelines.md) |
+| `ex.pipeline`, `ex.sender`, `ex.Port`, `ex.source`, `ex.pipe`, `ex.sink` | `Pipeline`, `Port.pull`/`push`, `fromSlice`, `fromPull`, `map`, `filter`, `chunk`, `take`, `chain`, `discard`, `count` | [Pipelines](pipelines.md) |
 | `ex.time` | `Instant`, `sleepFor`, `sleepUntil`, `withTimeout`, `withDeadline`, `ticks` | [Timers](coordination.md#deadlines) · [Time exports](../src/time/root.zig) |
 | `ex.sync` | `Channel(T)`, `ChannelView(T)`, `channel`, `Semaphore` | [Bounded queues and permits](coordination.md#bound-a-queue-or-a-shared-resource) · [Sync exports](../src/sync/root.zig) |
 | `ex.IoUring` | `init`, `getScheduler`, `shutdown`, `deinit`, `ProvidedBufferPool`, `RecvSource` | [Backend](io_uring.md) · [Context](../src/backends/io_uring/context.zig) |
