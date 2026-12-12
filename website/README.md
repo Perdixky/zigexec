@@ -24,3 +24,14 @@ The generator takes release and compiler versions from `build.zig.zon` and `.zig
 [GitHub Actions](../.github/workflows/pages.yml) builds the site from changes on `main` and publishes the static artifact to Pages. The workflow can also be run manually. Keep `dist/` out of Git.
 
 The Latin font subsets come from Fontsource. The [Geist](assets/geist-LICENSE.txt) and [Geist Mono](assets/geist-mono-LICENSE.txt) licenses travel with the font files.
+
+## Rebuild the illustration
+
+The website uses three transparent WebP layers rendered in Blender 5.3. The images are checked in, so a normal site build only needs Python and Pandoc. To change the geometry, materials or lighting, edit [render_stack.py](render_stack.py) and run
+
+```sh
+blender -b --factory-startup --python-exit-code 1 --python website/render_stack.py -- website/assets
+python3 website/build.py
+```
+
+Keep the shared camera angle and aspect ratio across the three layers. Test the pointer response, the keyboard toggle, touch scrolling and reduced motion on both homepages.

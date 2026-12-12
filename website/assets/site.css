@@ -56,9 +56,102 @@ header { border-block-end: 1px solid var(--line); background: var(--bg); positio
 /* The artwork can run past the column edge, while the text follows the grid. */
 main:has(.hero) { overflow: clip }
 .hero { position: relative; isolation: isolate; overflow: clip; display: grid; align-items: center; min-block-size: clamp(33rem, 43.5vw, 38rem) }
-.intro { z-index: 1; padding-block: 4.7rem 5rem }
+.intro { inline-size: fit-content; z-index: 1; padding-block: 4.7rem 5rem }
 .intro > * { inline-size: fit-content }
-.stack { position: absolute; inline-size: min(59%, 52rem); block-size: auto; inset-inline-end: -1%; top: 50%; transform: translateY(-50%); z-index: -1; user-select: none }
+/* The three transparent renders share an orthographic camera and scale. */
+.stack {
+  position: absolute; inset-inline-end: 2%; top: 50%; transform: translateY(-50%);
+  inline-size: min(50%, 44rem); aspect-ratio: 5 / 4; container-type: inline-size;
+  user-select: none; isolation: isolate; --x: 0; --y: 0;
+}
+.stack::before, .stack::after {
+  content: ""; position: absolute; inset: -4%; z-index: -1; pointer-events: none;
+}
+.stack::before {
+  background: radial-gradient(ellipse, #ff721624, transparent 63%),
+              radial-gradient(ellipse at 60% 36%, #9da6b411, transparent 47%);
+}
+.stack::after {
+  background: url(stack.svg?v=2) center / contain no-repeat;
+  mask-image: radial-gradient(ellipse, #000 53%, transparent 75%);
+  transition: opacity .28s;
+}
+.stack:has([aria-expanded=true])::after { opacity: .32 }
+.stack button { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; border-radius: 12%; touch-action: manipulation }
+.stack button:focus-visible { outline-offset: -8px }
+.stack button:disabled { cursor: default }
+.stack button:disabled .stack-action { display: none }
+.stack-action {
+  display: flex; position: absolute; align-items: center; gap: .68em;
+  inset-inline-end: 6%; inset-block-end: 6%; color: #a2a3aa; font: 450 .77rem var(--mono);
+}
+.stack-action::before {
+  content: "+"; display: grid; place-content: center; border: 1px solid #53545a;
+  border-radius: 50%; background: #18191d; color: #dadade; font: 400 1rem/1 var(--mono);
+  inline-size: 1.4rem; aspect-ratio: 1;
+}
+.stack button:is(:hover,:focus-visible) .stack-action { color: var(--fg) }
+.stack button:is(:hover,:focus-visible) .stack-action::before { border-color: var(--accent); color: var(--accent) }
+.stack [aria-expanded=false] .stack-action span + span,
+.stack [aria-expanded=true] .stack-action span:first-child { display: none }
+.stack [aria-expanded=true] .stack-action::before { content: "−" }
+
+.assembly {
+  position: absolute; inset: 0; transform-style: preserve-3d;
+  --spread: 12.8cqi; --depth: 7cqi;
+}
+.plate {
+  position: absolute; inset: 0; margin: auto; display: block; inline-size: 69%; aspect-ratio: 1040 / 676;
+  transform: translate3d(0,calc(var(--layer) * var(--spread)),calc(-1 * var(--layer) * var(--depth)));
+}
+.plate img { display: block; inline-size: 100%; block-size: auto }
+.sender { --layer: -1; z-index: 3 }
+.operation { --layer: 0; z-index: 2; filter: hue-rotate(8deg) saturate(1.18) drop-shadow(0 1cqi 1.9cqi #ff550030) }
+.receiver { --layer: 1; z-index: 1; filter: drop-shadow(0 2.5cqi 2cqi #000b) }
+.sender::after {
+  content: ""; position: absolute; inset: 0; opacity: 0; mask: url(sender.webp) center / contain no-repeat;
+  background: radial-gradient(ellipse at calc(50% + 50% * var(--x)) calc(50% + 50% * var(--y)), #ffffff4a, transparent 56%);
+}
+.stack [aria-expanded=true] .assembly {
+  --spread: 26cqi; --depth: 4cqi;
+  translate: -8% 0; scale: .75;
+}
+.legend {
+  position: absolute; inset: 0; pointer-events: none; font: 520 clamp(.75rem,2.35cqi,1rem) var(--mono);
+}
+.legend[aria-hidden=true] { visibility: hidden; opacity: 0 }
+.legend > span { position: absolute; inset-inline-start: 74%; transform: translateY(-50%); text-align: start }
+.legend > span:nth-child(1) { top: 25.625% }
+.legend > span:nth-child(2) { top: 50% }
+.legend > span:nth-child(3) { top: 74.375% }
+.legend small { display: block; color: #b2b4bc; font: 400 .88em Geist,sans-serif; margin-block-start: .32em }
+.legend > span::before {
+  content: ""; position: absolute; inset-inline-end: calc(100% + 1.5cqi); top: 50%;
+  block-size: 1px; inline-size: 11cqi; background: linear-gradient(90deg,#ff913e,#ff913e47);
+}
+.legend > span::after {
+  content: ""; position: absolute; inset-inline-end: calc(100% + 12.5cqi); top: 50%; transform: translateY(-50%);
+  background: #ff9e60; border-radius: 50%; inline-size: .36em; aspect-ratio: 1; box-shadow: 0 0 .6rem #ff6a00;
+}
+@media(prefers-reduced-motion: no-preference) {
+  .stack::before { transform: translate(calc(var(--x) * 6%),calc(var(--y) * 7%)) }
+  .stack::after { transform: translate(calc(var(--x) * -2%),calc(var(--y) * -2%)) rotate(calc(var(--x) * -10deg + var(--y) * 5deg)) }
+  .stack button { perspective: 155cqi }
+  .stack .assembly {
+    transform: rotateX(calc(var(--y) * -12deg)) rotateY(calc(var(--x) * 22deg)) rotateZ(calc(var(--x) * 9deg));
+  }
+  .stack.tracking [aria-expanded=false] .assembly { --spread: 14.6cqi; --depth: 10cqi }
+  .stack.tracking .sender::after { opacity: 1 }
+  .assembly { transition: scale .52s cubic-bezier(.24,.9,.22,1), translate .52s cubic-bezier(.24,.9,.22,1) }
+  .plate { transition: transform .65s ease-out; transition-timing-function: linear(0, .19 9%, .68 26%, .96 44%, 1.03 60%, 1) }
+  .legend, .sender::after { transition: opacity .25s, visibility .25s }
+  .legend[aria-hidden=false] { transition-delay: .22s }
+}
+@container (max-width: 32rem) {
+  .stack-action { inset-inline-end: 6%; inset-block-end: 1.5%; font-size: .7rem }
+  .legend { font-size: clamp(.67rem,3.1cqi,.84rem) }
+}
+
 .meta, .meta a, .eyebrow { display: flex; align-items: center; font: 500 .82rem var(--mono) }
 .meta { gap: .94rem; color: var(--muted) }
 .meta b { font-weight: 400; color: #61646e; margin-inline: -.35rem }
@@ -179,7 +272,7 @@ dialog p { color: var(--muted); font-size: .85rem; margin: 1rem .5rem .5rem }
   .reader { grid-template-columns: 12rem minmax(0,1fr) }
   .reader aside { display: none }
   .hero p { max-inline-size: 24rem }
-  .stack { inline-size: 56%; inset-inline-end: 0 }
+  .stack { inline-size: 50%; inset-inline-end: 1% }
 }
 @media(max-width:60rem){
   :root { --gutter: 4.7vw }
@@ -190,7 +283,7 @@ dialog p { color: var(--muted); font-size: .85rem; margin: 1rem .5rem .5rem }
   .tools .github { padding-inline: .58rem }
   .hero h1 { font-size: clamp(2.9rem,6.2vw,3.75rem) }
   .hero p { max-inline-size: 22rem; font-size: 1.05rem }
-  .stack { inline-size: 57%; inset-inline-end: -3.7% }
+  .stack { inline-size: 49%; inset-inline-end: -.5% }
   .hero { min-block-size: 29rem }
   .button { padding-inline: 1rem; font-size: .94rem }
   .features h2 { font-size: 1.05rem }
@@ -211,7 +304,7 @@ dialog p { color: var(--muted); font-size: .85rem; margin: 1rem .5rem .5rem }
   .hero p { max-inline-size: 25rem; font-size: 1.06rem }
   .actions { margin-block-start: 1.5rem; gap: .65rem }
   .button, .button.primary { padding-inline: 1rem; min-block-size: 2.8rem; gap: .6rem; font-size: .9rem }
-  .stack { inline-size: min(116%,35rem); position: static; transform: none; margin-block: .3rem .6rem }
+  .stack { inline-size: min(106%,34rem); position: relative; inset: auto; transform: none; margin-block: 1.45rem 1rem }
   .features, .reader { grid-template-columns: minmax(0,1fr) }
   .features a { padding: 1.7rem 0 }
   .features a + a { border-block-start: 1px solid var(--line); border-inline-start: 0 }

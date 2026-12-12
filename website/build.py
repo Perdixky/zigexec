@@ -1,4 +1,5 @@
 """Build the bilingual site from the repository's Markdown and examples."""
+import hashlib
 import html
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = HERE / "dist"
+CSS_VERSION = hashlib.sha256((HERE / "assets/site.css").read_bytes()).hexdigest()[:10]
 REPO = "https://github.com/Perdixky/zigexec"
 VERSION = "v" + re.search(r'\.version = "([^"]+)"', (ROOT / "build.zig.zon").read_text())[1]
 ZIG = (ROOT / ".zigversion").read_text().strip()
@@ -132,7 +134,25 @@ def homepage(t, root):
           <a class="button" href="#examples">{icon('code')} {t('View examples','查看示例')}</a>
         </div>
       </div>
-      <img class="stack" src="{root}assets/stack.svg" alt="" width="800" height="600" fetchpriority="high">
+      <div class="stack">
+        <button type="button" aria-controls="layers" aria-expanded="false" disabled>
+          <span class="assembly" aria-hidden="true">
+            <span class="plate sender"><img src="{root}assets/sender.webp" width="1040" height="676" alt="" draggable="false" fetchpriority="high"></span>
+            <span class="plate operation"><img src="{root}assets/operation.webp" width="1040" height="676" alt="" draggable="false"></span>
+            <span class="plate receiver"><img src="{root}assets/receiver.webp" width="1040" height="676" alt="" draggable="false"></span>
+          </span>
+          <span class="stack-action">
+            <span>{t("Explore layers", "展开分层")}</span>
+            <span>{t("Collapse", "收起分层")}</span>
+          </span>
+        </button>
+        <span class="legend" id="layers" aria-hidden="true">
+          <span>Sender<small>{t('Describe work', '描述工作')}</small></span>
+          <span>Operation<small>{t('Run the task', '执行任务')}</small></span>
+          <span>Receiver<small>{t('Handle result', '处理结果')}</small></span>
+        </span>
+      </div>
+      <script type="module" src="{root}assets/stack.js"></script>
     </div>
     <div class="band"><div class="features wrap">{features}</div></div>
     <section id="examples" class="wrap examples">
@@ -244,7 +264,7 @@ def render(key, t, articles):
   <link rel="alternate" hreflang="zh-CN" href="{SITE}zh/{route(key)}">
   <link rel="icon" href="{root}assets/mark.svg">
   <link rel="preload" as="font" href="{root}assets/geist.woff2" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="{root}assets/site.css">
+  <link rel="stylesheet" href="{root}assets/site.css?v={CSS_VERSION}">
   <script type="module" src="{root}assets/site.js"></script>
 </head>
 <body data-base="{base}">
