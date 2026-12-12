@@ -65,10 +65,12 @@ function track() {
   if (!motion.matches || tilting || (!pointer && !touchScreen.matches)) return;
   const bounds = stage.getBoundingClientRect();
   if (!pointer) {
-    const visible = Math.min(innerHeight, bounds.bottom) - Math.max(0, bounds.top);
-    const fraction = visible / Math.min(innerHeight, bounds.height);
-    if (fraction <= 0) override = undefined;
-    aim(override ?? smooth((fraction - .1) / .6));
+    // Use the distance from the page top to alignment as the travel range.
+    // A chip already visible on load stays closed until the page scrolls.
+    const offset = bounds.top + bounds.height / 2 - innerHeight / 2;
+    const range = Math.min(innerHeight / 2, scrollY + offset);
+    const progress = range > 0 ? smooth(1 - Math.abs(offset) / range) : 0;
+    aim(override ?? progress);
     return;
   }
 
@@ -77,7 +79,7 @@ function track() {
   // A vertical strip keeps all three layers in reach once they separate.
   const distance = Math.hypot(dx, Math.max(0, Math.abs(dy) - .18) * 1.3);
   // Start lifting over the introductory text. Keep the fully open area fixed.
-  const outer = 1.3, inner = .26;
+  const outer = 1.52, inner = .26;
   if (distance >= outer) override = undefined;
   aim(override ?? smooth((outer - distance) / (outer - inner)), dx, dy);
 }
@@ -141,7 +143,10 @@ window.addEventListener('pointermove', event => {
   pointer = { x: event.clientX, y: event.clientY };
   track();
 });
-window.addEventListener('scroll', track, { passive: true });
+window.addEventListener('scroll', () => {
+  if (touchScreen.matches && motion.matches) override = undefined;
+  track();
+}, { passive: true });
 window.addEventListener('resize', track);
 window.addEventListener('focus', track);
 document.documentElement.addEventListener('pointerleave', reset);
@@ -152,7 +157,7 @@ touchScreen.addEventListener('change', reset);
 track();
 
 // Touch and keyboard can always toggle the view. An explicit choice also
-// takes precedence over hover until the pointer leaves the approach area.
+// lasts until the next touch scroll or the mouse leaves the approach area.
 toggle.addEventListener('click', () => {
   override = (override ?? reveal) >= .64 ? 0 : 1;
   aim(override);

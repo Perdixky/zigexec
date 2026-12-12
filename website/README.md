@@ -41,5 +41,5 @@ For a quick preview, replace `website/assets` with `website/dist/draft draft` to
 The lid, die and substrate represent Sender, Operation and Receiver. [stack.js](assets/stack.js) measures the pointer against the fixed illustration area. The CSS variable `--reveal` runs from 0 (closed) to 1 (fully separated) and controls the spacing and label opacity.
 
 - On desktop, move the pointer from the introduction to the chip and back. The layers should separate gradually, then close as you move away.
-- On a touch screen, scroll the chip into view. Hold and drag to tilt it, then release to center it. A quick vertical swipe should still scroll the page.
+- On a phone, start at the top with the chip closed. Scroll down slowly. It should open gradually, reach full separation at the center of the screen and close again as it moves past the center. Hold and drag to tilt it, then release to let it settle back. A quick vertical swipe should still scroll the page.
 - Tap or use Enter or Space to toggle the view. Escape closes it. With reduced motion enabled, only explicit controls should open the chip.
