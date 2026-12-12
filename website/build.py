@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = HERE / "dist"
+STACK_VERSION = hashlib.sha256((HERE / "assets/stack.js").read_bytes()).hexdigest()[:10]
 CSS_VERSION = hashlib.sha256((HERE / "assets/site.css").read_bytes()).hexdigest()[:10]
 REPO = "https://github.com/Perdixky/zigexec"
 VERSION = "v" + re.search(r'\.version = "([^"]+)"', (ROOT / "build.zig.zon").read_text())[1]
@@ -135,24 +136,28 @@ def homepage(t, root):
         </div>
       </div>
       <div class="stack">
-        <button type="button" aria-controls="layers" aria-expanded="false" disabled>
+        <button type="button" aria-controls="layers" aria-expanded="false" aria-describedby="chip-description" disabled>
           <span class="assembly" aria-hidden="true">
-            <span class="plate sender"><img src="{root}assets/sender.webp" width="1040" height="676" alt="" draggable="false" fetchpriority="high"></span>
-            <span class="plate operation"><img src="{root}assets/operation.webp" width="1040" height="676" alt="" draggable="false"></span>
-            <span class="plate receiver"><img src="{root}assets/receiver.webp" width="1040" height="676" alt="" draggable="false"></span>
+            <span class="plate lid"><img src="{root}assets/lid.webp" width="1040" height="676" alt="" draggable="false" fetchpriority="high"></span>
+            <span class="plate die"><img src="{root}assets/die.webp" width="1040" height="676" alt="" draggable="false"></span>
+            <span class="plate substrate"><img src="{root}assets/substrate.webp" width="1040" height="676" alt="" draggable="false"></span>
           </span>
           <span class="stack-action">
-            <span>{t("Explore layers", "展开分层")}</span>
-            <span>{t("Collapse", "收起分层")}</span>
+            <span>{t("Explore chip", "拆解芯片")}</span>
+            <span>{t("Reassemble", "合上芯片")}</span>
           </span>
         </button>
+        <span id="chip-description" hidden>{t(
+            "The metal lid with the zigexec logo covers a patterned silicon die and a silicon base with gold pins.",
+            "金属顶盖上是橙色的 zigexec 标志，下方依次是带电路纹理的硅晶粒、硅基板和镀金引脚。"
+        )}</span>
         <span class="legend" id="layers" aria-hidden="true">
-          <span>Sender<small>{t('Describe work', '描述工作')}</small></span>
-          <span>Operation<small>{t('Run the task', '执行任务')}</small></span>
-          <span>Receiver<small>{t('Handle result', '处理结果')}</small></span>
+          <span>{t('Metal lid', '金属顶盖')}<small>{t('Heat spreader', '保护与散热')}</small></span>
+          <span>{t('Silicon die', '硅晶粒')}<small>{t('Logic &amp; cache', '逻辑电路与缓存')}</small></span>
+          <span>{t('Silicon base', '硅基板')}<small>{t('Gold pin array', '镀金引脚阵列')}</small></span>
         </span>
       </div>
-      <script type="module" src="{root}assets/stack.js"></script>
+      <script type="module" src="{root}assets/stack.js?v={STACK_VERSION}"></script>
     </div>
     <div class="band"><div class="features wrap">{features}</div></div>
     <section id="examples" class="wrap examples">

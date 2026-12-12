@@ -27,11 +27,11 @@ The Latin font subsets come from Fontsource. The [Geist](assets/geist-LICENSE.tx
 
 ## Rebuild the illustration
 
-The website uses three transparent WebP layers rendered in Blender 5.3. The images are checked in, so a normal site build only needs Python and Pandoc. To change the geometry, materials or lighting, edit [render_stack.py](render_stack.py) and run
+The homepage shows an exploded chip package. Blender 5.3 renders the metal lid, patterned silicon die and substrate with a pin grid as three transparent WebP files. The images are checked in, so a normal site build only needs Python and Pandoc. To change the geometry, materials or lighting, edit [render_stack.py](render_stack.py) and run
 
 ```sh
 blender -b --factory-startup --python-exit-code 1 --python website/render_stack.py -- website/assets
 python3 website/build.py
 ```
 
-Keep the shared camera angle and aspect ratio across the three layers. Test the pointer response, the keyboard toggle, touch scrolling and reduced motion on both homepages.
+For a quick preview, replace `website/assets` with `website/dist/draft draft` to render smaller PNG files. Keep the shared camera angle and aspect ratio across the three layers. The highlights in [site.css](assets/site.css) use the lid and die images as masks. [stack.js](assets/stack.js) measures the pointer against the fixed illustration area. The CSS variable `--reveal` runs from 0 (closed) to 1 (fully separated) and drives the spacing and label opacity. Test both homepages by approaching and retreating slowly, scrolling, pressing Escape, tapping and using the keyboard. With reduced motion enabled, the chip should open on demand without tracking the pointer.
