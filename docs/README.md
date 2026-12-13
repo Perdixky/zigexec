@@ -2,12 +2,12 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Repository](../README.md)
 
-Start with [Getting started](getting_started.md) for a working program, or look up a name in the [API reference](reference.md). If you already use zigexec, see [Upgrading to 0.2](migration.md).
+Start with [Getting started](getting_started.md) for a working program, or look up a name in the [API reference](reference.md). For changes since v0.2.0, see the [migration guide](migration.md).
 
 ## Follow a value
 
 1. [Compose senders](combinators.md) to transform a value, recover from errors and join concurrent tasks.
-2. [Build a pipeline](pipelines.md) that takes five inputs and counts two batches.
+2. [Build a pipeline](pipelines.md) with `take(5).chunk(3)` and insert a `through` callback before batching.
 3. [Trace ownership](lifetimes.md) from the first connection to the last cleanup callback.
 
 ## Build an application

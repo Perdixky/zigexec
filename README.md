@@ -9,7 +9,7 @@
 Use **Zig 0.17.1** on Linux. The first example uses only a thread pool, so you can leave TLS off.
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
+git clone --depth 1 https://github.com/Perdixky/zigexec.git
 cd zigexec
 zig build --fetch=all
 zig build run -Dtls=false
@@ -41,6 +41,17 @@ pub fn main() !void {
 ```
 
 The program prints `42`. `try` propagates errors, `orelse` handles a stop and the first tuple field holds the value. See [project setup](docs/getting_started.md).
+
+## Compose a data pipeline
+
+In the development version after v0.2.0, write stages in execution order. Reuse `double` from above to transform each item before batching.
+
+```zig
+const first_five = ex.pipe.take(5).chunk(3);
+const doubled = ex.pipe.take(5).through(double, .{}).chunk(3);
+```
+
+Like `then`, `through` takes a [function or struct type followed by captures](docs/combinators.md#functions-and-callback-structs). See the [pipeline walkthrough](docs/pipelines.md) and [migration guide](docs/migration.md).
 
 ## Find a guide
 

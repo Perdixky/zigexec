@@ -6,12 +6,15 @@ Examples use `const ex = @import("zigexec");`. Start with the guide for a comple
 
 ## Method and return type names
 
-Use lower camel case to construct a sender or source and upper camel case to name its exact type in a return declaration or field.
+Use lower camel case to construct a sender, source or pipe and upper camel case to name its exact type in a return declaration or field. The `through` examples use the [function `time` and struct type `Time`](combinators.md#functions-and-callback-structs).
 
 | Value expression | Return type |
 |---|---|
 | `stream.send(bytes, .{})` | `Stream.Send` |
 | `ex.pipeline(source, pipe, sink)` / `ex.sender(source, pipe, sink)` | `ex.Pipeline(Source, Pipe, Sink)` |
+| `ex.pipe.take(5).chunk(3)` | `ex.pipe.Take.Chunk(3)` |
+| `ex.pipe.through(time, .{2})` | `ex.pipe.Through(time, .{u32})` |
+| `ex.pipe.through(Time, .{2})` | `ex.pipe.Through(Time, .{})` |
 | `listener.acceptPending()` | `Listener.AcceptPending` |
 | `pending.open()` | `Listener.Pending.Open` |
 | `listener.accept()` | `Listener.Accept` |
@@ -55,7 +58,8 @@ Here `Stream`, `Listener`, `File` and `Socket` are view types specialized for a 
 | `ex.net` | `Endpoint`, `Address`, `preconnection`, `framing`, `BufferPool`, `BufferLease`, `Received`, `MessageContext` | [Networking](networking.md) · [Network exports](../src/net/root.zig) |
 | `ex.fs` | `File`, `Dir`, `open`, `openDir`, `openFile` | [File I/O](files.md) · [Filesystem exports](../src/fs/root.zig) |
 | `ex.io.pipe` | `open`, `openInto`, `readable`, `writable`, `copy` | [Pipes](files.md#copy-and-poll) · [Pipe exports](../src/io/pipe.zig) |
-| `ex.pipeline`, `ex.sender`, `ex.Port`, `ex.source`, `ex.pipe`, `ex.sink` | `Pipeline`, `Port.pull`/`push`, `fromSlice`, `fromPull`, `map`, `filter`, `chunk`, `take`, `chain`, `discard`, `count` | [Pipelines](pipelines.md) |
+| `ex.pipeline`, `ex.sender`, `ex.Port`, `ex.source`, `ex.sink` | `Pipeline`, `pull`, `push`, `fromSlice`, `fromPull`, `discard`, `count` | [Pipelines](pipelines.md) |
+| `ex.pipe` | `identity`, `through`, `map`, `filter`, `take`, `chunk` | [Pipe stages](pipelines.md#trace-the-six-inputs) · [Source](../src/pipeline/pipe.zig) |
 | `ex.time` | `Instant`, `sleepFor`, `sleepUntil`, `withTimeout`, `withDeadline`, `ticks` | [Timers](coordination.md#deadlines) · [Time exports](../src/time/root.zig) |
 | `ex.sync` | `Channel(T)`, `ChannelView(T)`, `channel`, `Semaphore` | [Bounded queues and permits](coordination.md#bound-a-queue-or-a-shared-resource) · [Sync exports](../src/sync/root.zig) |
 | `ex.IoUring` | `init`, `getScheduler`, `shutdown`, `deinit`, `ProvidedBufferPool`, `RecvSource` | [Backend](io_uring.md) · [Context](../src/backends/io_uring/context.zig) |

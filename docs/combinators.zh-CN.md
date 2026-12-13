@@ -17,7 +17,30 @@ Sender 描述一次执行。完成时会交付成功元组、错误或 stopped �
 | `uponError` / `uponStopped` | 在对应完成通道调用回调来恢复执行。 |
 | `letError` / `letStopped` | 用工厂返回的 sender 恢复执行。 |
 
-回调可以是普通/泛型函数，或声明了 `pub fn call(self, ...)` 的回调结构体。`then` 或 `letValue` 的第二个参数用于给函数绑定前置参数（无捕获传 `.{}`）或初始化结构体捕获字段，完成元组提供剩余参数。类型级组合子采用完全一致的显式双参数形式：函数带前置捕获时传入 `.{ArgTypes...}`，无捕获函数、回调结构体、sender 或表达式传 `.{}`（例如 `.Then(spawnOne, .{ *ex.CountingScope, ex.Env })` 或 `.LetValue(Double, .{})`）。回调在启动后执行。
+## 函数与回调结构体
+
+`then`、`letValue` 和 `bulk` 的回调参数都可以传函数或**结构体类型**，后面跟捕获值，没有捕获时写 `.{}`。[流水线](pipelines.zh-CN.md)的 `pipe.through`、`pipe.map`、`pipe.filter`、`source.pull` 和 `sink.push` 也遵循同一套规则。下面两个 sender 启动后都得到 `6`。
+
+```zig
+fn time(y: u32, x: u32) u32 {
+    return x * y;
+}
+const Time = struct {
+    y: u32,
+    pub fn call(self: @This(), x: u32) u32 {
+        return x * self.y;
+    }
+};
+
+const input = ex.just(@as(u32, 3));
+const by_fn = input.then(time, .{2});
+const by_type = input.then(Time, .{2});
+```
+
+- 函数先接收捕获值，再接收上游值。这里调用 `time(2, 3)`，字面量 `2` 按形参类型推导为 `u32`。对于 `anytype` 形参，未指定类型的整数和浮点数默认使用 `i64` 和 `f64`。
+- 结构体直接传类型 `Time`。元组按声明顺序初始化字段，也可以用 `.{ .y = 2 }` 指定字段名。`call` 在 `self` 之后接收上游值。
+
+显式声明类型时，函数写作 `.Then(time, .{u32})`。结构体字段已经声明了捕获类型，写作 `.Then(Time, .{})`。无捕获函数、sender 和表达式也传 `.{}`。
 
 局部变量可以推导类型。函数返回值和结构体字段可使用 `ex.Just(.{i64}).Then(Double, .{})` 等命名类型。 `ex.meta.ValuesOf`、`OperationOf` 与 `ReturnOf` 可在编译期查询具体类型。参见[类型示例](../tests/type_api.zig)和[并行任务示例](../examples/pipeline.zig)。
 

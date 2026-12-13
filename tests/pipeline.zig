@@ -165,6 +165,100 @@ test "canceling a blocked delivery skips tail processing and sink finish" {
     try t.expectEqual(0, finalizations);
 }
 
+test "fluent pipes infer intermediate types and leave a reusable prefix" {
+    const Text = struct {
+        fn length(bytes: []const u8) !usize {
+            if (bytes.len == 0) return error.EmptyItem;
+            return bytes.len;
+        }
+        fn atLeast(min: usize, len: usize) bool {
+            return len >= min;
+        }
+    };
+    const input = ex.source.fromSlice([]const u8, &.{ "a", "bb", "ccc", "dddd", "" });
+    const lengths = ex.pipe.map(Text.length, .{}).filter(Text.atLeast, .{2});
+    const batches: ex.pipe.Map(Text.length, .{}).Filter(Text.atLeast, .{usize}).Take.Chunk(2) = lengths.take(3).chunk(2);
+
+    // The limited branch flushes [2, 3] and [4] without reading the empty string.
+    try t.expectEqual(2, (try ex.pipeline(input, batches, ex.sink.count()).syncWait(.{})).?[0]);
+    try t.expectError(error.EmptyItem, ex.pipeline(input, lengths, ex.sink.count()).syncWait(.{}));
+    try t.expect(!@hasDecl(ex.pipe, "chain"));
+    try t.expect(!@hasDecl(ex.pipe, "Chain"));
+}
+
+test "then and through accept a function or a struct type with the same captures" {
+    const time = struct {
+        fn time(y: u32, x: u32) u32 {
+            return x * y;
+        }
+    }.time;
+    const Time = struct {
+        y: u32,
+        pub fn call(self: @This(), x: u32) u32 {
+            return x * self.y;
+        }
+    };
+
+    const input = ex.just(@as(u32, 3));
+    inline for (.{ time, Time }) |callback| {
+        const work = input.then(callback, .{2});
+        try t.expectEqual(@as(u32, 6), (try work.syncWait(.{})).?[0]);
+        const transform = ex.pipe.through(callback, .{2});
+        var cursor = transform.init(u32);
+        cursor.accept(3);
+        try t.expectEqual(@as(u32, 6), cursor.step().output);
+
+        var batches = ex.pipe.take(5).through(callback, .{2}).chunk(3).init(u32);
+        for (1..6) |i| {
+            try batches.accept(@intCast(i));
+            const step = try batches.step();
+            switch (i) {
+                3 => try t.expectEqualSlices(u32, &.{ 2, 4, 6 }, step.output.slice()),
+                5 => try t.expectEqualSlices(u32, &.{ 8, 10 }, step.output.slice()),
+                else => try t.expect(step == .need_input),
+            }
+        }
+        try t.expect((try batches.step()) == .done);
+    }
+
+    const twice: ex.pipe.Through(time, .{u32}).Through(Time, .{}) =
+        ex.pipe.through(time, .{2}).through(Time, .{2});
+    var cursor = twice.init(u32);
+    try cursor.accept(3);
+    try t.expectEqual(@as(u32, 12), (try cursor.step()).output);
+}
+
+test "through binds captures before each item and propagates callback errors" {
+    const Ops = struct {
+        fn length(bytes: []const u8) usize {
+            return bytes.len;
+        }
+        fn remaining(limit: usize, len: usize) !usize {
+            if (len > limit) return error.TooLong;
+            return limit - len;
+        }
+        fn add(total: *usize, n: usize) void {
+            total.* += n;
+        }
+    };
+    const input = ex.source.fromSlice([]const u8, &.{ "a", "abc", "abcde" });
+    const limit: usize = 4;
+    const remaining: ex.pipe.Through(Ops.length, .{}).Through(Ops.remaining, .{usize}) =
+        ex.pipe.through(Ops.length, .{}).through(Ops.remaining, .{limit});
+    var total: usize = 0;
+    _ = try ex.pipeline(input, remaining.take(2), ex.sink.push(Ops.add, .{&total})).syncWait(.{});
+    try t.expectEqual(4, total);
+    try t.expectError(error.TooLong, ex.pipeline(input, remaining, ex.sink.discard()).syncWait(.{}));
+}
+
+test "take limits the inputs or outputs of a custom pipe in call order" {
+    const input = ex.source.fromSlice([]const u8, &.{ "abc", "!" });
+    const one_byte = ex.pipe.through(Decode, .{}).take(1);
+    const one_frame = ex.pipe.take(1).through(Decode, .{});
+    try t.expectEqual(1, (try ex.pipeline(input, one_byte, ex.sink.count()).syncWait(.{})).?[0]);
+    try t.expectEqual(3, (try ex.pipeline(input, one_frame, ex.sink.count()).syncWait(.{})).?[0]);
+}
+
 test "batch tails, early completion, empty input, errors, and long synchronous drives" {
     const Record = struct {
         sums: *std.ArrayList(usize),
@@ -184,10 +278,11 @@ test "batch tails, early completion, empty input, errors, and long synchronous d
     defer sums.deinit(t.allocator);
     const input = ex.source.fromSlice(usize, &.{ 1, 2, 3, 4, 5, 6 });
     const sink = ex.sink.push(Record, .{&sums});
-    _ = try ex.sender(input, ex.pipe.chain(ex.pipe.take(5), ex.pipe.chunk(3)), sink).syncWait(.{});
+    const first_five = ex.pipe.take(5).chunk(3);
+    _ = try ex.pipeline(input, first_five, sink).syncWait(.{});
     try t.expectEqualSlices(usize, &.{ 6, 9 }, sums.items);
     sums.clearRetainingCapacity();
-    _ = try ex.sender(input, ex.pipe.chain(ex.pipe.chunk(3), ex.pipe.take(1)), sink).syncWait(.{});
+    _ = try ex.pipeline(input, ex.pipe.chunk(3).take(1), sink).syncWait(.{});
     try t.expectEqualSlices(usize, &.{6}, sums.items);
     try t.expectEqual(0, (try ex.sender(ex.source.fromSlice(u8, ""), ex.pipe.chunk(2), ex.sink.count()).syncWait(.{})).?[0]);
     try t.expectEqual(0, (try ex.sender(input, ex.pipe.take(0), ex.sink.count()).syncWait(.{})).?[0]);
@@ -516,7 +611,7 @@ test "Port.pull and Port.push are mirror-symmetric for sync, async, and stateful
     };
     _ = try ex.sender(
         pull_sync,
-        ex.pipe.chain(ex.pipe.filter(Scale.min, .{@as(u32, 2)}), ex.pipe.map(Scale.mul, .{@as(u32, 10)})),
+        ex.pipe.filter(Scale.min, .{2}).map(Scale.mul, .{10}),
         push_fn,
     ).syncWait(.{});
     try t.expectEqual(@as(u32, 90), sum_sync);

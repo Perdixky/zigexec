@@ -9,7 +9,7 @@
 在 Linux 上使用 **Zig 0.17.1**。这个例子只需要线程池，可以关闭 TLS。
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
+git clone --depth 1 https://github.com/Perdixky/zigexec.git
 cd zigexec
 zig build --fetch=all
 zig build run -Dtls=false
@@ -41,6 +41,17 @@ pub fn main() !void {
 ```
 
 程序打印 `42`。`try` 传递错误，`orelse` 处理停止，成功时从元组的第一项取值。参见[接入项目](docs/getting_started.zh-CN.md)。
+
+## 串联流水线
+
+在 v0.2.0 之后的开发版中，按执行顺序串联各个阶段。复用上面的 `double`，就能在分批前把每项乘以 `2`。
+
+```zig
+const first_five = ex.pipe.take(5).chunk(3);
+const doubled = ex.pipe.take(5).through(double, .{}).chunk(3);
+```
+
+`through` 和 `then` 一样，先传[函数或结构体类型，再传捕获值](docs/combinators.zh-CN.md#函数与回调结构体)。完整示例见[数据流水线](docs/pipelines.zh-CN.md)，旧代码的改法见[升级指南](docs/migration.zh-CN.md)。
 
 ## 按任务查文档
 

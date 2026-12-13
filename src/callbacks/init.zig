@@ -43,7 +43,7 @@ pub fn Resolved(comptime callback: anytype, comptime Args: type) type {
             @compileError("zigexec: function captures must be a tuple literal such as .{} or .{value}");
         const fields = @typeInfo(Args).@"struct".field_types;
         if (fields.len == 0) return Fn(callback);
-        return bind_mod.Bind(callback, @typeInfo(tuple.RuntimeTuple(Args)).@"struct".field_types);
+        return bind_mod.Inferred(callback, Args);
     }
     @compileError("zigexec: expected a function or a callback struct type declaring pub fn call(self, ...); got " ++ @typeName(@TypeOf(callback)));
 }
@@ -53,13 +53,14 @@ pub fn init(comptime callback: anytype, args: anytype) Resolved(callback, @TypeO
     if (comptime @TypeOf(callback) != type and isFunction(@TypeOf(callback))) {
         const fields = @typeInfo(@TypeOf(args)).@"struct".field_types;
         if (fields.len == 0) return .{};
-        return .{ .prefix = args };
+        return bind_mod.bind(callback, args);
     }
-    return initStruct(Callback, args);
+    comptime diagnostics.requireCallback(Callback, "capture");
+    return initState(Callback, args);
 }
 
-fn initStruct(comptime Callback: type, args: anytype) Callback {
-    comptime diagnostics.requireCallback(Callback, "capture");
+/// Initialize the fields shared by callback structs and custom pipe transforms.
+pub fn initState(comptime Callback: type, args: anytype) Callback {
     const A = @TypeOf(args);
     if (A == Callback) return args;
     if (@typeInfo(A) != .@"struct") @compileError("callback state must be a tuple or named initializer");

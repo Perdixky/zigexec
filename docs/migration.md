@@ -1,10 +1,23 @@
-# Upgrading to 0.2
+# Migration guide
 
 **English** · [简体中文](migration.zh-CN.md) · [Documentation](README.md)
 
+## After v0.2.0 (unreleased)
+
+**Breaking change.** `ex.pipe.chain` and `ex.pipe.Chain` have been removed. Write the stages in execution order, starting with the leftmost pipe.
+
+| v0.2.0 | Development version |
+|---|---|
+| `ex.pipe.chain(ex.pipe.take(5), ex.pipe.chunk(3))` | `ex.pipe.take(5).chunk(3)` |
+| `ex.pipe.Chain(ex.pipe.Take, ex.pipe.Chunk(3))` | `ex.pipe.Take.Chunk(3)` |
+
+To insert a callback, use `through` with the [same captures as `then`](combinators.md#functions-and-callback-structs). Pass a function (`.through(time, .{2})`) or a struct type (`.through(Time, .{2})`) directly. For a custom cursor such as `Decode`, use `.through(Decode, .{})`. See [data pipelines](pipelines.md) for how stage order affects the output.
+
+## Upgrading to 0.2
+
 Start with the values that cross a queue or survive a callback. Version 0.2 checks more ownership rules at compile time, including handles nested inside other values.
 
-## Choose a send operation
+### Choose a send operation
 
 | What crosses the channel | Use | Who releases it? |
 |---|---|---|
@@ -14,7 +27,7 @@ Start with the values that cross a queue or survive a callback. Version 0.2 chec
 
 A send can wait for capacity. Keep the original handle at a stable address until completion. A canceled send that never entered the queue leaves the handle intact. See [moving an item into a channel](pipelines.md#moving-an-item-into-a-channel).
 
-## Check the lifetime of each result
+### Check the lifetime of each result
 
 - **Batching.** Convert borrowed inputs into independent values before `chunk`.
 - **Sharing.** Consume unique results before `split`. Check `ex.meta.isCloneable(S)` before cloning an associated sender.
@@ -23,7 +36,7 @@ A send can wait for capacity. Keep the original handle at a stable address until
 
 The [ownership guide](lifetimes.md#unique-success-values) covers losing branches, stop requests and futures.
 
-## Names and compatibility
+### Names and compatibility
 
 | Existing name | Preferred in 0.2 |
 |---|---|

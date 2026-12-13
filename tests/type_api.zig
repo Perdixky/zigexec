@@ -127,6 +127,28 @@ test "combinator captures preserve generic function identity and runtime state" 
     try t.expectEqual(42, result[1]);
 }
 
+test "deferred factories bind typed and generic literals in capture order" {
+    const Adjust = struct {
+        base: f32,
+        scale: i64,
+
+        fn adjust(base: f32, scale: anytype, x: f32) ex.Just(.{f32}) {
+            return ex.just((x - base) * @as(f32, @floatFromInt(scale)));
+        }
+        pub fn call(self: @This(), x: f32) ex.Just(.{f32}) {
+            return adjust(self.base, self.scale, x);
+        }
+    };
+    const by_fn: ex.Upstream.LetValue(Adjust.adjust, .{ f32, i64 }) =
+        ex.upstream().letValue(Adjust.adjust, .{ 1.5, 2 });
+    const by_type: ex.Upstream.LetValue(Adjust, .{}) =
+        ex.upstream().letValue(Adjust, .{ 1.5, 2 });
+    inline for (.{ by_fn, by_type }) |body| {
+        const work = ex.just(@as(f32, 4)).letValue(body, .{});
+        try t.expectEqual(@as(f32, 5), (try work.syncWait(.{})).?[0]);
+    }
+}
+
 test "generic callbacks retain error unions and support bulk argument inference" {
     const Functions = struct {
         fn checked(value: anytype) error{Zero}!@TypeOf(value) {

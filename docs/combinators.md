@@ -17,7 +17,30 @@ A sender describes one execution. Its completion carries a success tuple, an err
 | `uponError` / `uponStopped` | Recover through a callback on the corresponding completion channel. |
 | `letError` / `letStopped` | Recover through a sender returned by a factory. |
 
-A callback is either a plain/generic function or a callback struct declaring `pub fn call(self, ...)`. The second argument to `then` or `letValue` supplies leading arguments for a function (`.{}` for none) or initializes a callback struct's captured fields; the completion tuple supplies the remaining arguments. Type-level combinators mirror the same explicit 2-argument form: pass `.{ArgTypes...}` for captured function arguments, or `.{}` for unbound functions, callback structs, senders, and expressions (for example `.Then(spawnOne, .{ *ex.CountingScope, ex.Env })` or `.LetValue(Double, .{})`). Callbacks run after start.
+## Functions and callback structs
+
+`then`, `letValue`, and `bulk` take a function or a **struct type** followed by its captures. The [pipeline](pipelines.md) APIs `pipe.through`, `pipe.map`, `pipe.filter`, `source.pull`, and `sink.push` share these rules. Use `.{}` for no captures. Both senders below produce `6` when started.
+
+```zig
+fn time(y: u32, x: u32) u32 {
+    return x * y;
+}
+const Time = struct {
+    y: u32,
+    pub fn call(self: @This(), x: u32) u32 {
+        return x * self.y;
+    }
+};
+
+const input = ex.just(@as(u32, 3));
+const by_fn = input.then(time, .{2});
+const by_type = input.then(Time, .{2});
+```
+
+- A function receives captures first, then upstream values. Here `time(2, 3)` uses the declared `u32` type for `2`. For `anytype` parameters, untyped integers and floats default to `i64` and `f64`.
+- For a struct, pass `Time` directly. The tuple initializes fields in declaration order. You can also name fields with `.{ .y = 2 }`. The callback receives upstream values after `self`.
+
+In a type declaration, use `.Then(time, .{u32})` for the function and `.Then(Time, .{})` for the struct, whose fields already specify the capture types. Use `.{}` for functions without captures, senders, and expressions.
 
 Use local inference for expressions. Sender types such as `ex.Just(.{i64}).Then(Double, .{})` fit return declarations and fields. `ex.meta.ValuesOf`, `OperationOf`, and `ReturnOf` can inspect concrete types at compile time. See [type examples](../tests/type_api.zig) and the [parallel pipeline](../examples/pipeline.zig).
 

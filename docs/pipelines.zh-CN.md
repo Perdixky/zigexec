@@ -6,7 +6,7 @@
 
 ```zig
 const input = ex.source.fromSlice(u32, &.{ 1, 2, 3, 4, 5, 6 });
-const first_five = ex.pipe.chain(ex.pipe.take(5), ex.pipe.chunk(3));
+const first_five = ex.pipe.take(5).chunk(3);
 const batches = try ex.pipeline(input, first_five, ex.sink.count()).syncWait(.{});
 // 成功值为 .{2}，依次交付一个三项批次和一个两项尾批。
 ```
@@ -20,9 +20,24 @@ const batches = try ex.pipeline(input, first_five, ex.sink.count()).syncWait(.{}
 | `chunk(3)` | 先交付 `[1, 2, 3]`，输入结束后再交付 `[4, 5]`。 |
 | `count()` | 数的是批次，结果为 `2`。 |
 
-`ex.pipe.chain` 按顺序连接变换。`map` 和 `filter` 支持会返回错误的同步回调。`chunk(n)` 内联保存至多 n 个独立值，借用的切片或指针要先转换为独立值。无需结果时可用 `ex.sink.discard()`。
+`through`、`map`、`filter`、`take` 和 `chunk` 可以直接串联，按从左到右的顺序执行。`take(5).chunk(3)` 取前五项再分批，`chunk(3).take(5)` 则先分批再取前五批。需要显式声明类型时，`first_five` 的类型写作 `ex.pipe.Take.Chunk(3)`。
+
+`map` 和 `filter` 支持会返回错误的同步回调。`chunk(n)` 内联保存至多 n 个独立值，借用的切片或指针要先转换为独立值。无需结果时可用 `ex.sink.discard()`。
+
+## 用 `through` 逐项变换
+
+`through` 和 `then` 一样，第一个参数传函数或结构体类型，第二个参数传捕获值。沿用组合指南中的[函数 `time` 和结构体类型 `Time`](combinators.zh-CN.md#函数与回调结构体)，下面两种写法都会把前五项乘以 `2` 再分批。
+
+```zig
+const by_fn = ex.pipe.take(5).through(time, .{2}).chunk(3);
+const by_type = ex.pipe.take(5).through(Time, .{2}).chunk(3);
+```
+
+对于上面的六个输入，两种写法都依次交付 `[2, 4, 6]` 和 `[8, 10]`。`through` 和 `map` 一样逐项同步调用回调，返回值可以是 `U` 或 `!U`。
 
 ## 实现自定义组件
+
+如果一个输入可以产生多项输出，可传入实现 `State` 和 `init` 的自定义类型及其初始状态。`ex.pipe.through(Decode, .{}).take(5)` 取解码后的前五项，`ex.pipe.take(5).through(Decode, .{})` 则只把前五项输入交给解码器。
 
 `ex.source.pull` 与 `ex.sink.push` 分别对应 `ex.Port.pull` 和 `ex.Port.push`。同步回调返回 `?T`、`!?T` 或 `void`、`!void`，异步回调返回 `Sender` 或 `!Sender`。两者都支持带捕获参数的函数和接收 `self: *@This()` 的有状态回调。
 

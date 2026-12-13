@@ -2,14 +2,14 @@
 
 **English** · [简体中文](getting_started.zh-CN.md) · [Documentation](README.md)
 
-Run the parallel example, then add zigexec to your own application. This guide uses Linux, Zig 0.17.1 and zigexec 0.2.0.
+Run the parallel example, then add zigexec to your own application. This guide uses Linux, Zig 0.17.1 and the development version of zigexec. If you use v0.2.0, check the [migration guide](migration.md) before trying the new pipe methods.
 
 ## Build this checkout
 
 Leave TLS off for the first run. This example uses a thread pool and does not need an io_uring context.
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
+git clone --depth 1 https://github.com/Perdixky/zigexec.git
 cd zigexec
 zig build --fetch=all
 zig build run -Dtls=false

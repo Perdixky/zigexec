@@ -2,14 +2,14 @@
 
 [English](getting_started.md) · **简体中文** · [文档目录](README.zh-CN.md)
 
-先运行仓库里的并行计算，再把 zigexec 加到自己的应用里。以下命令适用于 Linux、Zig 0.17.1 和 zigexec 0.2.0。
+先运行仓库里的并行计算，再把 zigexec 加到自己的应用里。以下命令适用于 Linux、Zig 0.17.1 和 zigexec 开发版。如果使用 v0.2.0，请在尝试新的流水线写法前查阅[升级指南](migration.zh-CN.md)。
 
 ## 构建仓库
 
 第一次运行可以关闭 TLS。这个示例只用线程池，无需创建 io_uring。
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
+git clone --depth 1 https://github.com/Perdixky/zigexec.git
 cd zigexec
 zig build --fetch=all
 zig build run -Dtls=false

@@ -2,12 +2,12 @@
 
 [English](README.md) · **简体中文** · [仓库首页](../README.zh-CN.md)
 
-第一次使用可以从[快速开始](getting_started.zh-CN.md)运行一个完整程序。查函数和返回类型请看 [API 索引](reference.zh-CN.md)。已有项目请看[升级到 0.2](migration.zh-CN.md)。
+第一次使用可以从[快速开始](getting_started.zh-CN.md)运行一个完整程序。查函数和返回类型请看 [API 索引](reference.zh-CN.md)。v0.2.0 之后的接口变化见[升级指南](migration.zh-CN.md)。
 
 ## 跟踪一个值
 
 1. [组合 sender](combinators.zh-CN.md)，学习传值、错误恢复和并发汇合。
-2. [搭建数据流水线](pipelines.zh-CN.md)，观察五项输入怎样组成两个批次。
+2. 用 `take(5).chunk(3)` [搭建数据流水线](pipelines.zh-CN.md)，再用 `through` 在分批前逐项变换。
 3. [跟踪所有权](lifetimes.zh-CN.md)，从连接开始，到最后一次清理回调结束。
 
 ## 按场景选指南

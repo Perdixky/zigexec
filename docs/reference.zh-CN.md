@@ -6,12 +6,15 @@
 
 ## 方法名和返回类型
 
-构造 sender 或 source 时使用小驼峰方法，在函数返回值或字段里用对应的大驼峰类型。
+构造 sender、source 或 pipe 时使用小驼峰方法，在函数返回值或字段里用对应的大驼峰类型。表中 `through` 用到的[函数 `time` 和结构体类型 `Time`](combinators.zh-CN.md#函数与回调结构体)均定义在组合指南中。
 
 | 调用 | 返回类型 |
 |---|---|
 | `stream.send(bytes, .{})` | `Stream.Send` |
 | `ex.pipeline(source, pipe, sink)` / `ex.sender(source, pipe, sink)` | `ex.Pipeline(Source, Pipe, Sink)` |
+| `ex.pipe.take(5).chunk(3)` | `ex.pipe.Take.Chunk(3)` |
+| `ex.pipe.through(time, .{2})` | `ex.pipe.Through(time, .{u32})` |
+| `ex.pipe.through(Time, .{2})` | `ex.pipe.Through(Time, .{})` |
 | `listener.acceptPending()` | `Listener.AcceptPending` |
 | `pending.open()` | `Listener.Pending.Open` |
 | `listener.accept()` | `Listener.Accept` |
@@ -55,7 +58,8 @@
 | `ex.net` | `Endpoint`、`Address`、`preconnection`、`framing`、`BufferPool`, `BufferLease`, `Received`、`MessageContext` | [网络](networking.zh-CN.md) · [网络导出](../src/net/root.zig) |
 | `ex.fs` | `File`、`Dir`、`open`、`openDir`、`openFile` | [文件 I/O](files.zh-CN.md) · [文件系统导出](../src/fs/root.zig) |
 | `ex.io.pipe` | `open`、`openInto`、`readable`、`writable`、`copy` | [管道](files.zh-CN.md) · [管道导出](../src/io/pipe.zig) |
-| `ex.pipeline`, `ex.sender`, `ex.Port`, `ex.source`, `ex.pipe`, `ex.sink` | `Pipeline`, `Port.pull`/`push`, `fromSlice`, `fromPull`, `map`, `filter`, `chunk`, `take`, `chain`, `discard`, `count` | [流水线](pipelines.zh-CN.md) |
+| `ex.pipeline`、`ex.sender`、`ex.Port`、`ex.source`、`ex.sink` | `Pipeline`、`pull`、`push`、`fromSlice`、`fromPull`、`discard`、`count` | [流水线](pipelines.zh-CN.md) |
+| `ex.pipe` | `identity`、`through`、`map`、`filter`、`take`、`chunk` | [流水线阶段](pipelines.zh-CN.md#跟踪这六个输入) · [源码](../src/pipeline/pipe.zig) |
 | `ex.time` | `Instant`、`sleepFor`、`sleepUntil`、`withTimeout`、`withDeadline`、`ticks` | [定时器](coordination.zh-CN.md) · [定时器导出](../src/time/root.zig) |
 | `ex.sync` | `Channel(T)`、`ChannelView(T)`、`channel`、`Semaphore` | [队列和许可](coordination.zh-CN.md) · [同步原语导出](../src/sync/root.zig) |
 | `ex.IoUring` | `init`、`getScheduler`、`shutdown`、`deinit`、`ProvidedBufferPool`、`RecvSource` | [后端](io_uring.zh-CN.md) · [Context 实现](../src/backends/io_uring/context.zig) |

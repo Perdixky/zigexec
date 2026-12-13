@@ -7,6 +7,12 @@ pub fn Bind(comptime function: anytype, comptime prefix_types: anytype) type {
     return Bound(function, meta.Values(prefix_types));
 }
 
+pub fn Inferred(comptime function: anytype, comptime Args: type) type {
+    const F = @TypeOf(function);
+    const FT = if (@typeInfo(F) == .pointer) @typeInfo(F).pointer.child else F;
+    return Bound(function, RuntimeTuple(Args, @typeInfo(FT).@"fn".param_types));
+}
+
 fn Bound(comptime function: anytype, comptime Prefix: type) type {
     return struct {
         prefix: Prefix,
@@ -18,6 +24,6 @@ fn Bound(comptime function: anytype, comptime Prefix: type) type {
     };
 }
 
-pub fn bind(comptime function: anytype, prefix: anytype) Bind(function, @typeInfo(RuntimeTuple(@TypeOf(prefix))).@"struct".field_types) {
+pub fn bind(comptime function: anytype, prefix: anytype) Inferred(function, @TypeOf(prefix)) {
     return .{ .prefix = prefix };
 }

@@ -6,7 +6,7 @@
 
 ```zig
 const input = ex.source.fromSlice(u32, &.{ 1, 2, 3, 4, 5, 6 });
-const first_five = ex.pipe.chain(ex.pipe.take(5), ex.pipe.chunk(3));
+const first_five = ex.pipe.take(5).chunk(3);
 const batches = try ex.pipeline(input, first_five, ex.sink.count()).syncWait(.{});
 // Success is .{2}, from a batch of three and a tail of two.
 ```
@@ -20,9 +20,24 @@ const batches = try ex.pipeline(input, first_five, ex.sink.count()).syncWait(.{}
 | `chunk(3)` | Delivers `[1, 2, 3]` and flushes `[4, 5]` at end of input. |
 | `count()` | Counts batches, giving `2`. |
 
-Use `ex.pipe.chain` to compose transforms in order. Both `map` and `filter` support fallible synchronous callbacks. A `chunk(n)` stores up to n independent values inline, so map borrowed slices or pointers to independent values first. Use `ex.sink.discard()` for an empty result.
+Compose `through`, `map`, `filter`, `take`, and `chunk` from left to right. `take(5).chunk(3)` takes five items, while `chunk(3).take(5)` takes up to five batches. In an explicit type signature, `first_five` has type `ex.pipe.Take.Chunk(3)`.
+
+Both `map` and `filter` support fallible synchronous callbacks. A `chunk(n)` stores up to n independent values inline, so map borrowed slices or pointers to independent values first. Use `ex.sink.discard()` for an empty result.
+
+## Transform each item with `through`
+
+`through` accepts a function or a struct type followed by captures, just like `then`. With the [function `time` and struct type `Time`](combinators.md#functions-and-callback-structs), both pipes double the first five items before batching.
+
+```zig
+const by_fn = ex.pipe.take(5).through(time, .{2}).chunk(3);
+const by_type = ex.pipe.take(5).through(Time, .{2}).chunk(3);
+```
+
+For the six inputs above, either pipe emits `[2, 4, 6]` and `[8, 10]`. Like `map`, `through` calls the callback synchronously for each item and accepts `U` or `!U` as the result.
 
 ## Implement custom components
+
+For multiple outputs per input, pass a custom type implementing `State` and `init` along with its initial state. Use `ex.pipe.through(Decode, .{}).take(5)` to limit a decoder to five outputs. To limit its input instead, use `ex.pipe.take(5).through(Decode, .{})`.
 
 The endpoints `ex.source.pull` and `ex.sink.push` correspond to `ex.Port.pull` and `ex.Port.push`. Synchronous callbacks return `?T` or `!?T` for pull and `void` or `!void` for push. Asynchronous callbacks return `Sender` or `!Sender`. Both accept functions with captures and stateful structs taking `self: *@This()`.
 
