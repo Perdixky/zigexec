@@ -1,6 +1,6 @@
-# zigexec
+# [<img src="website/assets/mark.svg" alt="访问 zigexec 中文官网" width="40" height="36" align="absmiddle">](https://perdixky.github.io/zigexec/zh/) zigexec
 
-[English](README.md) · **简体中文**　 / 　[网站](https://perdixky.github.io/zigexec/zh/) · [文档](https://perdixky.github.io/zigexec/zh/docs/) · [API](https://perdixky.github.io/zigexec/zh/docs/reference/) · [v0.2.0](https://github.com/Perdixky/zigexec/releases/tag/v0.2.0)
+**[进入官网 ↗](https://perdixky.github.io/zigexec/zh/)** · [文档](https://perdixky.github.io/zigexec/zh/docs/) · [API](https://perdixky.github.io/zigexec/zh/docs/reference/) · [v0.2.0](https://github.com/Perdixky/zigexec/releases/tag/v0.2.0)　 / 　[English](README.md) · **简体中文**
 
 **在 Zig 中组合并发任务和异步 I/O。** zigexec 面向 Linux。你可以用同一套 sender/receiver 接口调度线程池任务、设置超时、读写文件，或处理 TCP、UDP 和 Unix 套接字。
 

@@ -20,7 +20,7 @@
 body, h1, h2, h3, p, pre { margin: 0 }
 a { text-decoration: none; color: inherit }
 svg { display: block; inline-size: 1.2em; block-size: 1.2em; flex: none }
-a, button { transition: background-color .16s, color .16s, border-color .16s }
+a, button { transition: background-color .16s, color .16s, border-color .16s; -webkit-tap-highlight-color: #ff812f24 }
 button, input { color: inherit; font: inherit }
 button { border: 0; background: transparent; padding: 0; cursor: pointer }
 [hidden] { display: none !important }
@@ -62,8 +62,12 @@ main:has(.hero) { overflow: clip }
 .stack {
   position: absolute; inset-inline-end: 2%; top: 50%; transform: translateY(-50%);
   inline-size: min(50%, 44rem); aspect-ratio: 5 / 4; container-type: inline-size;
-  -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
   isolation: isolate; --x: 0; --y: 0; --reveal: 0;
+}
+/* Keep touch feedback on the chip itself, including during a long press. */
+.stack, .stack * {
+  -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none;
+  -webkit-user-select: none; user-select: none;
 }
 .stack::before, .stack::after {
   content: ""; position: absolute; inset: -4%; z-index: -1; pointer-events: none;
@@ -89,7 +93,7 @@ main:has(.hero) { overflow: clip }
 .stack-action { display: flex; inset-inline-end: 6% }
 .tilt-hint { display: none; inset-inline-start: 6%; block-size: 1.5rem }
 @media (hover: none) and (pointer: coarse) and (prefers-reduced-motion: no-preference) {
-  .stack button:enabled[aria-expanded=true] .tilt-hint { display: flex }
+  .stack button:enabled .tilt-hint { display: flex; pointer-events: none; opacity: clamp(0,(var(--reveal) - .65) * 3,1) }
 }
 .stack-action::before {
   content: "+"; content: "+" / ""; display: grid; place-content: center; border: 1px solid #53545a;
@@ -103,7 +107,7 @@ main:has(.hero) { overflow: clip }
 .stack [aria-expanded=true] .stack-action::before { content: "−"; content: "−" / "" }
 
 .assembly {
-  position: absolute; inset: 0; transform-style: preserve-3d;
+  position: absolute; inset: 0; transform-style: preserve-3d; pointer-events: none;
   /* The closed offset seats the lid on the base at the camera's elevation. */
   --spread: calc(2.2cqi + 33.3cqi * var(--reveal));
   --depth: calc(6cqi * var(--reveal));
@@ -114,7 +118,7 @@ main:has(.hero) { overflow: clip }
   position: absolute; inset: 0; margin: auto; display: block; inline-size: 73%; aspect-ratio: 1040 / 676;
   transform: translate3d(0,calc(var(--layer) * var(--spread)),calc(-1 * var(--layer) * var(--depth)));
 }
-.plate img { display: block; inline-size: 100%; block-size: auto }
+.plate img { display: block; inline-size: 100%; block-size: auto; -webkit-user-drag: none }
 .lid { --layer: -1; z-index: 3; filter: drop-shadow(0 1.3cqi 1.5cqi #05060ac9) }
 .die { --layer: 0; z-index: 2; opacity: calc(9 * var(--reveal)); filter: drop-shadow(0 1.8cqi 1.8cqi #030107cc) }
 .substrate { --layer: 1; z-index: 1; filter: drop-shadow(0 2.5cqi 2cqi #000b) }
@@ -207,16 +211,43 @@ main:has(.hero) { overflow: clip }
 .eyebrow::before { content: ""; inline-size: 1.5rem; block-size: 2px; background: currentColor }
 .examples { padding-block: 6rem }
 .examples h2, .onward h2, article h1 { font-size: clamp(2rem, 1.25rem + 2vw, 3.15rem); font-weight: 620; letter-spacing: -.045em; line-height: 1.15; margin-block-start: .92rem }
-.picker { display: flex; gap: 1.9rem; border-block-end: 1px solid var(--line); margin-block-start: 2rem }
-.picker button { color: var(--muted); padding-block: 1rem; font-weight: 550; font-size: .98rem }
-.picker button[aria-pressed=true] { color: var(--accent); box-shadow: 0 2px var(--accent) }
+.picker { position: relative; display: flex; gap: 1.9rem; border-block-end: 1px solid var(--line); margin-block-start: 2rem }
+.picker::after {
+  content: ""; position: absolute; inset: auto auto -1px 0; block-size: 2px; background: var(--accent);
+  inline-size: var(--marker-width); transform: translateX(var(--marker-x));
+}
+.picker button { color: var(--muted); padding-block: 1rem; font-weight: 550; font-size: .98rem; -webkit-tap-highlight-color: transparent }
 .picker button:hover { color: var(--fg) }
+.picker button[aria-pressed=true] { color: var(--accent) }
+/* Share one grid cell so switching examples never changes the section height. */
+.picker:not([hidden]) + .samples { display: grid; grid-template-columns: minmax(0,1fr) }
+.samples .sample { grid-area: 1 / 1; align-self: start }
+.sample[inert] { visibility: hidden; pointer-events: none }
 .sample { display: grid; grid-template-columns: 2fr minmax(0, 3fr); gap: 3rem; margin-block-start: 2.4rem }
+.sample > div { min-inline-size: 0 }
 .sample h3 { font-size: 1.6rem; letter-spacing: -.035em; font-weight: 620 }
 .sample p { font-size: 1.08rem }
 .sample .snippet { margin: 0 0 .8rem }
 .more { color: var(--accent); font-weight: 520; margin-block-start: 1.4rem; gap: .6rem; inline-size: fit-content }
 .source { font: .82rem var(--mono); color: var(--muted); gap: .45rem; padding-block: .38rem; inline-size: fit-content }
+@media (prefers-reduced-motion: no-preference) {
+  .picker[data-animated]::after { transition: transform .32s cubic-bezier(.22,1,.36,1), inline-size .26s ease-out }
+  .picker button { transition: color .16s, transform .16s }
+  .picker button:active { transform: translateY(2px) }
+  .sample[inert] > div { opacity: 0; transform: translateX(1.4rem) }
+  .sample[data-before] > div { transform: translateX(-1.4rem) }
+  .picker[data-animated] + .samples .sample[inert] { transition: visibility 0s .11s }
+  .picker[data-animated] + .samples .sample[inert] > div { transition: opacity .11s, transform .15s ease-in }
+  .picker[data-animated] + .samples .sample:not([inert]) > div {
+    transition: opacity .22s .08s, transform .32s cubic-bezier(.22,1,.36,1) .08s;
+  }
+  .picker[data-animated] + .samples .sample:not([inert]) > div:last-child { transition-delay: .12s }
+  :is(.button.primary, .more, .source) svg { transition: transform .2s ease-out }
+  :is(.button.primary, .more):is(:hover,:focus-visible) svg { transform: translateX(.25rem) }
+  .source:is(:hover,:focus-visible) svg { transform: translate(2px,-2px) }
+  #notice:not(:empty) { animation: notice-in .2s ease-out }
+  @keyframes notice-in { from { opacity: 0; translate: 0 .45rem } }
+}
 .onward { display: flex; justify-content: space-between; gap: 1.5rem; align-items: center; flex-wrap: wrap; padding-block: 3.8rem }
 .onward h2 { font-size: 2rem; margin: 0 }
 .onward p { max-inline-size: none }
@@ -353,5 +384,5 @@ dialog p { color: var(--muted); font-size: .85rem; margin: 1rem .5rem .5rem }
   .hero h1 { font-size: clamp(2rem, .55rem + 8vw, 2.5rem) }
 }
 @media(prefers-reduced-motion:reduce){
-  a, button, .features svg:last-child { transition: none }
+  a, button, a svg, .picker::after, .sample, .sample > div { transition: none }
 }

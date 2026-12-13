@@ -12,8 +12,10 @@ from urllib.parse import unquote, urlsplit
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = HERE / "dist"
-STACK_VERSION = hashlib.sha256((HERE / "assets/stack.js").read_bytes()).hexdigest()[:10]
-CSS_VERSION = hashlib.sha256((HERE / "assets/site.css").read_bytes()).hexdigest()[:10]
+ASSET_VERSION = {
+    name: hashlib.sha256((HERE / "assets" / name).read_bytes()).hexdigest()[:10]
+    for name in ("site.css", "site.js", "stack.js")
+}
 REPO = "https://github.com/Perdixky/zigexec"
 VERSION = "v" + re.search(r'\.version = "([^"]+)"', (ROOT / "build.zig.zon").read_text())[1]
 ZIG = (ROOT / ".zigversion").read_text().strip()
@@ -163,12 +165,13 @@ def homepage(t, root):
           <span>Receiver<small>{t('Handles results', '处理结果')}</small></span>
         </span>
       </div>
-      <script type="module" src="{root}assets/stack.js?v={STACK_VERSION}"></script>
+      <script type="module" src="{root}assets/stack.js?v={ASSET_VERSION['stack.js']}"></script>
     </div>
     <div class="band"><div class="features wrap">{features}</div></div>
     <section id="examples" class="wrap examples">
       <div class="eyebrow">{t('Examples','示例')}</div><h2>{t('How the pieces fit','从代码看任务组合')}</h2>
-      <div class="picker" hidden></div>{''.join(examples)}
+      <div class="picker" hidden></div>
+      <div class="samples">{''.join(examples)}</div>
     </section>
     <div class="band"><div class="wrap onward"><div><h2>{t('Moving to 0.2?','准备升级到 0.2？')}</h2>
       <p>{t('Learn when a queued message changes hands and how to reuse its storage.', '了解消息何时移交所有权，以及如何复用缓冲区。')}</p></div>
@@ -275,8 +278,8 @@ def render(key, t, articles):
   <link rel="alternate" hreflang="zh-CN" href="{SITE}zh/{route(key)}">
   <link rel="icon" href="{root}assets/mark.svg">
   <link rel="preload" as="font" href="{root}assets/geist.woff2" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="{root}assets/site.css?v={CSS_VERSION}">
-  <script type="module" src="{root}assets/site.js"></script>
+  <link rel="stylesheet" href="{root}assets/site.css?v={ASSET_VERSION['site.css']}">
+  <script type="module" src="{root}assets/site.js?v={ASSET_VERSION['site.js']}"></script>
 </head>
 <body data-base="{base}">
 <header><a class="skip" href="#content">{t('Skip to content','跳至正文')}</a>

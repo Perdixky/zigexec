@@ -26,21 +26,38 @@ for (const button of document.querySelectorAll('[data-copy]')) {
 const picker = document.querySelector('.picker');
 if (picker) {
   const samples = [...document.querySelectorAll('.sample')];
-  const buttons = samples.map(sample => {
+  let active = 0;
+  const buttons = samples.map((sample, index) => {
     const button = document.createElement('button');
     button.textContent = sample.querySelector('h3').textContent;
-    button.addEventListener('click', () => select(sample));
+    button.addEventListener('click', () => {
+      if (index === active) return;
+      picker.dataset.animated = '';
+      select(index);
+    });
     picker.append(button);
     return button;
   });
-  function select(active) {
-    samples.forEach((sample, i) => {
-      sample.hidden = sample !== active;
-      buttons[i].setAttribute('aria-pressed', String(sample === active));
-    });
+  function positionMarker() {
+    const button = buttons[active];
+    picker.style.setProperty('--marker-x', `${button.offsetLeft}px`);
+    picker.style.setProperty('--marker-width', `${button.offsetWidth}px`);
   }
-  select(samples[0]);
+  function select(index) {
+    active = index;
+    samples.forEach((sample, i) => {
+      sample.toggleAttribute('inert', i !== active);
+      sample.toggleAttribute('data-before', i < active);
+      buttons[i].setAttribute('aria-pressed', String(i === active));
+    });
+    positionMarker();
+  }
   picker.hidden = false;
+  select(0);
+  // Font loading and responsive spacing can both move the selected label.
+  const observer = new ResizeObserver(positionMarker);
+  observer.observe(picker);
+  buttons.forEach(button => observer.observe(button));
 }
 
 const chapters = document.querySelector('#chapters');

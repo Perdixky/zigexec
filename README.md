@@ -1,6 +1,6 @@
-# zigexec
+# [<img src="website/assets/mark.svg" alt="Visit the zigexec website" width="40" height="36" align="absmiddle">](https://perdixky.github.io/zigexec/) zigexec
 
-**English** · [简体中文](README.zh-CN.md)　 / 　[Website](https://perdixky.github.io/zigexec/) · [Docs](https://perdixky.github.io/zigexec/docs/) · [API](https://perdixky.github.io/zigexec/docs/reference/) · [v0.2.0](https://github.com/Perdixky/zigexec/releases/tag/v0.2.0)
+**[Visit website ↗](https://perdixky.github.io/zigexec/)** · [Docs](https://perdixky.github.io/zigexec/docs/) · [API](https://perdixky.github.io/zigexec/docs/reference/) · [v0.2.0](https://github.com/Perdixky/zigexec/releases/tag/v0.2.0)　 / 　**English** · [简体中文](README.zh-CN.md)
 
 **Compose concurrent tasks and asynchronous I/O in Zig.** On Linux, the same sender/receiver API schedules work on a thread pool, sets deadlines, reads files and handles TCP, UDP and Unix sockets.
 
