@@ -1,6 +1,8 @@
-"""Generate the three layers of the chip illustration. Run with Blender 5.3 in background mode."""
+"""Generate the chip mesh or three fallback images in Blender 5.3 background mode."""
 
+import gzip
 import math
+import struct
 import sys
 from pathlib import Path
 
@@ -11,6 +13,7 @@ args = sys.argv[sys.argv.index("--") + 1 :]
 out = Path(args[0]).resolve()
 out.mkdir(parents=True, exist_ok=True)
 quality = "draft" not in args
+web = "mesh" in args
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
 scene.render.engine = "CYCLES"
@@ -53,6 +56,8 @@ copper = material("Copper", (1, 0.255, 0.035), 0.78, 0.23, 0.33)
 amber = material("Amber", (1, 0.205, 0.006), 0.56, 0.24, 0.59)
 ink = material("Etch", (0.57, 0.60, 0.63), 0.35, 0.45, 0.42)
 layers = {"lid": [], "die": [], "substrate": []}
+centers = {"substrate": -1.185, "die": 0, "lid": 1.155}
+instances = {}
 
 
 def mesh(name, points, faces, mat, bevel=0):
@@ -66,7 +71,7 @@ def mesh(name, points, faces, mat, bevel=0):
     if bevel:
         modifier = ob.modifiers.new("Rounding", "BEVEL")
         modifier.width = bevel
-        modifier.segments = 5
+        modifier.segments = 2 if web else 5
         modifier.harden_normals = True
         ob.modifiers.new("Normals", "WEIGHTED_NORMAL")
     return ob
@@ -83,9 +88,11 @@ def extrude(name, path, z, thickness, mat, bevel=0.01):
 
 
 def array(name, positions, dims, mat):
+    positions = list(positions)
+    repeat = web and len(positions) >= 100
     vertices, faces = [], []
     a, b, c = (x / 2 for x in dims)
-    for x, y, z in positions:
+    for x, y, z in ([(0, 0, 0)] if repeat else positions):
         offset = len(vertices)
         vertices.extend(
             (x + u, y + v, z + w)
@@ -103,7 +110,10 @@ def array(name, positions, dims, mat):
                 (3, 0, 4, 7),
             ]
         )
-    return mesh(name, vertices, faces, mat)
+    obj = mesh(name, vertices, faces, mat)
+    if repeat:
+        instances[obj] = positions
+    return obj
 
 
 def sides(edge):
@@ -130,20 +140,20 @@ def pin_grid():
         (math.cos(i * math.tau / 12), math.sin(i * math.tau / 12)) for i in range(12)
     ]
     verts, faces = [], []
-    for i in range(-9, 10):
-        for j in range(-9, 10):
-            if (i, j) == (9, 9):
-                continue
-            for row, (r, z) in enumerate(profile):
-                k = len(verts)
-                verts.extend((i * 0.216 + r * x, j * 0.216 + r * y, z) for x, y in ring)
-                if row == 0:
-                    faces.append(list(reversed(range(k, k + 12))))
-                else:
-                    for a in range(12):
-                        b = (a + 1) % 12
-                        faces.append((k + a - 12, k + b - 12, k + b, k + a))
+    grid = [(i * 0.216, j * 0.216, 0) for i in range(-9, 10) for j in range(-9, 10) if (i, j) != (9, 9)]
+    for u, v, _ in ([(0, 0, 0)] if web else grid):
+        for row, (r, z) in enumerate(profile):
+            k = len(verts)
+            verts.extend((u + r * x, v + r * y, z) for x, y in ring)
+            if row == 0:
+                faces.append(list(reversed(range(k, k + 12))))
+            else:
+                for a in range(12):
+                    b = (a + 1) % 12
+                    faces.append((k + a - 12, k + b - 12, k + b, k + a))
     pins = mesh("Pin grid", verts, faces, gold)
+    if web:
+        instances[pins] = grid
     for face in pins.data.polygons:
         face.use_smooth = len(face.vertices) == 4
 
@@ -365,6 +375,53 @@ for layer, build in [("substrate", substrate), ("die", die), ("lid", lid)]:
     build()
 
 
+def export_mesh():
+    """Bake bevels, lettering and materials into one interleaved WebGL buffer."""
+    deps = bpy.context.evaluated_depsgraph_get()
+    batches = {None: bytearray()}
+    # Each position is relative to its plate, in 1/10000 Blender units.
+    for level, (name, center) in enumerate(centers.items(), -1):
+        for obj in layers[name]:
+            evaluated = obj.evaluated_get(deps)
+            geom = evaluated.to_mesh()
+            batch = batches.setdefault(obj if obj in instances else None, bytearray())
+            world = evaluated.matrix_world
+            rotation = world.to_3x3().inverted().transposed()
+            inputs = obj.active_material.node_tree.nodes.get("Principled BSDF").inputs
+            color = inputs["Base Color"].default_value[:3]
+            surface = [round(c ** (1 / 2.2) * 255) for c in color]
+            surface.append(round(inputs["Roughness"].default_value * 255))
+            metal = round(inputs["Metallic"].default_value * 127)
+            vertices = []
+            for loop in geom.loops:
+                p = world @ geom.vertices[loop.vertex_index].co
+                p.z -= center
+                n = (rotation @ loop.normal).normalized()
+                vertices.append(struct.pack(
+                    "<4h4b4B", *(round(v * 10000) for v in p), level,
+                    *(round(v * 127) for v in n), metal, *surface,
+                ))
+            for face in geom.loop_triangles:
+                for i in face.loops:
+                    batch.extend(vertices[i])
+            evaluated.to_mesh_clear()
+    # Store one copy of repeated parts such as pins plus their grid of offsets.
+    data = bytearray()
+    for obj, batch in batches.items():
+        offsets = instances[obj] if obj else [(0, 0, 0)]
+        data.extend(struct.pack("<II", len(batch) // 16, len(offsets)))
+        data.extend(batch)
+        for offset in offsets:
+            v = obj.matrix_world.to_3x3() @ Vector(offset) if obj else offset
+            data.extend(struct.pack("<3f", *v))
+    (out / "chip.bin").write_bytes(gzip.compress(data, mtime=0))
+
+
+if web:
+    export_mesh()
+    sys.exit(0)
+
+
 def aim(ob, position, target=(0, 0, 0)):
     ob.location = position
     ob.rotation_euler = (
@@ -401,7 +458,7 @@ cam = bpy.context.object
 scene.camera = cam
 cam.data.type = "ORTHO"
 cam.data.ortho_scale = 6.12
-for name, height in [("lid", 1.155), ("die", 0), ("substrate", -1.185)]:
+for name, height in centers.items():
     for key, objects in layers.items():
         for obj in objects:
             obj.visible_camera = key == name

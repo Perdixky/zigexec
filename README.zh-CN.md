@@ -1,6 +1,16 @@
-# [<img src="website/assets/mark.svg" alt="访问 zigexec 中文官网" width="40" height="36" align="absmiddle">](https://perdixky.github.io/zigexec/zh/) zigexec
+<p align="center">
+  <a href="https://perdixky.github.io/zigexec/zh/"><img src="website/assets/mark.svg" alt="访问 zigexec 中文官网" width="180" height="162"></a>
+</p>
 
-**[进入官网 ↗](https://perdixky.github.io/zigexec/zh/)** · [文档](https://perdixky.github.io/zigexec/zh/docs/) · [API](https://perdixky.github.io/zigexec/zh/docs/reference/) · [v0.2.0](https://github.com/Perdixky/zigexec/releases/tag/v0.2.0)　 / 　[English](README.md) · **简体中文**
+# zigexec
+
+[![Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-e87a23?logo=zig&logoColor=white)](.zigversion)
+[![MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-78a629)](LICENSE)
+[![官网部署状态](https://img.shields.io/github/actions/workflow/status/Perdixky/zigexec/pages.yml?branch=main&label=pages&logo=github)](https://github.com/Perdixky/zigexec/actions/workflows/pages.yml)
+[![查看中文文档](https://img.shields.io/badge/view-documentation-007ec6)](https://perdixky.github.io/zigexec/zh/docs/)
+[![最新发布版](https://img.shields.io/github/v/release/Perdixky/zigexec?color=7861cc)](https://github.com/Perdixky/zigexec/releases/latest)
+
+**[进入官网 ↗](https://perdixky.github.io/zigexec/zh/)** · [API](https://perdixky.github.io/zigexec/zh/docs/reference/)　 / 　[English](README.md) · **简体中文**
 
 **在 Zig 中组合并发任务和异步 I/O。** zigexec 面向 Linux。你可以用同一套 sender/receiver 接口调度线程池任务、设置超时、读写文件，或处理 TCP、UDP 和 Unix 套接字。
 

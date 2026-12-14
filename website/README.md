@@ -27,14 +27,17 @@ The Latin font subsets come from Fontsource. The [Geist](assets/geist-LICENSE.tx
 
 ## Rebuild the illustration
 
-The homepage shows an exploded chip package. Blender 5.3 renders the metal lid, patterned silicon die and substrate with a pin grid as three transparent WebP files. The images are checked in, so a normal site build only needs Python and Pandoc. To change the geometry, materials or lighting, edit [render_stack.py](render_stack.py) and run
+The homepage uses a WebGL 2 mesh and three transparent WebP images. Both come from the same Blender 5.3 scene in [render_stack.py](render_stack.py). All four files are checked in, so a normal site build only needs Python and Pandoc. After changing the geometry, run
 
 ```sh
+blender -b --factory-startup --python-exit-code 1 --python website/render_stack.py -- website/assets mesh
 blender -b --factory-startup --python-exit-code 1 --python website/render_stack.py -- website/assets
 python3 website/build.py
 ```
 
-For a quick preview, replace `website/assets` with `website/dist/draft draft` to render smaller PNG files. Keep the shared camera angle and aspect ratio across the three layers. The highlights in [site.css](assets/site.css) use the lid and die images as masks.
+The first command exports `chip.bin`, a gzip-compressed vertex buffer. Pins and pads share geometry and have separate instance offsets. [chip.js](assets/chip.js) draws the mesh with depth testing, moving reflections and multisampling when available. It caps the drawing buffer at 1600 pixels wide and reduces the resolution during sustained slow frames, restoring full detail when motion stops.
+
+The second command renders the fallback images. For a quick preview, replace `website/assets` in that command with `website/dist/draft draft` to render smaller PNG files. The image stack stays interactive while the mesh loads and when WebGL is unavailable or loses its context.
 
 ## Check the interaction
 
@@ -44,3 +47,5 @@ The lid, die and substrate represent Sender, Operation and Receiver. [stack.js](
 - On a phone, start at the top with the chip closed. Scroll down slowly. It should open gradually, reach full separation at the center of the screen and close again as it moves past the center. Hold and drag to tilt it, then release to let it settle back. A quick vertical swipe should still scroll the page. Neither gesture should highlight the artwork or select its labels.
 - Tap or use Enter or Space to toggle the view. Escape closes it. With reduced motion enabled, only explicit controls should open the chip.
 - Switch between examples in both directions. The underline should follow the selected label, with the explanation and code sliding into place in sequence. The section below should stay put. With reduced motion enabled, the switch should be immediate.
+- Open search and the chapter list on a narrow screen. Check keyboard focus after closing search and verify that the collapsed list skips hidden links.
+- Block `chip.bin` and reload to test the fallback. Check the three labels and controls again. With JavaScript disabled, the closed package and all three examples should remain visible.

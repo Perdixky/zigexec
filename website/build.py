@@ -15,7 +15,7 @@ ROOT = HERE.parent
 OUT = HERE / "dist"
 ASSET_VERSION = {
     name: hashlib.sha256((HERE / "assets" / name).read_bytes()).hexdigest()[:10]
-    for name in ("site.css", "site.js", "stack.js")
+    for name in ("site.css", "site.js", "stack.js", "chip.js", "chip.bin")
 }
 REPO = "https://github.com/Perdixky/zigexec"
 VERSION = "v" + re.search(r'\.version = "([^"]+)"', (ROOT / "build.zig.zon").read_text())[1]
@@ -142,6 +142,8 @@ def homepage(t, root):
       </div>
       <div class="stack">
         <button type="button" aria-controls="layers" aria-expanded="false" aria-describedby="chip-description" disabled>
+          <canvas hidden aria-hidden="true" data-renderer="{root}assets/chip.js?v={ASSET_VERSION['chip.js']}"
+                  data-mesh="{root}assets/chip.bin?v={ASSET_VERSION['chip.bin']}"></canvas>
           <span class="assembly" aria-hidden="true">
             <span class="plate lid"><img src="{root}assets/lid.webp" width="1040" height="676" alt="" draggable="false" fetchpriority="high"></span>
             <span class="plate die"><img src="{root}assets/die.webp" width="1040" height="676" alt="" draggable="false"></span>
@@ -238,7 +240,7 @@ def docs(key, t, articles, base):
       <div class="sidebar">
         <button type="button" class="find" hidden>{icon('search')}{label}<kbd>⌘ K</kbd></button>
         <button type="button" class="disclose" hidden aria-expanded="false" aria-controls="chapters">{icon('menu')}{t('Chapters','目录')}</button>
-        <nav id="chapters" aria-label="{t('Chapters','文档目录')}">{sidebar}</nav>
+        <div class="chapter-panel"><nav id="chapters" aria-label="{t('Chapters','文档目录')}">{sidebar}</nav></div>
       </div>
       <article>
         <div class="eyebrow">zigexec · {t('Development','开发版')}</div>

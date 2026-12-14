@@ -12,6 +12,7 @@
   --mono: Mono, ui-monospace, monospace;
   --width: 75rem;
   --gutter: clamp(1.25rem, 6.5vw, 7rem);
+  --ease: cubic-bezier(.2,.75,.24,1);
   background: var(--bg);
   color: var(--fg);
   font-family: Geist, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
@@ -42,9 +43,11 @@ header { border-block-end: 1px solid var(--line); background: var(--bg); positio
 .bar :is(nav,.tools), footer a:not(.brand) { font-size: .923rem; font-weight: 500; color: #bcbec6 }
 .bar nav a { position: relative; min-block-size: 2.75rem; block-size: 100% }
 .bar nav a[aria-current] { color: var(--fg) }
-.bar nav a[aria-current]::after {
+.bar nav a::after {
   content: ""; position: absolute; inset: auto 0 -1px; block-size: 2px; background: var(--accent);
+  transform: scaleX(0);
 }
+.bar nav a:is([aria-current],:hover,:focus-visible)::after { transform: scaleX(1) }
 :where(.bar, footer, aside, .sidebar) a:hover, .source:hover, .more:hover, button:hover { color: white }
 .tools { gap: 1.55rem }
 .tools a, footer a:not(.brand) { gap: .48rem; min-block-size: 2.5rem }
@@ -106,6 +109,16 @@ main:has(.hero) { overflow: clip }
 .stack [aria-expanded=true] .stack-action span:first-child { display: none }
 .stack [aria-expanded=true] .stack-action::before { content: "−"; content: "−" / "" }
 
+.stack canvas {
+  position: absolute; inset: 0; inline-size: 100%; block-size: 100%; pointer-events: none;
+  /* Keep the soft shadow behind the drawing buffer, never filter the geometry. */
+  --center: calc(50% - 8% * var(--reveal));
+  background:
+    radial-gradient(ellipse 28% 13% at var(--center) calc(62% - 36% * var(--reveal)), #020306b3, transparent),
+    radial-gradient(ellipse 27% 14% at var(--center) 58%, #030508d6, transparent),
+    radial-gradient(ellipse 36% 15% at var(--center) calc(69% + 19% * var(--reveal)), #030305de, transparent);
+}
+.stack canvas:not([hidden]) + .assembly { display: none }
 .assembly {
   position: absolute; inset: 0; transform-style: preserve-3d; pointer-events: none;
   /* The closed offset seats the lid on the base at the camera's elevation. */
@@ -140,7 +153,8 @@ main:has(.hero) { overflow: clip }
 }
 .legend > span {
   position: absolute; inset-inline-start: calc(79% - 7% * var(--reveal)); transform: translateY(-50%); text-align: start;
-  opacity: calc((var(--reveal) - var(--start)) * 2.7);
+  --progress: clamp(0, (var(--reveal) - var(--start)) * 2.7, 1);
+  opacity: var(--progress);
 }
 /* Let the line endpoints follow the tilt while keeping the text upright. */
 .legend > span:nth-child(1) { --start: .36; --leader: calc(13cqi - 5.5cqi * var(--x)); top: calc(47% - 29.25% * var(--reveal)) }
@@ -156,6 +170,10 @@ main:has(.hero) { overflow: clip }
   background: #ff9e60; border-radius: 50%; inline-size: .36em; aspect-ratio: 1; box-shadow: 0 0 .6rem #ff6a00;
 }
 @media(prefers-reduced-motion: no-preference) {
+  .legend > span::before { transform-origin: left; scale: var(--progress) 1 }
+  .legend small { opacity: clamp(0, var(--progress) * 1.5 - .5, 1); translate: 0 calc(.6em * (1 - var(--progress))) }
+  .stack-action::before { transition: rotate .32s var(--ease), color .18s, border-color .18s }
+  .stack [aria-expanded=true] .stack-action::before { rotate: 180deg }
   .stack::before { transform: translate(calc(var(--x) * 6%),calc(var(--y) * 7%)) }
   .stack::after { transform: translate(calc(var(--x) * -2%),calc(var(--y) * -2%)) rotate(calc(var(--x) * -10deg + var(--y) * 5deg)) }
   .stack button { perspective: 155cqi }
@@ -166,7 +184,7 @@ main:has(.hero) { overflow: clip }
   .die::after { opacity: calc(var(--reveal) * .6) }
 }
 @container (max-width: 32rem) {
-  .stack-action, .tilt-hint { inset-block-end: 0; font-size: .7rem }
+  .stack-action, .tilt-hint { inset-block-end: -.45rem; font-size: .7rem }
   .legend { font-size: clamp(.72rem,3.45cqi,.94rem) }
 }
 @container (max-width: 21rem) {
@@ -372,7 +390,10 @@ dialog p { color: var(--muted); font-size: .85rem; margin: 1rem .5rem .5rem }
   .reader { padding-block: 1.1rem 3rem; gap: 1.8rem }
   .sidebar { position: static; max-block-size: none; display: grid; gap: .6rem; grid-template-columns: 1fr auto; padding-inline: .25rem }
   .find { margin: 0 }
-  #chapters { grid-column: 1/-1; margin-block-start: 1rem }
+  .chapter-panel { grid-column: 1/-1; display: grid; grid-template-rows: 1fr }
+  .disclose[aria-expanded=false] + .chapter-panel { grid-template-rows: 0fr }
+  #chapters { min-block-size: 0; overflow: clip }
+  #chapters h2:first-child { padding-block-start: 1rem }
   pre { font-size: .8rem; padding: 1rem }
   .pager { font-size: .918rem }
   footer .wrap { gap: .8rem }
@@ -382,6 +403,95 @@ dialog p { color: var(--muted); font-size: .85rem; margin: 1rem .5rem .5rem }
   .button, .button.primary { font-size: .82rem; padding-inline: .65rem; gap: .4rem }
   .bar nav a { font-size: .8rem }
   .hero h1 { font-size: clamp(2rem, .55rem + 8vw, 2.5rem) }
+}
+/* Keep motion opt-in. Anchor links, focus and all text also work without it. */
+@media screen and (prefers-reduced-motion: no-preference) {
+  :root { scroll-behavior: smooth }
+  @view-transition { navigation: auto }
+  header { view-transition-name: masthead }
+  ::view-transition-group(*) { animation-duration: .22s }
+  ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .22s }
+  @keyframes arrive {
+    from { opacity: 0; translate: 0 .85rem }
+  }
+  @keyframes settle {
+    from { opacity: 0; scale: .94 }
+  }
+  .intro > *, article > :is(.eyebrow,h1) { animation: arrive .52s var(--ease) backwards }
+  .intro h1, article h1 { animation-delay: 50ms }
+  .intro p { animation-delay: 110ms }
+  .intro .actions { animation-delay: 170ms }
+  .stack button { animation: settle .65s var(--ease) backwards }
+  .stack-action span { animation: arrive .22s var(--ease) }
+  .bar nav a::after { transition: transform .26s var(--ease) }
+  .brand img, .tools a svg, .button svg, .features svg:first-child, .codebar svg {
+    transition: transform .32s var(--ease);
+  }
+  .brand:is(:hover,:focus-visible) img { transform: translateX(.14em) skewX(-10deg) }
+  .github:hover svg:last-child { transform: translate(2px,-2px) }
+  .tools [lang]:hover svg, .button:not(.primary):hover svg { transform: rotate(-12deg) }
+  .button, .tools .github {
+    transition: background-color .18s, border-color .18s, translate .25s var(--ease), scale .18s;
+  }
+  .button:is(:hover,:focus-visible), .tools .github:hover { translate: 0 -2px }
+  .button:active, .tools .github:active { scale: .97; translate: none }
+  .features h2, .features svg:last-child { transition: color .24s, transform .26s var(--ease) }
+  .features a::before {
+    content: ""; position: absolute; inset: -1px 0 auto; block-size: 2px;
+    background: var(--accent); transform: scaleX(0); transform-origin: left;
+    transition: transform .38s var(--ease);
+  }
+  .features a:is(:hover,:focus-visible)::before { transform: scaleX(1) }
+  .features a:is(:hover,:focus-visible) svg:first-child { transform: translateY(-.16em) scale(1.08) }
+  .snippet, .find, .disclose { transition: border-color .24s, background-color .24s }
+  :is(.snippet:focus-within, .snippet:hover, .find:hover, .disclose:hover) { border-color: #575961 }
+  .codebar button:hover svg { transform: translateY(-2px) }
+  .codebar button:active svg { transform: scale(.84) }
+  .chapter-panel { transition: grid-template-rows .32s var(--ease) }
+  #chapters { transition: opacity .21s, translate .3s var(--ease) }
+  #chapters[inert] { opacity: 0; translate: 0 -.55rem }
+  .reader nav a, .pager a { transition: background-color .2s, color .2s, translate .25s var(--ease) }
+  .reader :is(.sidebar, .toc) a:hover, .pager a:hover { translate: .2rem 0 }
+  .reader .sidebar a:hover { background-color: #232326 }
+  .pager a:first-child:not(:only-child):hover { translate: -.2rem 0 }
+  tbody tr { transition: background-color .16s }
+
+  /* Keep the first line readable even when a reader stops mid-scroll. */
+  @supports ((animation-timeline: view()) and (animation-range: entry)) {
+    @keyframes rise {
+      from { opacity: .38; translate: 0 1.1rem }
+    }
+    .features a, .examples > *, .onward > *, article :is(.snippet,.table-scroll,.pager) {
+      animation: rise auto var(--ease) backwards;
+      animation-timeline: view();
+      animation-range: entry 0% entry min(var(--travel, 7rem), 100%);
+    }
+    .features a:nth-child(2) { --travel: 9rem }
+    .features a:nth-child(3) { --travel: 11rem }
+    .samples { --travel: 10rem }
+    @keyframes read { from { transform: scaleX(0) } }
+    header:has(+ .reader)::after {
+      content: ""; position: absolute; inset: auto 0 -1px; block-size: 2px;
+      background: linear-gradient(90deg,#bb5012,var(--accent)); transform-origin: left;
+      animation: read auto linear both; animation-timeline: scroll(root);
+    }
+  }
+}
+dialog, dialog::backdrop {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: .1s;
+  transition-timing-function: var(--ease);
+  transition-behavior: allow-discrete;
+}
+@media (prefers-reduced-motion: no-preference) {
+  dialog, dialog::backdrop { transition-duration: .2s }
+  dialog { --start: translateY(-.7rem) scale(.985); transform: var(--start) }
+}
+dialog[open]:not([data-closing]), dialog[open]:not([data-closing])::backdrop { opacity: 1; transform: none }
+@starting-style {
+  dialog[open]:not([data-closing]) { opacity: 0; transform: var(--start, none) }
+  dialog[open]:not([data-closing])::backdrop { opacity: 0 }
 }
 @media(prefers-reduced-motion:reduce){
   a, button, a svg, .picker::after, .sample, .sample > div { transition: none }

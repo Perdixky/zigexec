@@ -2,14 +2,19 @@
 const stage = document.querySelector('.stack');
 const toggle = stage.querySelector('button');
 const legend = stage.querySelector('.legend');
+const canvas = stage.querySelector('canvas');
+let drawChip;
 const motion = matchMedia('(prefers-reduced-motion: no-preference)');
 const touchScreen = matchMedia('(hover: none) and (pointer: coarse)');
 let pointer, override, frame, lastTime;
 let finger, hold, tilting = false;
 let x = 0, y = 0, reveal = 0;
 let goalX = 0, goalY = 0, goalReveal = 0;
+let velocity = 0;
+let visible = true;
 
 function render() {
+  if (visible) drawChip?.(x, y, reveal, frame != null);
   stage.style.setProperty('--x', x.toFixed(4));
   stage.style.setProperty('--y', y.toFixed(4));
   stage.style.setProperty('--reveal', reveal.toFixed(4));
@@ -21,17 +26,23 @@ function render() {
 }
 
 function paint(time) {
-  const elapsed = Math.max(0, Math.min(time - lastTime, 48));
+  const elapsed = Math.max(0, Math.min(time - lastTime, 80));
   lastTime = time;
-  const follow = 1 - Math.exp(-elapsed / 94);
+  const follow = 1 - Math.exp(-elapsed / (tilting ? 42 : 76));
   x += (goalX - x) * follow;
   y += (goalY - y) * follow;
-  reveal += (goalReveal - reveal) * follow;
-  const delta = Math.abs(x - goalX) + Math.abs(y - goalY) + Math.abs(reveal - goalReveal);
-  if (delta < .001) {
+  // Critically damped opening, preserving velocity when the pointer reverses.
+  const dt = elapsed / 55;
+  const distance = reveal - goalReveal;
+  const step = (velocity + distance) * dt;
+  reveal = goalReveal + (distance + step) * Math.exp(-dt);
+  velocity = (velocity - step) * Math.exp(-dt);
+  const delta = Math.abs(x - goalX) + Math.abs(y - goalY) + Math.abs(reveal - goalReveal) + Math.abs(velocity);
+  if (delta < .001 || !visible) {
     x = goalX;
     y = goalY;
     reveal = goalReveal;
+    velocity = 0;
     frame = null;
   } else {
     frame = requestAnimationFrame(paint);
@@ -47,7 +58,7 @@ function aim(amount, dx = 0, dy = 0) {
   if (!motion.matches) {
     cancelAnimationFrame(frame);
     frame = null;
-    x = y = 0;
+    x = y = velocity = 0;
     reveal = amount;
     render();
   } else if (frame == null && (goalReveal !== reveal || goalX !== x || goalY !== y)) {
@@ -62,7 +73,7 @@ function smooth(value) {
 }
 
 function track() {
-  if (!motion.matches || tilting || (!pointer && !touchScreen.matches)) return;
+  if (!visible || !motion.matches || tilting || (!pointer && !touchScreen.matches)) return;
   const bounds = stage.getBoundingClientRect();
   if (!pointer) {
     // Use the distance from the page top to alignment as the travel range.
@@ -138,6 +149,13 @@ function reset(event) {
 }
 
 toggle.disabled = false;
+new IntersectionObserver(([entry]) => {
+  visible = entry.isIntersecting;
+  if (visible) {
+    track();
+    render();
+  }
+}, {rootMargin: '60px'}).observe(stage);
 window.addEventListener('pointermove', event => {
   if (!motion.matches || touchScreen.matches || event.pointerType === 'touch') return;
   pointer = { x: event.clientX, y: event.clientY };
@@ -168,3 +186,12 @@ window.addEventListener('keydown', event => {
     aim(0);
   }
 });
+
+// Keep the interactive image stack until a full WebGL frame is ready.
+if (window.WebGL2RenderingContext && window.DecompressionStream) {
+  const renderer = new URL(canvas.dataset.renderer, document.baseURI);
+  import(renderer.href).then(async ({createChip}) => {
+    drawChip = await createChip(canvas, render);
+    render();
+  }).catch(error => console.warn('Using the image stack.', error));
+}
