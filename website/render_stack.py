@@ -58,6 +58,9 @@ ink = material("Etch", (0.57, 0.60, 0.63), 0.35, 0.45, 0.42)
 layers = {"lid": [], "die": [], "substrate": []}
 centers = {"substrate": -1.185, "die": 0, "lid": 1.155}
 instances = {}
+patterns = {"substrate": [], "die": []}
+pattern_faces = set()
+PAD_PITCH = 0.095
 
 
 def mesh(name, points, faces, mat, bevel=0):
@@ -87,12 +90,13 @@ def extrude(name, path, z, thickness, mat, bevel=0.01):
     return mesh(name, points, faces, mat, bevel)
 
 
-def array(name, positions, dims, mat):
-    positions = list(positions)
-    repeat = web and len(positions) >= 100
+def array(name, positions, dims, mat, *, pads=False):
     vertices, faces = [], []
     a, b, c = (x / 2 for x in dims)
-    for x, y, z in ([(0, 0, 0)] if repeat else positions):
+    for x, y, z in positions:
+        if web and pads:
+            patterns[layer].append((z + c, mat, x - a, y - b, 2 * a, 2 * b))
+            continue
         offset = len(vertices)
         vertices.extend(
             (x + u, y + v, z + w)
@@ -110,10 +114,8 @@ def array(name, positions, dims, mat):
                 (3, 0, 4, 7),
             ]
         )
-    obj = mesh(name, vertices, faces, mat)
-    if repeat:
-        instances[obj] = positions
-    return obj
+    if vertices:
+        return mesh(name, vertices, faces, mat)
 
 
 def sides(edge):
@@ -163,17 +165,19 @@ def substrate():
     extrude("Buried copper", outline(2.07, 0.11), -1.044, 0.014, copper, 0.004)
     extrude("Substrate", outline(2.07, 0.11), -0.995, 0.088, board, 0.013)
     extrude("Pad frame", outline(1.62, 0.065), -0.946, 0.014, gold, 0.005)
-    extrude("Silicon interposer", outline(1.60, 0.06), -0.93, 0.023, silicon, 0.007)
+    interposer = extrude("Silicon interposer", outline(1.60, 0.06), -0.93, 0.023, silicon, 0.007)
+    pattern_faces.add(interposer)
     array(
         "Landing pads",
         (
-            (i * 0.095, j * 0.095, -0.916)
+            (i * PAD_PITCH, j * PAD_PITCH, -0.916)
             for i in range(-16, 17)
             for j in range(-16, 17)
             if i and j
         ),
         (0.043, 0.043, 0.014),
         gold,
+        pads=True,
     )
     # Populate the perimeter with small passive components and fan-out traces.
     for side in range(4):
@@ -269,14 +273,18 @@ def die():
     extrude("Copper edge", outline(1.748, 0.047), -0.068, 0.045, copper, 0.012)
     extrude("Silicon", outline(1.763, 0.055), 0.005, 0.107, silicon, 0.012)
     extrude("Seal ring", outline(1.75, 0.044), 0.065, 0.024, amber, 0.006)
-    extrude("Die", outline(1.721, 0.05), 0.078, 0.014, ceramic, 0.005)
+    face = extrude("Die", outline(1.721, 0.05), 0.078, 0.014, ceramic, 0.005)
+    pattern_faces.add(face)
     pads = [
         (x, y, 0.087) for x, y in sides([(i * 0.063, -1.66) for i in range(-25, 26)])
     ]
-    array("Bond pads", pads, (0.042, 0.042, 0.012), gold)
+    array("Bond pads", pads, (0.042, 0.042, 0.012), gold, pads=True)
     planes = {}
 
     def rect(mat, z, x, y, w, h):
+        if web:
+            patterns[layer].append((0.087 + 0.002 * z, mat, x, y, w, h))
+            return
         points = planes.setdefault(mat, [])
         points.extend(
             (x + u, y + v, 0.087 + 0.002 * z)
@@ -375,6 +383,32 @@ for layer, build in [("substrate", substrate), ("die", die), ("lid", lid)]:
     build()
 
 
+def surface_bytes(mat):
+    inputs = mat.node_tree.nodes.get("Principled BSDF").inputs
+    color = inputs["Base Color"].default_value[:3]
+    return [round(c ** (1 / 2.2) * 255) for c in color] + [round(inputs["Roughness"].default_value * 255)]
+
+
+def bake_patterns():
+    """Pre-filter the coplanar details before they shrink to subpixel widths."""
+    import numpy as np
+
+    # Exactly 16 texels per contact pitch keeps each pad identical. Integrate
+    # at 4x per axis to preserve the coverage of even the narrowest wires.
+    size, span, samples = 640, 40 * PAD_PITCH, 4
+    side = size * samples
+    data = bytearray(struct.pack("<4sIf", b"ZXC1", size, span))
+    for name, background in [("substrate", silicon), ("die", ceramic)]:
+        surface = np.empty((side, side, 4), dtype=np.uint8)
+        surface[:] = surface_bytes(background)
+        for _, mat, x, y, w, h in sorted(patterns[name], key=lambda rect: rect[0]):
+            x0, y0, x1, y1 = [round((p / span + 0.5) * side) for p in (x, y, x + w, y + h)]
+            surface[y0:y1, x0:x1] = surface_bytes(mat)
+        blocks = surface.reshape(size, samples, size, samples, 4)
+        data.extend(blocks.mean(axis=(1, 3)).round().astype(np.uint8).tobytes())
+    return data
+
+
 def export_mesh():
     """Bake bevels, lettering and materials into one interleaved WebGL buffer."""
     deps = bpy.context.evaluated_depsgraph_get()
@@ -388,25 +422,26 @@ def export_mesh():
             world = evaluated.matrix_world
             rotation = world.to_3x3().inverted().transposed()
             inputs = obj.active_material.node_tree.nodes.get("Principled BSDF").inputs
-            color = inputs["Base Color"].default_value[:3]
-            surface = [round(c ** (1 / 2.2) * 255) for c in color]
-            surface.append(round(inputs["Roughness"].default_value * 255))
+            surface = surface_bytes(obj.active_material)
             metal = round(inputs["Metallic"].default_value * 127)
+            patterned = obj in pattern_faces
             vertices = []
             for loop in geom.loops:
                 p = world @ geom.vertices[loop.vertex_index].co
                 p.z -= center
                 n = (rotation @ loop.normal).normalized()
+                # Tag only the flat top. Leave chamfers and sidewalls untextured.
+                metal_tag = -metal if patterned and n.z > .999 else metal
                 vertices.append(struct.pack(
                     "<4h4b4B", *(round(v * 10000) for v in p), level,
-                    *(round(v * 127) for v in n), metal, *surface,
+                    *(round(v * 127) for v in n), metal_tag, *surface,
                 ))
             for face in geom.loop_triangles:
                 for i in face.loops:
                     batch.extend(vertices[i])
             evaluated.to_mesh_clear()
     # Store one copy of repeated parts such as pins plus their grid of offsets.
-    data = bytearray()
+    data = bake_patterns()
     for obj, batch in batches.items():
         offsets = instances[obj] if obj else [(0, 0, 0)]
         data.extend(struct.pack("<II", len(batch) // 16, len(offsets)))

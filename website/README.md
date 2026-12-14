@@ -35,7 +35,9 @@ blender -b --factory-startup --python-exit-code 1 --python website/render_stack.
 python3 website/build.py
 ```
 
-The first command exports `chip.bin`, a gzip-compressed vertex buffer. Pins and pads share geometry and have separate instance offsets. [chip.js](assets/chip.js) draws the mesh with depth testing, moving reflections and multisampling when available. It caps the drawing buffer at 1600 pixels wide and reduces the resolution during sustained slow frames, restoring full detail when motion stops.
+The first command uses Blender’s bundled NumPy to export `chip.bin`. The gzip stream contains a `ZXC1` header, two RGBA material maps and the vertex batches. Pins share geometry and have separate instance offsets. The exporter averages 16 samples per texel for the contacts and silicon wiring.
+
+[chip.js](assets/chip.js) filters these maps with mipmaps and, where available, anisotropic filtering. When the contact spacing approaches two display pixels, each group of four pads gradually becomes one larger dot to suppress moiré. The drawing buffer is capped at 1600 pixels wide. It can shrink during sustained slow frames without changing the grid density, then returns to full detail when motion stops.
 
 The second command renders the fallback images. For a quick preview, replace `website/assets` in that command with `website/dist/draft draft` to render smaller PNG files. The image stack stays interactive while the mesh loads and when WebGL is unavailable or loses its context.
 
@@ -44,6 +46,7 @@ The second command renders the fallback images. For a quick preview, replace `we
 The lid, die and substrate represent Sender, Operation and Receiver. [stack.js](assets/stack.js) measures the pointer against the fixed illustration area. The CSS variable `--reveal` runs from 0 (closed) to 1 (fully separated) and controls the spacing and label opacity.
 
 - On desktop, move the pointer from the introduction to the chip and back. The layers should separate gradually, then close as you move away.
+- Slowly tilt the open chip on a narrow screen and at 125% browser zoom. Check the pad grid and circuit traces for moving stripes. The lid, beveled edges and pins should stay sharp.
 - On a phone, start at the top with the chip closed. Scroll down slowly. It should open gradually, reach full separation at the center of the screen and close again as it moves past the center. Hold and drag to tilt it, then release to let it settle back. A quick vertical swipe should still scroll the page. Neither gesture should highlight the artwork or select its labels.
 - Tap or use Enter or Space to toggle the view. Escape closes it. With reduced motion enabled, only explicit controls should open the chip.
 - Switch between examples in both directions. The underline should follow the selected label, with the explanation and code sliding into place in sequence. The section below should stay put. With reduced motion enabled, the switch should be immediate.

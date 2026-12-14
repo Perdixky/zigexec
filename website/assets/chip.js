@@ -8,7 +8,7 @@ layout(location=3) in vec3 offset;
 uniform vec3 pose;
 out vec3 normal, local;
 out vec4 surface;
-out float metal, layer;
+flat out float metal, layer;
 
 void main() {
   float yaw = .627 + pose.x * .52;
@@ -37,8 +37,10 @@ const fragment = `#version 300 es
 precision highp float;
 in vec3 normal, local;
 in vec4 surface;
-in float metal, layer;
+flat in float metal, layer;
 uniform vec3 pose;
+uniform highp sampler2DArray patterns;
+uniform float span, footprint;
 out vec4 pixel;
 
 // Long softboxes reflected across the brushed lid, bevels and turned pins.
@@ -50,21 +52,43 @@ void main() {
   vec3 n = normalize(normal);
   vec3 r = reflect(vec3(0.,0.,-1.), n);
   float top = smoothstep(.55, .74, n.y);
-  float rough = surface.w;
-  vec3 base = surface.rgb;
   vec2 uv = local.xy;
+  vec2 coords = uv / span + .5;
+  vec2 dx = dFdx(coords), dy = dFdy(coords);
+  vec4 material = surface;
+  float metallic = abs(metal);
+  if (metal < 0.) {
+    // Choose detail in display pixels so adaptive resolution cannot switch
+    // the pattern while dragging. Never undersample the drawing buffer.
+    const float pitches = 40.;
+    float pitchPerPixel = pitches * max(length(dx), length(dy)) * footprint;
+    float group = smoothstep(.45, .76, pitchPerPixel);
+    float filterWidth = max(1., footprint) * (layer < -.5 ? 1. + .4 * group : .83);
+    material = textureGrad(patterns, vec3(coords, layer + 1.), dx * filterWidth, dy * filterWidth);
+    if (layer < -.5 && group > 0.) {
+      // Below two pixels per pitch, represent each 2x2 group by one contact
+      // at its centre. Reuse the inner eight rows of each quadrant.
+      vec2 coarse = .5 + uv / (2. * span) + sign(uv) * (.25 / pitches);
+      float scale = .54 * max(1., footprint);
+      vec4 grouped = textureGrad(patterns, vec3(coarse, 0.), dx * scale, dy * scale);
+      material = mix(material, grouped, .78 * group);
+    }
+    metallic = .8;
+  }
+  float rough = material.w;
+  vec3 base = material.rgb;
   float light = .19 + .44 * max(dot(n, normalize(vec3(-.4,.8,.45))), 0.);
   float band = uv.x + uv.y * .31 + pose.x * 1.04 + pose.y * .6;
   float key = strip(band + 1.76, rough * 1.13);
   float fill = strip(band - 2.6, rough * 1.9);
-  vec3 tint = mix(vec3(1.), base, metal * .82);
+  vec3 tint = mix(vec3(1.), base, metallic * .82);
   vec3 spec = vec3(.96,1.,1.08) * strip(r.x + .77, rough * .6)
             + vec3(.84,.9,1.) * strip(r.x - .58, rough * .48)
             + vec3(1.,.40,.14) * strip(r.y + .37, .09);
   spec += .45 * strip(r.y - .52, .07);
-  vec3 color = base * light + spec * tint * metal * (1. - top);
+  vec3 color = base * light + spec * tint * metallic * (1. - top);
   vec3 sky = vec3(.83,.91,1.);
-  color += sky * (.93 * key + .34 * fill) * top * metal;
+  color += sky * (.93 * key + .34 * fill) * top * metallic;
   if (layer > .5) {
     // The enamel Z and laser markings retain their colour under the light.
     float rim = max(abs(uv.x), abs(uv.y));
@@ -83,7 +107,11 @@ void main() {
     float edge = max(abs(uv.x), abs(uv.y));
     float shade = mix(.14, 1., smoothstep(1.68, 2.15, edge));
     color *= mix(shade, 1., smoothstep(0., .55, pose.z));
-    if (local.z > .26 && base.r > .95) color *= vec3(1.38, 1.03, .74);
+    if (metal < 0.) {
+      // Keep the gold contribution proportional to the filtered pad coverage.
+      float gold = clamp((base.r - surface.r) / (1. - surface.r), 0., 1.);
+      color += gold * vec3(.28, .046, -.05);
+    }
     if (local.z < .03) {
       color = (base * (.32 + .4 * n.z) + spec * tint * .68) *
               (.26 + .74 * smoothstep(1.5, 1.95, edge)) * (1. - smoothstep(-.28, .06, local.z) * .8);
@@ -112,16 +140,34 @@ function pipeline(gl, mesh) {
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
   gl.useProgram(program);
   const pose = gl.getUniformLocation(program, 'pose');
+  const footprint = gl.getUniformLocation(program, 'footprint');
+  // The exporter packs two RGBA material maps before the vertex batches.
+  const header = new DataView(mesh);
+  if (header.getUint32(0) !== 0x5a584331) throw Error('Unknown chip format'); // ZXC1
+  const size = header.getUint32(4, true);
+  gl.uniform1f(gl.getUniformLocation(program, 'span'), header.getFloat32(8, true));
+  const maps = new Uint8Array(mesh, 12, 2 * size * size * 4);
+  const target = gl.TEXTURE_2D_ARRAY;
+  gl.bindTexture(target, gl.createTexture());
+  gl.texImage3D(target, 0, gl.RGBA8, size, size, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, maps);
+  gl.generateMipmap(target);
+  gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  const ext = gl.getExtension('EXT_texture_filter_anisotropic');
+  if (ext) {
+    gl.texParameterf(target, ext.TEXTURE_MAX_ANISOTROPY_EXT,
+                     Math.min(4, gl.getParameter(ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+  }
   gl.enable(gl.DEPTH_TEST);
   gl.enable(gl.CULL_FACE);
   gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-  gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.STATIC_DRAW);
+  const geometry = new Uint8Array(mesh, maps.byteOffset + maps.byteLength);
+  gl.bufferData(gl.ARRAY_BUFFER, geometry, gl.STATIC_DRAW);
 
   // Each batch contains two counts, packed 16-byte vertices and XYZ offsets.
   const batches = [];
-  for (let start = 0; start < mesh.byteLength;) {
-    const [count, copies] = new Uint32Array(mesh, start, 2);
-    if (!count || !copies || start + 8 + count * 16 + copies * 12 > mesh.byteLength) {
+  for (let start = 0; start < geometry.byteLength;) {
+    const [count, copies] = new Uint32Array(mesh, geometry.byteOffset + start, 2);
+    if (!count || !copies || start + 8 + count * 16 + copies * 12 > geometry.byteLength) {
       throw Error('Invalid chip geometry');
     }
     const vao = gl.createVertexArray();
@@ -137,10 +183,12 @@ function pipeline(gl, mesh) {
     for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i);
     batches.push({vao, count, copies});
   }
-  return (x, y, reveal) => {
+  return (x, y, reveal, displayWidth) => {
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.uniform3f(pose, x, y, reveal);
+    // Filter for the final display pixel, even when supersampling the canvas.
+    gl.uniform1f(footprint, gl.drawingBufferWidth / displayWidth);
     for (const {vao, count, copies} of batches) {
       gl.bindVertexArray(vao);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, count, copies);
@@ -187,7 +235,7 @@ export async function createChip(canvas, redraw) {
       canvas.width = pixels;
       canvas.height = Math.round(pixels * .8);
     }
-    draw(x, y, reveal);
+    draw(x, y, reveal, width * devicePixelRatio);
     canvas.hidden = false;
   };
 }
