@@ -65,7 +65,7 @@ if (chapters) {
   const disclose = document.querySelector('.disclose');
   const mobile = window.matchMedia('(max-width: 48rem)');
   function toggle(open) {
-    chapters.hidden = !open;
+    chapters.inert = !open;
     disclose.setAttribute('aria-expanded', String(open));
   }
   function fit() {
@@ -74,7 +74,7 @@ if (chapters) {
   }
   fit();
   mobile.addEventListener('change', fit);
-  disclose.addEventListener('click', () => toggle(chapters.hidden));
+  disclose.addEventListener('click', () => toggle(chapters.inert));
 }
 
 const dialog = document.querySelector('dialog');
@@ -85,6 +85,21 @@ if (dialog?.showModal) {
   const matches = document.querySelector('#matches');
   const base = document.body.dataset.base;
   let index;
+
+  // Keep the dialog modal through its short fade on engines that cannot
+  // transition the top layer. Native close still restores keyboard focus.
+  if (!CSS.supports('overlay', 'auto')) {
+    async function dismiss(event) {
+      event.preventDefault();
+      if (dialog.hasAttribute('data-closing')) return;
+      dialog.setAttribute('data-closing', '');
+      await Promise.allSettled(dialog.getAnimations().map(animation => animation.finished));
+      dialog.close();
+      dialog.removeAttribute('data-closing');
+    }
+    dialog.addEventListener('cancel', dismiss);
+    dialog.querySelector('form').addEventListener('submit', dismiss);
+  }
 
   function search() {
     if (!index) return;

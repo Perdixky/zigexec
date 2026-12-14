@@ -1,6 +1,16 @@
-# [<img src="website/assets/mark.svg" alt="Visit the zigexec website" width="40" height="36" align="absmiddle">](https://perdixky.github.io/zigexec/) zigexec
+<p align="center">
+  <a href="https://perdixky.github.io/zigexec/"><img src="website/assets/mark.svg" alt="Visit the zigexec website" width="180" height="162"></a>
+</p>
 
-**[Visit website ↗](https://perdixky.github.io/zigexec/)** · [Docs](https://perdixky.github.io/zigexec/docs/) · [API](https://perdixky.github.io/zigexec/docs/reference/) · [v0.2.0](https://github.com/Perdixky/zigexec/releases/tag/v0.2.0)　 / 　**English** · [简体中文](README.zh-CN.md)
+# zigexec
+
+[![Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-e87a23?logo=zig&logoColor=white)](.zigversion)
+[![MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-78a629)](LICENSE)
+[![Pages deployment](https://img.shields.io/github/actions/workflow/status/Perdixky/zigexec/pages.yml?branch=main&label=pages&logo=github)](https://github.com/Perdixky/zigexec/actions/workflows/pages.yml)
+[![View documentation](https://img.shields.io/badge/view-documentation-007ec6)](https://perdixky.github.io/zigexec/docs/)
+[![Latest release](https://img.shields.io/github/v/release/Perdixky/zigexec?color=7861cc)](https://github.com/Perdixky/zigexec/releases/latest)
+
+**[Visit website ↗](https://perdixky.github.io/zigexec/)** · [API](https://perdixky.github.io/zigexec/docs/reference/)　 / 　**English** · [简体中文](README.zh-CN.md)
 
 **Compose concurrent tasks and asynchronous I/O in Zig.** On Linux, the same sender/receiver API schedules work on a thread pool, sets deadlines, reads files and handles TCP, UDP and Unix sockets.
 
