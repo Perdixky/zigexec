@@ -34,7 +34,6 @@ struct Result {
   using receiver_concept = stdexec::receiver_tag;
   int* result;
   void set_value(int value) noexcept { *result = value; }
-  void set_error(std::exception_ptr) noexcept { std::abort(); }
   void set_stopped() noexcept { std::abort(); }
   auto get_env() const noexcept { return stdexec::env<>(); }
 };

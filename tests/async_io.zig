@@ -105,12 +105,12 @@ test "preconnection stream owners exchange bytes over IPv4, IPv6 and Unix" {
         _ = try client.view().send("abc", .{}).syncWait(.{});
         _ = try client.view().shutdownWrite().syncWait(.{});
         var received: [3]u8 = undefined;
-        const first = (try server.view().receive(&received, .{}).syncWait(.{})).?[0];
+        const first = (try server.view().receiveInto(&received, .{}).syncWait(.{})).?[0];
         try t.expectEqualStrings("abc", first.fragment.payload);
-        try t.expectEqual(P.ConnectionView(C).Received.eof, (try server.view().receive(&received, .{}).syncWait(.{})).?[0]);
+        try t.expectEqual(P.ConnectionView(C).Received.eof, (try server.view().receiveInto(&received, .{}).syncWait(.{})).?[0]);
         const stale = server.view();
         _ = try server.close().syncWait(.{});
-        try t.expectError(error.ResourceClosed, stale.receive(&received, .{}).syncWait(.{}));
+        try t.expectError(error.ResourceClosed, stale.receiveInto(&received, .{}).syncWait(.{}));
         _ = try client.close().syncWait(.{});
         _ = try listener.close().syncWait(.{});
     }
@@ -149,16 +149,15 @@ test "resource-owning files, directories, pipes, and retire compose as pure S/R 
     const Scan = struct {
         found: *bool,
         options: ex.fs.EntriesOptions,
-        const Visit = struct {
-            found: *bool,
-            pub fn call(self: @This(), item: ex.fs.Entry) ex.Just(.{}) {
-                if (std.mem.eql(u8, item.name, path ++ ".renamed")) self.found.* = true;
-                return ex.just(.{});
-            }
-        };
-        const Entries = ex.fs.DirView(C).Entries;
-        pub fn call(self: @This(), view: ex.fs.DirView(C)) ex.Pipeline(Entries, ex.pipe.Identity, ex.sink.Push(Visit, .{})) {
-            return ex.sender(view.entries(self.options), ex.pipe.identity(), ex.sink.push(Visit, .{ .found = self.found }));
+        cursor: ex.fs.Directory(C) = undefined,
+        fn visit(found_it: *bool, item: ?ex.fs.Entry) bool {
+            const entry = item orelse return true;
+            if (std.mem.eql(u8, entry.name, path ++ ".renamed")) found_it.* = true;
+            return false;
+        }
+        pub fn call(self: *@This(), view: ex.fs.DirView(C)) ex.fs.Directory(C).NextEntry.Then(visit, .{*bool}).RepeatUntil {
+            self.cursor = view.entries(self.options);
+            return self.cursor.next().then(visit, .{self.found}).repeatUntil();
         }
     };
     _ = try ex.fs.openDir(&backend, dir, ".")
@@ -175,17 +174,16 @@ test "resource-owning files, directories, pipes, and retire compose as pure S/R 
         output: *[6]u8,
         pub fn call(
             self: @This(),
-            read: ex.pipe.ReadView(C),
-            write: ex.pipe.WriteView(C),
-            out_read: ex.pipe.ReadView(C),
-            out_write: ex.pipe.WriteView(C),
-        ) ex.pipe.WriteView(C).WriteAll
-            .LetValue(ex.pipe.WriteView(C).Close, .{})
-            .LetValue(ex.pipe.ReadView(C).Readable, .{})
-            .LetValue(ex.io.Copy(ex.pipe.ReadView(C), ex.pipe.WriteView(C)), .{})
-            .LetValue(ex.io.Copy(ex.pipe.ReadView(C), ex.pipe.WriteView(C)), .{})
-            .LetValue(ex.pipe.ReadView(C).ReadExact, .{})
-        {
+            read: ex.io.pipe.ReadView(C),
+            write: ex.io.pipe.WriteView(C),
+            out_read: ex.io.pipe.ReadView(C),
+            out_write: ex.io.pipe.WriteView(C),
+        ) ex.io.pipe.WriteView(C).WriteAll
+            .LetValue(ex.io.pipe.WriteView(C).Close, .{})
+            .LetValue(ex.io.pipe.ReadView(C).Readable, .{})
+            .LetValue(ex.io.Copy(ex.io.pipe.ReadView(C), ex.io.pipe.WriteView(C)), .{})
+            .LetValue(ex.io.Copy(ex.io.pipe.ReadView(C), ex.io.pipe.WriteView(C)), .{})
+            .LetValue(ex.io.pipe.ReadView(C).ReadExact, .{}) {
             return write.writeAll("abcdef")
                 .letValue(write.close(), .{})
                 .letValue(read.readable(), .{})
@@ -195,7 +193,7 @@ test "resource-owning files, directories, pipes, and retire compose as pure S/R 
         }
     };
     var bytes: [6]u8 = undefined;
-    const copied = (try ex.whenAll(.{ ex.pipe.open(&backend, .{}), ex.pipe.open(&backend, .{}) })
+    const copied = (try ex.whenAll(.{ ex.io.pipe.open(&backend, .{}), ex.io.pipe.open(&backend, .{}) })
         .letValue(PipeTransfer, .{ .scratch = &scratch, .output = &bytes })
         .retire()
         .syncWait(.{})).?[0];
@@ -251,8 +249,10 @@ test "timeout checks the deadline before starting the target and ticks retire on
             return ex.justError(ex.Values(.{}), error.TickHandled);
         }
     };
-    try t.expectError(error.InvalidPeriod, ex.sender(ex.time.ticks(&backend, 0), ex.pipe.identity(), ex.sink.push(Handle, .{})).syncWait(.{}));
-    try t.expectError(error.TickHandled, ex.sender(ex.time.ticks(&backend, 1000), ex.pipe.identity(), ex.sink.push(Handle, .{})).syncWait(.{}));
+    var timer = ex.time.timer(&backend, 0);
+    try t.expectError(error.InvalidPeriod, timer.next().syncWait(.{}));
+    timer = ex.time.timer(&backend, 1000);
+    try t.expectError(error.TickHandled, timer.next().letValue(Handle, .{}).syncWait(.{}));
 }
 
 test "channel close drains buffered zero values and a canceled semaphore wait consumes no permit" {
@@ -355,11 +355,12 @@ test "bounded channel hands off FIFO waiters and cancellation removes the middle
         pub fn getEnv(self: *@This()) ex.Env {
             return .{ .stop_token = self.token };
         }
-        pub fn setValue(self: *@This(), _: *const ex.Values(.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{})) void {
+            _ = result catch |err| {
+                self.terminal = .{ .err = err };
+                return;
+            };
             self.terminal = .{ .value = .{} };
-        }
-        pub fn setError(self: *@This(), err: anyerror) void {
-            self.terminal = .{ .err = err };
         }
         pub fn setStopped(self: *@This()) void {
             self.terminal = .stopped;
@@ -373,7 +374,8 @@ test "bounded channel hands off FIFO waiters and cancellation removes the middle
     var receivers = [_]Receiver{ .{}, .{ .token = stop.token() }, .{} };
     var operations: [3]ex.Connection(@TypeOf(queue.send(0)), *Receiver) = undefined;
     for (&operations, &receivers, 1..) |*op, *receiver, value| {
-        ex.connectInto(op, queue.send(@intCast(value)), receiver);
+        var sender = queue.send(@intCast(value));
+        ex.connectInto(op, &sender, receiver);
         op.start();
         try t.expect(receiver.terminal == null);
     }
@@ -406,11 +408,9 @@ test "worker queue remains full until a running blocking call returns after canc
         pub fn getEnv(self: *@This()) ex.Env {
             return .{ .stop_token = self.token };
         }
-        pub fn setValue(self: *@This(), _: *const Spec.Values) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const Spec.Values) void {
+            _ = result catch |err| return self.finish(.{ .err = err });
             self.finish(.{ .value = .{} });
-        }
-        pub fn setError(self: *@This(), err: anyerror) void {
-            self.finish(.{ .err = err });
         }
         pub fn setStopped(self: *@This()) void {
             self.finish(.stopped);
@@ -426,15 +426,16 @@ test "worker queue remains full until a running blocking call returns after canc
     defer source.deinit();
     var entered: ex.RunLoop = .{};
     var gate = try ex.sync.Semaphore.init(0, 1);
-    const job = ex.io.Worker.job(&worker, Spec{ .entered = &entered, .gate = &gate });
+    const spec = Spec{ .entered = &entered, .gate = &gate };
+    var job = ex.io.Worker.job(&worker, spec);
     var receiver: Receiver = .{ .token = source.token() };
     var operation: ex.Connection(@TypeOf(job), *Receiver) = undefined;
-    ex.connectInto(&operation, job, &receiver);
+    ex.connectInto(&operation, &job, &receiver);
     operation.start();
     entered.run();
-    const observed_error = job.syncWait(.{});
+    const observed_error = ex.io.Worker.job(&worker, spec).syncWait(.{});
     _ = source.requestStop();
-    const canceled_error = job.syncWait(.{});
+    const canceled_error = ex.io.Worker.job(&worker, spec).syncWait(.{});
     try gate.release();
     receiver.done.run();
     try t.expectError(error.WorkerQueueFull, observed_error);
@@ -444,6 +445,45 @@ test "worker queue remains full until a running blocking call returns after canc
 
 const FileOpen = ex.fs.OpenFile(C);
 const FileTicket = @FieldType(FileOpen.Values, "0");
+
+test "repeat waits for both pipe closes before opening the next pair" {
+    const Round = struct {
+        fn check(backend: *Backend, count: *usize, _: ex.io.pipe.ReadView(C), _: ex.io.pipe.WriteView(C)) !bool {
+            try t.expectEqual(2 * count.*, backend.closes);
+            count.* += 1;
+            return count.* == 3;
+        }
+    };
+    var backend: Backend = .{};
+    var count: usize = 0;
+    const body = ex.io.pipe.open(&backend, .{}).then(Round.check, .{ &backend, &count });
+    try t.expect((try body.repeatUntil().syncWait(.{})) != null);
+    try t.expectEqual(6, backend.closes);
+}
+
+test "repeat replays a shared file ticket without leaking subscription references" {
+    const Round = struct {
+        fn inspect(count: *usize, fd: *i32, ticket: FileTicket) !bool {
+            const current = ticket.slot.load(.acquire);
+            if (count.* == 0) fd.* = current;
+            try t.expectEqual(fd.*, current);
+            try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(current, linux.F.GETFD, 0)));
+            count.* += 1;
+            return count.* == 4;
+        }
+    };
+    var backend: Backend = .{};
+    var fd: i32 = -1;
+    var count: usize = 0;
+    {
+        var shared = try ex.fs.openFile(&backend, ex.fs.cwd, "/dev/null", .{}).split(t.allocator);
+        defer shared.deinit();
+        const body = shared.sender().then(Round.inspect, .{ &count, &fd });
+        try t.expect((try body.repeatUntil().syncWait(.{})) != null);
+    }
+    try t.expectEqual(4, count);
+    try t.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
+}
 
 test "release requires the last borrow and then closes admission" {
     var backend: Backend = .{};
@@ -564,4 +604,112 @@ test "syncWait copies the result and drives its start scheduler through asynchro
     try t.expectEqual(42, result.?[0]);
     try t.expectEqual(null, failure);
     try t.expect(ran);
+}
+
+const CopyProbe = struct {
+    reads: usize = 0,
+    writes: usize = 0,
+    active: bool = false,
+    overlap: bool = false,
+    mode: enum { normal, eof, invalid, short } = .normal,
+    cancel: ?*ex.StopSource = null,
+
+    pub fn readSome(self: *CopyProbe, buffer: []u8) Count {
+        self.reads += 1;
+        buffer[0] = 'x';
+        return self.count(switch (self.mode) {
+            .eof => 0,
+            .invalid => buffer.len + 1,
+            else => 1,
+        });
+    }
+
+    pub fn writeAll(self: *CopyProbe, buffer: []const u8) Count {
+        self.writes += 1;
+        return self.count(if (self.mode == .short) 0 else buffer.len);
+    }
+
+    fn count(self: *CopyProbe, n: usize) Count {
+        if (self.active) self.overlap = true;
+        self.active = true;
+        return .{ .probe = self, .n = n };
+    }
+
+    // Hold the scratch borrow until the trampoline runs the cleanup.
+    const Count = struct {
+        probe: *CopyProbe,
+        n: usize,
+        pub const Values = ex.Values(.{usize});
+        pub fn connectInto(self: Count, out: anytype, receiver: anytype) void {
+            out.* = .{ .probe = self.probe, .output = .{self.n}, .receiver = .init(receiver) };
+        }
+        pub fn Operation(comptime R: type) type {
+            return struct {
+                probe: *CopyProbe,
+                output: Values,
+                receiver: ex.TypedReceiver(Values, R),
+                task: ex.ScheduleTask = .{ .run = release },
+                after: ex.CleanupContinuation = undefined,
+
+                pub fn start(self: *@This()) void {
+                    self.receiver.setValue(&self.output);
+                }
+                pub fn deinitAsync(self: *@This(), after: ex.CleanupContinuation) void {
+                    self.after = after;
+                    (ex.TrampolineScheduler{ .max_depth = 1 }).submit(&self.task);
+                }
+                fn release(task: *ex.ScheduleTask) void {
+                    const self: *@This() = @fieldParentPtr("task", task);
+                    self.probe.active = false;
+                    if (self.probe.cancel) |stop| _ = stop.requestStop();
+                    self.after.run();
+                }
+            };
+        }
+    };
+};
+
+test "copy retires each borrow before reusing scratch and resets its total under repeat" {
+    const Check = struct {
+        fn done(rounds: *usize, n: u64) !bool {
+            try t.expectEqual(1024, n);
+            rounds.* += 1;
+            return rounds.* == 2;
+        }
+    };
+    var probe: CopyProbe = .{};
+    var scratch: [3]u8 = undefined;
+    var rounds: usize = 0;
+    const transfer = ex.io.copy(&probe, &probe, &scratch, .{ .max_bytes = 1024 });
+    try t.expectEqual(0, probe.reads);
+    try t.expect((try transfer.then(Check.done, .{&rounds}).repeatUntil().syncWait(.{})) != null);
+    try t.expectEqual(2048, probe.reads);
+    try t.expectEqual(probe.reads, probe.writes);
+    try t.expect(!probe.active and !probe.overlap);
+}
+
+test "copy validates counts and stops before constructing a writer after cancelled cleanup" {
+    var probe: CopyProbe = .{};
+    var scratch: [4]u8 = undefined;
+    const empty = ex.io.copy(&probe, &probe, &.{}, .{ .max_bytes = 0 });
+    try t.expectError(error.EmptyScratch, empty.syncWait(.{}));
+    try t.expectEqual(0, (try ex.io.copy(&probe, &probe, &scratch, .{ .max_bytes = 0 }).syncWait(.{})).?[0]);
+    try t.expectEqual(0, probe.reads);
+    const transfer = ex.io.copy(&probe, &probe, &scratch, .{ .max_bytes = 2 });
+    probe.mode = .eof;
+    try t.expectEqual(0, (try transfer.syncWait(.{})).?[0]);
+    probe.mode = .invalid;
+    try t.expectError(error.InvalidReadCount, transfer.syncWait(.{}));
+    try t.expectEqual(0, probe.writes);
+    probe.mode = .short;
+    try t.expectError(error.ShortWrite, transfer.syncWait(.{}));
+    try t.expectEqual(1, probe.writes);
+    var stop: ex.StopSource = .{};
+    defer stop.deinit();
+    probe.mode = .normal;
+    probe.cancel = &stop;
+    try t.expectEqual(null, try transfer.syncWait(.{ .stop_token = stop.token() }));
+    try t.expectEqual(null, try empty.syncWait(.{ .stop_token = stop.token() }));
+    try t.expectEqual(1, probe.writes);
+    try t.expect(!probe.active and !probe.overlap);
 }

@@ -1,12 +1,12 @@
 .{
     .name = .zigexec,
     .fingerprint = 0x4bb6340d9a0d7ffd,
-    .version = "0.2.0",
-    .minimum_zig_version = "0.17.1",
+    .version = "0.3.0",
+    .minimum_zig_version = "0.18.0-dev.1813+f034c7617",
     .dependencies = .{
         .translate_c = .{
-            .url = "https://codeberg.org/ziglang/translate-c/archive/cfac21f3199b2b02ce3fd7db652aa456421fe4ab.tar.gz",
-            .hash = "translate_c-2.0.2-Q_BUWvBNBwDnyehSiuAJmdFcMYHYGA-Jc3KiYdrV2Dqx",
+            .url = "git+https://codeberg.org/ziglang/translate-c#97e75c54c6a70c7edd0f80ed138c7501f7e6bfdb",
+            .hash = "translate_c-3.0.0-dev.5-Q_BUWrNrBwAUdJRx9GiviM-EpTLd5J3WfRCBdKTnevvD",
             .lazy = true,
         },
     },

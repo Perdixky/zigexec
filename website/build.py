@@ -24,7 +24,7 @@ REVISION = os.environ.get("GITHUB_SHA", "main")
 SOURCE = f"{REPO}/blob/{REVISION}/"
 SITE = "https://perdixky.github.io/zigexec/"
 GROUPS = [
-    (("Learn", "入门"), ["README", "getting_started", "combinators", "pipelines"]),
+    (("Learn", "入门"), ["README", "getting_started", "combinators", "scopes"]),
     (("Build", "实战"), ["networking", "files", "coordination"]),
     (("Reference", "参考"), ["lifetimes", "io_uring", "reference", "migration"]),
 ]
@@ -95,8 +95,8 @@ def code_blocks(body, t):
 def homepage(t, root):
     cards = [
         ("flow", "combinators", t("Composable senders", "组合任务"),
-         t("Pass a function or struct type and its captures to both <code>then</code> and <code>through</code>.",
-           "用 <code>then</code> 变换任务结果，用 <code>through</code> 逐项处理数据。两者都接收函数或结构体类型及其捕获值。")),
+         t("Transform values with <code>then</code> and start the next operation with <code>letValue</code>.",
+           "用 <code>then</code> 变换结果，用 <code>letValue</code> 启动下一项异步操作。")),
         ("fork", "lifetimes", t("Structured concurrency", "结构化并发"),
          t("Group tasks in a scope, propagate cancellation and wait for cleanup.", "用作用域管理子任务，传递取消请求，等清理完成再退出。")),
         ("chip", "io_uring", t("Native Linux I/O", "原生 Linux I/O"),
@@ -108,12 +108,12 @@ def homepage(t, root):
     # Excerpts come from the same sources as the full examples.
     examples = []
     for file, start, end, name, text, target in [
-        ("examples/pipeline.zig", "const work =", "    std.debug.print", t("Parallel tasks", "并行计算"),
+        ("examples/when_all.zig", "const work =", "    std.debug.print", t("Parallel tasks", "并行计算"),
          t("Square three numbers on a thread pool. <code>whenAll</code> passes the results to <code>Sum</code> in the original order, even if the workers finish out of order.",
            "三个线程池任务分别计算平方。即使完成顺序不同，<code>whenAll</code> 也会按照输入顺序把结果交给 <code>Sum</code>。"), "combinators"),
-        (t("docs/pipelines.md", "docs/pipelines.zh-CN.md"), "const input =", t("// Success", "// 成功值"), t("Data pipeline", "数据流水线"),
-         t("Read the stages from left to right. <code>take(5)</code> passes five items to <code>chunk(3)</code>. The sink counts two batches of three and two items.",
-           "从左到右读这条流水线。<code>take(5)</code> 把前五项交给 <code>chunk(3)</code>，接收端数到两批，第一批三项，最后一批两项。"), "pipelines"),
+        ("examples/async_echo.zig", "return ex.sequence(.{\n", "\n        }\n    };", t("Bounded sessions", "限制并发连接"),
+         t("Each accepted connection runs in a scope. A permit returns when the session finishes cleanup.",
+           "每个连接都在作用域内独立执行，会话清理结束后归还许可。"), "scopes"),
         ("examples/io_uring.zig", "var buffer:", "    std.debug.print", t("File I/O", "文件 I/O"),
          t("Write to an anonymous file. The next sender uses the byte count from the write to read back exactly that many bytes.",
            "写入匿名文件。下一步根据实际写入的字节数，读回长度恰好相同的数据。"), "files"),
@@ -179,7 +179,7 @@ def homepage(t, root):
       <div class="samples">{''.join(examples)}</div>
     </section>
     <div class="band"><div class="wrap onward"><div><h2>{t('Upgrading from v0.2.0?', '从 v0.2.0 升级？')}</h2>
-      <p>{t('See how to compose pipe stages and pass callbacks in the development version.', '了解开发版中如何串联流水线阶段、传入回调和捕获值。')}</p></div>
+      <p>{t('Migrate pipelines, transfer sender ownership and handle errors in receivers.', '了解如何迁移流水线、转移 sender 所有权和在 receiver 中处理错误。')}</p></div>
       <a class="button" href="{route('migration')}">{t('Migration guide','升级指南')} {icon('arrow')}</a>
     </div></div>
     </main>"""
@@ -243,7 +243,7 @@ def docs(key, t, articles, base):
         <div class="chapter-panel"><nav id="chapters" aria-label="{t('Chapters','文档目录')}">{sidebar}</nav></div>
       </div>
       <article>
-        <div class="eyebrow">zigexec · {t('Development','开发版')}</div>
+        <div class="eyebrow">zigexec · {VERSION}</div>
         <h1 id="content" tabindex="-1">{title}</h1>
         {body}
         <nav class="pager" aria-label="{t('Related chapters','相邻章节')}">{adjacent}</nav>

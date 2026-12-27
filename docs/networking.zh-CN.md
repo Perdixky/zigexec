@@ -27,66 +27,46 @@ const P = @TypeOf(pc);
 const Listener = P.ListenerView(*ex.IoUring);
 const Stream = P.ConnectionView(*ex.IoUring);
 
-fn payload(frame: Stream.Message) []const u8 {
-    return frame.payload;
+fn more() bool {
+    return false;
 }
-fn echo(stream: Stream) ex.Pipeline(Stream.Messages, ex.pipe.Map(payload, .{}), Stream.MessageSink)
-    .LetValue(Stream.ShutdownWrite, .{})
-{
-    return ex.pipeline(stream.messages(.{}), ex.pipe.map(payload, .{}), stream.messageSink())
+
+const Step = union(enum) {
+    eof: ex.Just(.{bool}),
+    send: Stream.Send.Then(more, .{}),
+};
+
+fn reply(stream: Stream, item: Stream.Borrowed) ex.VariantSender(Step) {
+    const frame = item.frame() orelse return ex.variantSender(Step{ .eof = ex.just(true) });
+    return ex.variantSender(Step{ .send = stream.send(frame.payload, .{}).then(more, .{}) });
+}
+
+const Echo = Stream.Receive.LetValue(reply, .{Stream}).RepeatUntil;
+fn echo(stream: Stream) Echo.LetValue(Stream.ShutdownWrite, .{}) {
+    return stream.receive(.{})
+        .letValue(reply, .{stream})
+        .repeatUntil()
         .letValue(stream.shutdownWrite(), .{});
 }
-fn printError(err: anyerror) void {
+
+fn logError(err: anyerror) void {
     std.debug.print("session error: {s}\n", .{@errorName(err)});
 }
 
-fn spawnOne(sessions: *ex.CountingScope, env: ex.Env, ticket: Listener.PendingTicket) !void {
+fn spawnOne(sessions: ex.AsyncScopeToken, ticket: Listener.PendingTicket) !void {
     var pending = try ticket.take();
     errdefer pending.deinit();
-
-    const session = pending.open()
-        .letValue(echo, .{})
-        .uponError(printError, .{});
-
-    try ex.spawn(session, sessions.getToken(), env);
+    try sessions.spawn(pending.open().letValue(echo, .{}).uponError(logError, .{}));
 }
 
-fn closeAndJoin(sessions: *ex.CountingScope) ex.CountingScope.Join {
-    sessions.close();
-    return sessions.join();
-}
-fn swallowJoinStopped() void {}
-fn cancelAndJoinError(sessions: *ex.CountingScope, err: anyerror) ex.CountingScope.Join
-    .UponStopped(swallowJoinStopped, .{})
-    .LetValue(ex.JustError(.{}), .{})
+fn acceptLoop(sessions: ex.AsyncScopeToken, listener: Listener)
+    Listener.AcceptPending.Then(spawnOne, .{ex.AsyncScopeToken}).Repeat
 {
-    sessions.close();
-    sessions.requestStop();
-    return sessions.join().uponStopped(swallowJoinStopped, .{}).letValue(ex.justError(ex.Values(.{}), err), .{});
-}
-fn cancelAndJoinStopped(sessions: *ex.CountingScope) ex.CountingScope.Join
-    .LetValue(ex.JustStopped(.{}), .{})
-{
-    sessions.close();
-    sessions.requestStop();
-    return sessions.join().letValue(ex.justStopped(ex.Values(.{})), .{});
+    return listener.acceptPending().then(spawnOne, .{sessions}).repeat();
 }
 
 fn run(ctx: *ex.IoUring, env: ex.Env) !void {
-    var sessions: ex.CountingScope = .{};
-    defer sessions.deinit();
-
-    const accepting = ex.upstream()
-        .letValue(Listener.acceptPending, .{})
-        .then(spawnOne, .{ &sessions, env })
-        .repeat()
-        .letValue(closeAndJoin, .{&sessions})
-        .letError(cancelAndJoinError, .{&sessions})
-        .letStopped(cancelAndJoinStopped, .{&sessions});
-
-    _ = try pc.listen(ctx, .{})
-        .letValue(accepting, .{})
-        .syncWait(env);
+    _ = try pc.listen(ctx, .{}).letAsyncScope(acceptLoop, .{}).syncWait(env);
 }
 ```
 
@@ -94,9 +74,9 @@ fn run(ctx: *ex.IoUring, env: ex.Env) !void {
 
 端口设为 `0` 时，系统会自动分配端口。可以在 `.then(...)` 中用 `listener.localEndpoint()` 读取地址。`pc.listen`、`pc.initiate` 和 `listener.accept` 持有底层资源，向下游借出视图，在清理时异步关闭。需长期持有资源时使用 `listenInto`、`initiateInto`、`acceptInto` 或 `pending.openInto`。
 
-1. **接纳**　用 `listener.acceptPending()` 取得一次性票据。在 `then` 中调用 `ticket.take()`，用 `ex.spawn(pending.open()...)` 把 TLS 握手与会话收发交给子任务。
+1. **接纳**　用 `listener.acceptPending()` 取得一次性票据。在 `then` 中调用 `ticket.take()`，用 `sessions.spawn(pending.open()...)` 把 TLS 握手与会话收发交给子任务。
 2. **限流**　如需并发上限，在接纳前用 `permits.acquirePermit()` 取得许可。通过 `permit_ticket.take()` 移交许可，用 `permit.hold().letValue(pending.open(), .{}).letValue(...)` 保证先关闭连接再释放许可。
-3. **退出**　调用 `sessions.close()` 停止接纳。失败或取消时再调用 `sessions.requestStop()`。最后用 `sessions.join()` 等待会话全部退出。
+3. **退出**　接入结束后，作用域等待已启动的会话。失败或取消时会请求停止，再等清理完成。可执行示例用 `--max-connections 128` 限制活跃会话，`--sessions N` 限制累计接入数量。
 
 ## 选择缓冲区策略
 
@@ -108,7 +88,7 @@ fn run(ctx: *ex.IoUring, env: ex.Env) !void {
 | `--queue-capacity N` | 设置排队模式下的消息数量上限。 |
 | `--provided-single` 或 `--multishot` | 使用 io_uring 提供的接收缓冲区。 |
 
-`view.messagesOwned(.{})` 为每条消息分配独立存储。`view.messagesOwnedWithPool(.{}, &pool)` 通过 `ex.net.BufferPool` 复用存储，仍会复制负载。缓冲池和分配器应保持有效，直到所有队列排空且所有借出的缓冲区都已归还。缓存按 64 B 至 64 KiB 的二次幂分档，超大消息直接向分配器申请。`max_per_class` 限制每档空闲块数量，`max_cached_bytes` 限制所有空闲块的容量之和。使用中的内存和分配器额外开销另计。
+`Stream.OwnedMessage.init(allocator, frame)` 将消息复制到独立存储，`initFromPool(pool, frame)` 复用缓冲区。通过 `hold()` 将租借期延长到异步清理结束。所有租借归还后才能销毁缓冲池。
 
 连接的 `preferReceivePool` 是对 io_uring 接收缓冲池的可选提示，TLS 会回退到普通读取。这个内核接收池与上面的消息存储池相互独立。`setReceivePool` 是兼容别名。调用 `Connection.adopt` 时若帧配置无效，描述符仍由调用者持有。
 
@@ -128,13 +108,18 @@ owner 必须保持地址稳定，直到 `close()` 完成。关闭会取消并排
 | `framing.byteStream` | 按有界字节片段交付。`view.reader()` 和 `view.writer()` 可以接入 `ex.io.copy`。 |
 | `framing.datagram` | 每次交付一个原生数据报，包括空报文。被截断的报文携带 `context.truncated`，同时从接收队列消费。 |
 
-`view.send(payload, message_context)` 在整条消息提交给本地传输栈后成功。`view.receive(&buffer, .{})` 把数据复制到调用方提供的 `buffer`，并在值通道返回 `Received` 联合体（`.message`、`.fragment` 或 `.eof`）。长度前缀帧遇到 `MessageBufferTooSmall` 时可换大缓冲重试。`view.messages(.{})` 借出消息，等处理 sender 完成并清理后归还。当一个方向已有操作时，同方向操作返回 `ResourceBusy`，读写可以同时推进。
+`view.send(payload, message_context)` 在整条消息提交给本地传输栈后成功。每个方向同时只允许一个操作，冲突时返回 `ResourceBusy`。读写可以并行。
 
-`messages(.{})` 返回 source，`messageSink()` 接收流的待编码 payload。数据报 sink 接收带 peer 的完整 `Message`，可直接用 `ex.pipe.identity()` 接到 listener 的 `messages(.{})`。串行管道会等发送操作清理后再交付下一条。用 `ex.pipe.take(n)` 提前成功结束时，已收到的后缀仍可由同一连接续读。
+两种接收方式每次都只交付一项。用 `.message`、`.fragment`、`.eof` 区分完整消息、片段和正常结束。只关心数据时可用 `item.frame()`，它仅在 EOF 时返回 `null`。空消息和空数据报仍然是有效帧。
 
-如需独立推进读写，用 `messagesOwned(.{})` 和会话内的 `ex.sync.channel(Stream.OwnedMessage, .{ .capacity = 64 })`（通过 `.letValue` 消费 `ChannelView`），让读分支写入 `q.writer()`，写分支从 `q.reader()` 读取并映射 `item.frame.payload`。入队成功才会移交拥有权。用 `ex.whenAll(.{ read, write })` 等待读端在 EOF 关闭队列和写端排空。下游可提前成功时，用 `read.finishWith(write)`（或 `ex.finishWith(read, write)`）取消仍在等待的读端。队列在所属 operation 清理时自动排空并释放。拥有型消息复制 payload，metadata 须为独立存储的值。参见[流水线契约](pipelines.zh-CN.md)。
+- `view.receive(.{})` 返回 `Stream.Borrowed`。连接在建立时保存 `Env.allocator`，按需分配并复用接收缓冲区。通过 `adopt` 接管已有套接字时使用显式传入的分配器。分配器必须存活到连接关闭完成。借用的帧在下游处理与清理期间保持有效，操作重置或清理后失效。请在 `then` 或 `letValue` 中处理，跨轮保存时复制到独立存储。
+- `view.receiveInto(&buffer, .{})` 将数据写入调用方的缓冲区并返回 `Stream.Received`。可直接使用 `syncWait`。长度前缀消息遇到 `MessageBufferTooSmall` 时可换大缓冲区重试。
 
-`receive` 和 `messages` 共用解码状态和未消费输入。开启 `partial = true` 后，同一长度前缀帧的各片段共享一个 `context.message_id`，最后一片带 `context.end_of_message`。分片发送需要在每一片提供同一 `message_id`，首片提供 `total_bytes`，末片设置 `end_of_message`。流式发送取消时，如果可能已经写出部分数据，连接会终止传输。
+成功收到一帧就会消费它。下游发送失败或取消不会让这帧再次出现。上面的例子让每次发送成功后返回 `false`，遇到 EOF 时返回 `true`，由 `repeatUntil()` 决定是否继续。若要在同一条链中启动另一个独立的读操作，先用 `retire()` 结束前一次借用。
+
+[排队回显示例](../examples/async_echo.zig) 用 `whenAll` 并行运行两个分支。读分支用 `queue.asyncPush(&item)` 移交消息，收到 EOF 后关闭队列。写分支重复 `queue.asyncPop()`，收到 `ChannelClosed` 后正常结束。两个分支共用内联调度器。
+
+`receive` 和 `receiveInto` 共用解码状态和未消费输入。开启 `partial = true` 后，同一长度前缀帧的各片段共享一个 `context.message_id`，最后一片带 `context.end_of_message`。分片发送需要在每一片提供同一 `message_id`，首片提供 `total_bytes`，末片设置 `end_of_message`。流式发送取消时，如果可能已经写出部分数据，连接会终止传输。
 
 UDP 和 Unix 数据报使用 `.transport = .datagram` 与 `framing.datagram`。未连接 listener 收到消息后从 `event.message.context.peer` 取对端地址，回复时显式传入 `.peer`。流用 `view.shutdownWrite()` 半关闭写方向，TLS 同时发送 `close_notify`，读方向可以继续。
 

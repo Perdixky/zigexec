@@ -1,4 +1,4 @@
-//! TCP echo server built directly from acceptPending, ex.spawn, and CountingScope.
+//! TCP echo server built directly from acceptPending, letAsyncScope and spawn.
 const std = @import("std");
 const ex = @import("zigexec");
 const net = ex.net;
@@ -11,39 +11,86 @@ const QueueOptions = struct {
     pool: ?*net.BufferPool,
 };
 
-fn echoStream(stream: anytype) ex.Pipeline(@TypeOf(stream).Messages, ex.pipe.Map(payload, .{}), @TypeOf(stream).MessageSink)
-    .LetValue(@TypeOf(stream).ShutdownWrite, .{}) {
-    return ex.sender(stream.messages(.{}), ex.pipe.map(payload, .{}), stream.messageSink())
-        .letValue(stream.shutdownWrite(), .{});
+fn more() bool {
+    return false;
 }
 
-fn queuedEcho(options: QueueOptions, stream: anytype) ex.sync.OpenChannel(@TypeOf(stream).OwnedMessage)
-    .LetValue(echoPair, .{ @TypeOf(stream), ?*net.BufferPool })
-    .LetValue(@TypeOf(stream).ShutdownWrite, .{}) {
-    return ex.sync.channel(@TypeOf(stream).OwnedMessage, .{
+fn Round(comptime Work: type) type {
+    return union(enum) {
+        eof: ex.Just(.{bool}),
+        work: Work.Then(more, .{}),
+    };
+}
+
+fn reply(stream: anytype, item: @TypeOf(stream).Borrowed) ex.VariantSender(Round(@TypeOf(stream).Send)) {
+    const Step = Round(@TypeOf(stream).Send);
+    const frame = item.frame() orelse return ex.variantSender(Step{ .eof = ex.just(true) });
+    return ex.variantSender(Step{ .work = stream.send(frame.payload, .{}).then(more, .{}) });
+}
+
+fn echoStream(stream: anytype) ex.Sequence(.{
+    @TypeOf(stream).Receive.LetValue(reply, .{@TypeOf(stream)}).RepeatUntil,
+    @TypeOf(stream).ShutdownWrite,
+}) {
+    const echo = stream.receive(.{}).letValue(reply, .{stream}).repeatUntil();
+    return ex.sequence(.{ echo, stream.shutdownWrite() });
+}
+
+fn queuedEcho(options: QueueOptions, stream: anytype) ex.Sequence(.{
+    ex.sync.OpenChannel(@TypeOf(stream).OwnedMessage).LetValue(echoPair, .{ @TypeOf(stream), QueueOptions }),
+    @TypeOf(stream).ShutdownWrite,
+}) {
+    const session = ex.sync.channel(@TypeOf(stream).OwnedMessage, .{
         .capacity = options.capacity,
         .allocator = options.allocator,
         .peak_occupancy = options.peak,
-    }).letValue(echoPair, .{ stream, options.pool }).letValue(stream.shutdownWrite(), .{});
+    }).letValue(echoPair, .{ stream, options });
+    return ex.sequence(.{ session, stream.shutdownWrite() });
 }
 
-fn echoPair(stream: anytype, pool: ?*net.BufferPool, queue: anytype) ex.WhenAll(.{
-    ex.Pipeline(@TypeOf(stream).MessagesOwned, ex.pipe.Identity, @TypeOf(queue).Writer),
-    ex.Pipeline(@TypeOf(queue).Reader, ex.pipe.Map(ownedPayload, .{}), @TypeOf(stream).MessageSink),
-}) {
-    const source = if (pool) |p| stream.messagesOwnedWithPool(.{}, p) else stream.messagesOwned(.{});
+fn Queued(comptime Stream: type) type {
+    return struct {
+        const Owned = Stream.OwnedMessage;
+        const Queue = ex.sync.ChannelView(Owned);
+        const Producer = Queue.Producer;
+        fn enqueue(producer: Producer, borrow: Owned.Borrow) Producer.AsyncPush {
+            return producer.asyncPush(borrow.item);
+        }
+        const Push = Round(Owned.Hold.LetValue(enqueue, .{Producer}));
+        fn copy(options: QueueOptions, producer: Producer, item: Stream.Borrowed) !ex.VariantSender(Push) {
+            const frame = item.frame() orelse return ex.variantSender(Push{ .eof = ex.just(true) });
+            const owned = if (options.pool) |pool| try Owned.initFromPool(pool, frame) else try Owned.init(options.allocator, frame);
+            const push = owned.hold().letValue(enqueue, .{producer});
+            return ex.variantSender(Push{ .work = push.then(more, .{}) });
+        }
+        fn close(producer: Producer) void {
+            producer.close();
+        }
+        fn write(stream: Stream, borrow: Owned.Borrow) Stream.Send {
+            return stream.send(borrow.item.frame.payload, .{});
+        }
+        fn sendOne(stream: Stream, item: Owned) Owned.Hold.LetValue(write, .{Stream}) {
+            return item.hold().letValue(write, .{stream});
+        }
+        fn drained(err: anyerror) !void {
+            if (err != error.ChannelClosed) return err;
+        }
+        // Only this session's two endpoints should dispatch inline.
+        const Local = struct { start_scheduler: ex.StartScheduler = .init(ex.InlineScheduler{}) };
+        const Pair = ex.WhenAll(.{
+            Stream.Receive.LetValue(copy, .{ QueueOptions, Producer }).RepeatUntil.Then(close, .{Producer}),
+            Queue.Consumer.AsyncPop.LetValue(sendOne, .{Stream}).Repeat.UponError(drained, .{}),
+        }).WriteEnv(Local);
+    };
+}
+
+fn echoPair(stream: anytype, options: QueueOptions, queue: anytype) Queued(@TypeOf(stream)).Pair {
+    const Q = Queued(@TypeOf(stream));
+    const producer = queue.producer();
     return ex.whenAll(.{
-        ex.sender(source, ex.pipe.identity(), queue.writer()),
-        ex.sender(queue.reader(), ex.pipe.map(ownedPayload, .{}), stream.messageSink()),
-    });
-}
-
-fn payload(frame: anytype) []const u8 {
-    return frame.payload;
-}
-
-fn ownedPayload(item: anytype) []const u8 {
-    return item.frame.payload;
+        stream.receive(.{}).letValue(Q.copy, .{ options, producer }).repeatUntil().then(Q.close, .{producer}),
+        queue.consumer().asyncPop().letValue(Q.sendOne, .{stream}).repeat().uponError(Q.drained, .{}),
+    }).writeEnv(Q.Local{});
 }
 
 fn printError(err: anyerror) void {
@@ -140,9 +187,9 @@ fn run(
     const env: ex.Env = .{ .allocator = queue_options.allocator };
     const pool_ptr: ?*ex.IoUring.ProvidedBufferPool = if (pool) |*p| p else null;
     if (options.queued) {
-        try runServer(context, pc, options.*, env, pool_ptr, ex.upstream().letValue(queuedEcho, .{queue_options}));
+        try runServer(context, pc, options.*, env, pool_ptr, queuedEcho, .{queue_options});
     } else {
-        try runServer(context, pc, options.*, env, pool_ptr, ex.upstream().letValue(echoStream, .{}));
+        try runServer(context, pc, options.*, env, pool_ptr, echoStream, .{});
     }
 }
 
@@ -152,98 +199,65 @@ fn runServer(
     options: support.Options,
     env: ex.Env,
     pool: ?*ex.IoUring.ProvidedBufferPool,
-    echo: anytype,
+    comptime Echo: anytype,
+    echo_args: anytype,
 ) !void {
-    var sessions: ex.CountingScope = .{};
-    defer sessions.deinit();
+    const EchoArgs = @TypeOf(echo_args);
+
+    const Spawn = struct {
+        pool: ?*ex.IoUring.ProvidedBufferPool,
+        echo_args: EchoArgs,
+        sessions: ex.AsyncScopeToken,
+
+        pub fn call(self: @This(), acquired: ex.sync.Semaphore.Permit, accepted: anytype) !void {
+            var permit = acquired;
+            var pending = accepted;
+            pending.setReceivePool(self.pool);
+
+            var session = permit.move().hold()
+                .letValue(pending.move().open(), .{})
+                .letValue(Echo, self.echo_args)
+                .uponError(printError, .{});
+            errdefer ex.discardSender(&session);
+            try self.sessions.spawn(session);
+        }
+    };
     var permits = try ex.sync.Semaphore.init(options.max_connections, options.max_connections);
-
     var remaining = options.max_sessions;
-    const listening = pc.listen(context, options.listen).then(announce, .{});
-    if (options.pipe_accept) {
-        const accepting = ex.upstream()
-            .letValue(acceptPipeline, .{ &permits, sessions.getToken(), env, pool, echo, &remaining })
-            .letValue(closeAndJoin, .{&sessions})
-            .letError(cancelAndJoinError, .{&sessions})
-            .letStopped(cancelAndJoinStopped, .{&sessions});
-        _ = try listening.letValue(accepting, .{}).syncWait(env);
-    } else {
-        const accepting = ex.upstream()
-            .letValue(acceptWithPermit, .{&permits})
-            .then(spawnSession, .{ sessions.getToken(), env, pool, echo })
-            .then(reachedSessionLimit, .{&remaining})
-            .uponError(printTransientAcceptError, .{})
-            .repeatUntil()
-            .letValue(closeAndJoin, .{&sessions})
-            .letError(cancelAndJoinError, .{&sessions})
-            .letStopped(cancelAndJoinStopped, .{&sessions});
-        _ = try listening.letValue(accepting, .{}).syncWait(env);
-    }
-}
 
-fn closeAndJoin(sessions: *ex.CountingScope) ex.CountingScope.Join {
-    sessions.close();
-    return sessions.join();
-}
+    const AcceptLoop = struct {
+        pool: ?*ex.IoUring.ProvidedBufferPool = null,
+        echo_args: EchoArgs,
+        permits: *ex.sync.Semaphore = undefined,
+        remaining: *?usize = undefined,
 
-fn swallowJoinStopped() void {}
-
-fn cancelAndJoinError(sessions: *ex.CountingScope, err: anyerror) ex.CountingScope.Join
-    .UponStopped(swallowJoinStopped, .{})
-    .LetValue(ex.JustError(.{}), .{}) {
-    sessions.close();
-    sessions.requestStop();
-    return sessions.join()
-        .uponStopped(swallowJoinStopped, .{})
-        .letValue(ex.justError(ex.Values(.{}), err), .{});
-}
-
-fn cancelAndJoinStopped(sessions: *ex.CountingScope) ex.CountingScope.Join
-    .LetValue(ex.JustStopped(.{}), .{}) {
-    sessions.close();
-    sessions.requestStop();
-    return sessions.join()
-        .letValue(ex.justStopped(ex.Values(.{})), .{});
-}
-
-const PermitTicket = ex.sync.Semaphore.PermitTicket;
-
-fn acceptWithPermit(
-    permits: *ex.sync.Semaphore,
-    listener: anytype,
-) ex.sync.Semaphore.AcquirePermit
-    .LetValue(acceptPending, .{@TypeOf(listener)}) {
-    return permits.acquirePermit().letValue(acceptPending, .{listener});
-}
-
-fn acceptPending(listener: anytype, permit: PermitTicket) @TypeOf(listener).AcceptPending
-    .LetValue(acceptedTickets, .{PermitTicket}) {
-    return listener.acceptPending().letValue(acceptedTickets, .{permit});
-}
-
-fn acceptedTickets(permit: PermitTicket, pending: anytype) ex.Just(.{ PermitTicket, @TypeOf(pending) }) {
-    return ex.just(.{ permit, pending });
-}
-
-fn spawnSession(
-    token: ex.CountingScope.Token,
-    env: ex.Env,
-    pool: ?*ex.IoUring.ProvidedBufferPool,
-    echo: anytype,
-    permit_ticket: PermitTicket,
-    pending_ticket: anytype,
-) !void {
-    var permit = try permit_ticket.take();
-    errdefer permit.release();
-    var pending = try pending_ticket.take();
-    errdefer pending.deinit();
-    pending.setReceivePool(pool);
-
-    const session = permit.hold()
-        .letValue(pending.open(), .{})
-        .letValue(echo, .{})
-        .uponError(printError, .{});
-    try ex.spawn(session, token, env);
+        pub fn call(self: @This(), sessions: ex.AsyncScopeToken, listener: anytype) ex.Sequence(.{
+            ex.sync.Semaphore.AcquireOwnedPermit,
+            @TypeOf(listener).AcceptOwned,
+        })
+            .Then(Spawn, .{})
+            .Then(reachedSessionLimit, .{*?usize})
+            .UponError(printTransientAcceptError, .{})
+            .RepeatUntil {
+            return ex.sequence(.{
+                self.permits.acquireOwnedPermit(),
+                listener.acceptOwned(),
+            })
+                .then(Spawn, .{ self.pool, self.echo_args, sessions })
+                .then(reachedSessionLimit, .{self.remaining})
+                .uponError(printTransientAcceptError, .{})
+                .repeatUntil();
+        }
+    };
+    _ = try pc.listen(context, options.listen)
+        .then(announce, .{})
+        .letAsyncScope(AcceptLoop, .{
+            .pool = pool,
+            .echo_args = echo_args,
+            .permits = &permits,
+            .remaining = &remaining,
+        })
+        .syncWait(env);
 }
 
 fn reachedSessionLimit(remaining: *?usize) bool {
@@ -252,89 +266,4 @@ fn reachedSessionLimit(remaining: *?usize) bool {
         return count.* == 0;
     }
     return false;
-}
-
-fn Accept(comptime Listener: type) type {
-    return struct {
-        pub const Event = union(enum) {
-            accepted: struct {
-                permit: PermitTicket,
-                pending: Listener.PendingTicket,
-            },
-            transient,
-        };
-
-        pub fn wrap(permit: PermitTicket, pending: Listener.PendingTicket) ?Event {
-            return .{ .accepted = .{ .permit = permit, .pending = pending } };
-        }
-
-        pub fn eofOrTransient(err: anyerror) !?Event {
-            if (err == error.SessionLimitReached) return null;
-            _ = try printTransientAcceptError(err);
-            return .transient;
-        }
-    };
-}
-
-fn isAccepted(event: anytype) bool {
-    return event == .accepted;
-}
-
-fn checkSessionLimit(remaining: *?usize) !void {
-    if (remaining.*) |count| {
-        if (count == 0) return error.SessionLimitReached;
-    }
-}
-
-/// Pull-port counterpart to the `repeatUntil` accept loop: stops with `null`
-/// (EOF) once `remaining` hits zero, otherwise yields borrowed permit and
-/// pending connection tickets directly through the pipeline.
-fn acceptOne(
-    permits: *ex.sync.Semaphore,
-    listener: anytype,
-    remaining: *?usize,
-) ex.Just(.{})
-    .Then(checkSessionLimit, .{*?usize})
-    .LetValue(acceptWithPermit, .{ *ex.sync.Semaphore, @TypeOf(listener) })
-    .Then(Accept(@TypeOf(listener)).wrap, .{})
-    .UponError(Accept(@TypeOf(listener)).eofOrTransient, .{}) {
-    const Scope = Accept(@TypeOf(listener));
-    return ex.just(.{})
-        .then(checkSessionLimit, .{remaining})
-        .letValue(acceptWithPermit, .{ permits, listener })
-        .then(Scope.wrap, .{})
-        .uponError(Scope.eofOrTransient, .{});
-}
-
-fn acceptPipeline(
-    permits: *ex.sync.Semaphore,
-    token: ex.CountingScope.Token,
-    env: ex.Env,
-    pool: ?*ex.IoUring.ProvidedBufferPool,
-    echo: anytype,
-    remaining: *?usize,
-    listener: anytype,
-) ex.Pipeline(
-    ex.source.Pull(acceptOne, .{ *ex.sync.Semaphore, @TypeOf(listener), *?usize }),
-    ex.pipe.Filter(isAccepted, .{}),
-    ex.sink.Push(spawnAccepted, .{ ex.CountingScope.Token, ex.Env, ?*ex.IoUring.ProvidedBufferPool, @TypeOf(echo), *?usize }),
-) {
-    return ex.sender(
-        ex.source.pull(acceptOne, .{ permits, listener, remaining }),
-        ex.pipe.filter(isAccepted, .{}),
-        ex.sink.push(spawnAccepted, .{ token, env, pool, echo, remaining }),
-    );
-}
-
-fn spawnAccepted(
-    token: ex.CountingScope.Token,
-    env: ex.Env,
-    pool: ?*ex.IoUring.ProvidedBufferPool,
-    echo: anytype,
-    remaining: *?usize,
-    event: anytype,
-) !void {
-    const accepted = event.accepted;
-    try spawnSession(token, env, pool, echo, accepted.permit, accepted.pending);
-    if (remaining.*) |*count| count.* -= 1;
 }

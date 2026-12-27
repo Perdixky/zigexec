@@ -1,4 +1,3 @@
-const traits = @import("completion_traits.zig");
 const StartGuard = @import("start_guard.zig").StartGuard;
 const c = @import("../execution/protocol.zig");
 const fluent = @import("../execution/sender.zig");
@@ -18,8 +17,18 @@ pub fn Scheduled(comptime Scheduler: type) type {
     return struct {
         scheduler: Scheduler,
         pub const Values = @Tuple(&.{});
-        pub const can_error = traits.fallible(submit_return);
+        // Even queue-backed schedulers can reject submit() inline.
+        pub const completion_behaviour: @import("completion_behaviour.zig").CompletionBehaviour =
+            if (Scheduler == @import("../schedulers/inline.zig").InlineScheduler)
+                .inline_completion
+            else if (Scheduler == @import("../schedulers/trampoline.zig").TrampolineScheduler)
+                .{ .affinity = .same_thread }
+            else
+                .unknown;
         const Self = @This();
+        pub fn getCompletionScheduler(self: Self) Scheduler {
+            return self.scheduler;
+        }
         pub fn Operation(comptime R: type) type {
             return struct {
                 scheduler: Scheduler,
@@ -31,7 +40,7 @@ pub fn Scheduled(comptime Scheduler: type) type {
                     self.started.begin();
                     if (comptime is_error_union) {
                         self.scheduler.submit(&self.task) catch |err| {
-                            self.receiver.setError(err);
+                            self.receiver.setValue(err);
                         };
                     } else {
                         self.scheduler.submit(&self.task);
@@ -50,4 +59,38 @@ pub fn Scheduled(comptime Scheduler: type) type {
             out.* = .{ .scheduler = self.scheduler, .receiver = .init(receiver) };
         }
     };
+}
+
+/// Unwrap the fluent `Sender(Impl)` facade to its concrete implementation type.
+fn unwrap(comptime S: type) type {
+    if (@typeInfo(S) == .@"struct" and @hasDecl(S, "__zigexec_facade")) return S.Implementation;
+    return S;
+}
+
+pub fn hasCompletionScheduler(comptime S: type) bool {
+    const I = unwrap(S);
+    if (@hasDecl(I, "__zigexec_known_scheduler")) return I.__zigexec_known_scheduler;
+    if (@hasDecl(I, "getCompletionScheduler")) return true;
+    if (@hasDecl(I, "forwards_value_scheduler") and I.forwards_value_scheduler)
+        return hasCompletionScheduler(@FieldType(I, "sender"));
+    return false;
+}
+
+/// The success scheduler is a property of the sender, not the environment
+/// of the receiver. An adaptor must explicitly opt in to forwarding it.
+pub fn CompletionScheduler(comptime S: type) type {
+    const I = unwrap(S);
+    if (@hasDecl(I, "getCompletionScheduler"))
+        return @TypeOf(@as(I, undefined).getCompletionScheduler());
+    if (@hasDecl(I, "forwards_value_scheduler") and I.forwards_value_scheduler)
+        return CompletionScheduler(@FieldType(I, "sender"));
+    @compileError("zigexec.getCompletionScheduler: unknown success scheduler; use schedule or continuesOn before onWith");
+}
+
+pub fn getCompletionScheduler(sender: anytype) CompletionScheduler(@TypeOf(sender)) {
+    const S = @TypeOf(sender);
+    const I = unwrap(S);
+    const impl = if (S == I) sender else sender.inner;
+    if (@hasDecl(I, "getCompletionScheduler")) return impl.getCompletionScheduler();
+    return getCompletionScheduler(impl.sender);
 }

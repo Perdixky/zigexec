@@ -16,7 +16,7 @@ pub fn isFunction(comptime T: type) bool {
 
 /// Normalize a callback struct type or comptime function together with its
 /// explicit capture type list (e.g. `.{}` or `.{ T1, T2 }`). Used by
-/// type-level constructors such as `Then`, `LetValue`, `Bulk`, `source.Pull`, and `sink.Push`.
+/// type-level constructors such as `Then`, `LetValue`, and `Bulk`.
 pub fn Type(comptime callback: anytype, comptime arg_types: anytype) type {
     if (!tuple.isTuple(@TypeOf(arg_types)))
         @compileError("zigexec: expected a tuple of capture types such as .{} or .{T}");
@@ -59,7 +59,7 @@ pub fn init(comptime callback: anytype, args: anytype) Resolved(callback, @TypeO
     return initState(Callback, args);
 }
 
-/// Initialize the fields shared by callback structs and custom pipe transforms.
+/// Initialize the fields of a callback struct.
 pub fn initState(comptime Callback: type, args: anytype) Callback {
     const A = @TypeOf(args);
     if (A == Callback) return args;

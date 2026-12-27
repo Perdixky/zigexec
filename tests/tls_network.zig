@@ -47,21 +47,21 @@ fn handshake(
         const linux = std.os.linux;
         try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(client.slot.socket.control.fd, linux.SHUT.WR)));
         var truncated_buffer: [64]u8 = undefined;
-        const msg = (try server.view().receive(&truncated_buffer, .{}).syncWait(.{})).?[0].message;
+        const msg = (try server.view().receiveInto(&truncated_buffer, .{}).syncWait(.{})).?[0].message;
         try t.expectEqualStrings("secure", msg.payload);
-        try t.expectError(error.TlsTruncated, server.view().receive(&truncated_buffer, .{}).syncWait(.{}));
+        try t.expectError(error.TlsTruncated, server.view().receiveInto(&truncated_buffer, .{}).syncWait(.{}));
         return;
     }
     try done(client.view().shutdownWrite());
     var buffer: [64]u8 = undefined;
-    const msg = (try server.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    const msg = (try server.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0].message;
     try t.expectEqualStrings("secure", msg.payload);
-    try t.expectEqual(Owner.Received.eof, (try server.view().receive(&buffer, .{}).syncWait(.{})).?[0]);
+    try t.expectEqual(Owner.Received.eof, (try server.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0]);
     try done(server.view().send("reply", .{}));
     try done(server.view().shutdownWrite());
-    const reply = (try client.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    const reply = (try client.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0].message;
     try t.expectEqualStrings("reply", reply.payload);
-    try t.expectEqual(Owner.Received.eof, (try client.view().receive(&buffer, .{}).syncWait(.{})).?[0]);
+    try t.expectEqual(Owner.Received.eof, (try client.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0]);
 }
 
 fn requestStop(context: *ex.IoUring, stop: *ex.StopSource) void {
@@ -202,7 +202,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             err: ?anyerror = null,
             fn run(self: *@This()) void {
                 var rbuf: [64]u8 = undefined;
-                _ = self.view.receive(&rbuf, .{}).syncWait(.{}) catch |e| {
+                _ = self.view.receiveInto(&rbuf, .{}).syncWait(.{}) catch |e| {
                     self.err = e;
                     return;
                 };
@@ -242,13 +242,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
             const ListenerView = P.ListenerView(*ex.IoUring);
             const ConnView = P.ConnectionView(*ex.IoUring);
 
-            fn payload(frame: ConnView.Message) []const u8 {
-                return frame.payload;
+            fn onEof(err: anyerror) !void {
+                if (err != error.EndOfStream) return err;
             }
-            fn echo(conn: ConnView) ex.Pipeline(ConnView.Messages, ex.pipe.Map(payload, .{}), ConnView.MessageSink)
-                .LetValue(ConnView.ShutdownWrite, .{}) {
-                return ex.sender(conn.messages(.{}), ex.pipe.map(payload, .{}), conn.messageSink())
-                    .letValue(conn.shutdownWrite(), .{});
+            fn reply(conn: ConnView, item: ConnView.Borrowed) !ConnView.Send {
+                const frame = item.frame() orelse return error.EndOfStream;
+                return conn.send(frame.payload, .{});
+            }
+            fn echo(conn: ConnView) ConnView.Receive.LetValue(reply, .{ConnView}).Repeat.UponError(onEof, .{}).LetValue(ConnView.ShutdownWrite, .{}) {
+                return conn.receive(.{}).letValue(reply, .{conn}).repeat().uponError(onEof, .{}).letValue(conn.shutdownWrite(), .{});
             }
             fn printError(err: anyerror) void {
                 std.debug.print("session error: {s}\n", .{@errorName(err)});
@@ -272,11 +274,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
                 try ex.spawn(session, sessions.getToken(), env);
             }
-            fn announce(self: *Self, l: ListenerView) !ListenerView {
+            fn acceptLoop(self: *Self, sessions: *ex.CountingScope, env: ex.Env, l: ListenerView) !ListenerView.AcceptPending.Then(spawnOne, .{ *Self, *ex.CountingScope, ex.Env }).Repeat {
+                // Bind port zero once. Both clients must reach this listener.
                 const addr = try l.localEndpoint();
                 self.port.store(addr.ipv4.port, .release);
                 self.ready.finish();
-                return l;
+                return l.acceptPending().then(spawnOne, .{ self, sessions, env }).repeat();
             }
             fn swallowJoinStopped() void {}
             fn closeAndJoin(sessions: *ex.CountingScope) ex.CountingScope.Join {
@@ -306,16 +309,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     .local = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, 0),
                     .security = .{ .tls_server = self.server_cfg },
                 }, format);
-                const accepting = ex.upstream()
-                    .letValue(ListenerView.acceptPending, .{})
-                    .then(spawnOne, .{ self, &sessions, env })
-                    .repeat()
+                const result = pc.listen(self.context, .{ .handshake_timeout_ns = 30 * std.time.ns_per_s })
+                    .letValue(acceptLoop, .{ self, &sessions, env })
                     .letValue(closeAndJoin, .{&sessions})
                     .letError(cancelAndJoinError, .{&sessions})
-                    .letStopped(cancelAndJoinStopped, .{&sessions});
-                const result = pc.listen(self.context, .{ .handshake_timeout_ns = 30 * std.time.ns_per_s })
-                    .then(announce, .{self})
-                    .letValue(accepting, .{})
+                    .letStopped(cancelAndJoinStopped, .{&sessions})
                     .syncWait(env) catch |err| {
                     self.failure = err;
                     self.ready.finish();
@@ -330,9 +328,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         defer server_stop.deinit();
         var srv: EchoServer = .{ .context = context, .server_cfg = &tls_cfg, .stop = &server_stop };
         const srv_thread = try std.Thread.spawn(.{}, EchoServer.threadMain, .{&srv});
+        var joined = false;
+        defer if (!joined) {
+            _ = server_stop.requestStop();
+            srv_thread.join();
+        };
         srv.ready.run();
-        if (srv.failure) |err| return err;
         const port = srv.port.load(.acquire);
+        if (port == 0) return srv.failure orelse error.ListenerNotReady;
         const addr = net.Endpoint.ip4(.{ 127, 0, 0, 1 }, port).address;
 
         // Client A: raw TCP connect, stalls indefinitely without sending TLS ClientHello.
@@ -353,12 +356,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         defer _ = client_b.close().syncWait(.{}) catch {};
         try done(client_b.view().send("hello-b", .{}));
         var reply_buf: [32]u8 = undefined;
-        const reply = (try client_b.view().receive(&reply_buf, .{}).syncWait(.{})).?[0].message;
+        const reply = (try client_b.view().receiveInto(&reply_buf, .{}).syncWait(.{})).?[0].message;
         try t.expectEqualStrings("hello-b", reply.payload);
 
         // Stop the server while A is still stalled in TLS handshake and B is still connected.
         _ = server_stop.requestStop();
         srv_thread.join();
+        joined = true;
         if (srv.failure) |err| return err;
         try t.expect(srv.stopped);
         try t.expectEqual(@as(usize, 2), srv.session_starts.load(.acquire));

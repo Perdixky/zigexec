@@ -10,9 +10,9 @@
 
 ```zig
 const Stream = @TypeOf(connection);
-const Read = Stream.Receive.WithTimeout(*ex.IoUring);
+const Read = Stream.ReceiveInto.WithTimeout(*ex.IoUring);
 var buffer: [16]u8 = undefined;
-const read: Read = connection.receive(&buffer, .{}).withTimeout(ctx, 2 * std.time.ns_per_s);
+const read: Read = connection.receiveInto(&buffer, .{}).withTimeout(ctx, 2 * std.time.ns_per_s);
 const result = (try read.syncWait(.{})) orelse return;
 switch (result[0]) {
     .message, .fragment => |msg| std.debug.print("read {d} bytes\n", .{msg.payload.len}),
@@ -33,25 +33,39 @@ switch (result[0]) {
 
 ## 周期 tick
 
-`time.ticks(ctx, period_ns)` 创建 `time.Ticks(Context)` 数据源。用 `ex.pipeline(ticks, ex.pipe.identity(), ex.sink.push(Handle, args))` 逐项处理，或用 `ex.pipe.take(n)` 在第 n 个 tick 后成功结束。每个条目含计划时间和错过的周期数，慢 handler 完成后沿固定时间线继续。
+把 `var timer = ex.time.timer(ctx, period_ns)` 保存在稳定地址。`timer.next()` 返回发送一个 `Tick` 的 sender，包含计划时间与错过的周期数。用 `timer.next().then(handle, .{}).repeatUntil()` 逐次等待，`handle` 返回 true 时结束。处理较慢时仍按原计划推进。
 
 ## 限制队列与资源数量
 
-用分配器和正容量创建 `sync.Channel(T)`。队列满时发送方等待，队列打开且为空时接收方等待。发送和接收都是可组合的 sender，支持取消。
+`sync.Channel(T)` 和 `sync.channel(T, options)` 是 zigexec 提供的有界 FIFO。后者返回管理队列生命周期的 sender。两者共用[一份实现](../src/sync/channel.zig)。C++26 的 [`<execution>`](https://eel.is/c++draft/execution.syn) 没有 `async_channel`。这里采用了独立提案 P0260R23 的[非等待操作](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-concurrent-concept)和[异步操作](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-async-concept)，保留了 Zig 的错误联合和显式所有权。需要阻塞等待时可以用 `syncWait`，没有另加阻塞接口和 `emplace` 系列。
 
 ```zig
-const Channel = ex.sync.Channel(u32);
-var messages = try Channel.init(allocator, 2);
-defer messages.deinit();
+var q = try ex.sync.Channel(u32).init(allocator, 32);
+defer q.deinit();
 
-_ = try messages.send(0).syncWait(.{});
-messages.close();
-const receive: Channel.Receive = messages.receive();
-const first = (try receive.syncWait(.{})).?[0]; // @as(?u32, 0)
-const end = (try messages.receive().syncWait(.{})).?[0]; // null
+try q.tryPush(21);
+_ = try q.asyncPush(42).syncWait(.{});
+q.close();
+const first = try q.tryPop(); // 21
+const second = (try q.asyncPop().syncWait(.{})).?[0]; // 42
 ```
 
-通道关闭后拒绝新发送，已有值仍可读完。 `receive` 成功元组里的 optional 表示值或已排空。 `syncWait` 的外层 optional 表示成功或停止。销毁前先等所有等待者收尾，并排空通道。
+| 操作 | 成功 | 暂时不能完成 | 关闭后 |
+|---|---|---|---|
+| `tryPush(item)` | `void` | `ChannelFull` 或竞争错误 | `ChannelClosed` |
+| `tryPop()` | `T` | `ChannelEmpty` 或竞争错误 | 读完余项后 `ChannelClosed` |
+| `asyncPush(item)` | 空元组 | 等待空间 | `ChannelClosed` |
+| `asyncPop()` | 一个 `T` | 等待数据 | 读完余项后 `ChannelClosed` |
+
+把 `q.producer()` 传给写入任务，把 `q.consumer()` 传给读取任务。生产端提供 `tryPush`、`asyncPush`、`send`、`sendOwned`，消费端提供 `tryPop`、`asyncPop`、`receive`。两端都可以查询 `capacity()`、`isClosed()` 或显式调用 `close()` 关闭整个队列。关闭后仍可读完缓冲区。
+
+`Channel` 和 `ChannelView` 都支持这两个端点。每个端点只借用一个指针，复制端点不会延长队列寿命。手动管理队列时，等所有任务清理完再调用 `deinit()`。使用 `sync.channel` 时，在持有视图的子链里完成所有读写。参见[回显示例](../examples/async_echo.zig)。
+
+`try` 操作不会等待锁或执行其他等待者的回调。`ChannelBusy` 表示内部锁被占用。`ChannelBusyAsync` 表示需要唤醒异步等待者。遇到后者应转用异步操作，持续重试可能永远无法推进。`isClosed()` 只反映查询时的状态。`close()` 可重复调用，它拒绝新写入并唤醒等待者。`capacity()` 只限制队列中的元素数量。并发任务、已取出的消息和正在等候入队的消息都要单独控制。
+
+`asyncPush` 和 `asyncPop` 交给接收方的启动调度器交付结果。`syncWait` 自动提供调度器，手动连接时须设置 `start_scheduler`。等待期间取消会收到 stopped，已确定的交接不会被迟到的取消撤销。调度器若拒绝交付则报告调度错误，已经出队的唯一句柄由框架释放。`send`、`sendOwned`、`receive` 保留原来的内联完成语义。`receive` 在关闭并排空时成功交付 `null`。当 `T` 本身可选时，`asyncPop` 可以明确区分值 `null` 和队列关闭。
+
+普通值直接传 `item`。对 `channel_owned` 类型，使用 `tryPush(&item)` 或 `asyncPush(&item)` 并让句柄保持有效到操作完成。只有接纳时才调用 `take()`，失败的 `tryPush` 不改变句柄。自定义 `take()` 应只移交句柄，避免阻塞或重入队列。队列在初始化时分配一次环形缓冲区，等待节点嵌在操作状态中。等所有使用者退出后再 `deinit()`，它会释放剩余的唯一句柄。[队列测试](../tests/channel.zig)覆盖了取消、线程竞争、关闭和所有权。
 
 用 `sync.Semaphore.init(available, maximum)` 管理许可。做作用域限流或并发上限时优先用 `acquirePermit()`：它按 FIFO 排队并产出一次性 `PermitTicket`（`borrowed_result = true`），若未调用 `ticket.take()` 转移所有权，许可会在 operation 清理时（无论成功、报错还是取消）自动归还；需要移交给子任务时调用 `ticket.take()` 取出 `Permit`，再用 `permit.hold()` 绑定到子任务清理阶段自动归还。单纯的事件门通知（如 `init(0, 1)`）可使用 `acquire()` 与 `release()`。取消会摘除等待节点。
 

@@ -26,3 +26,18 @@ pub fn isTuple(comptime T: type) bool {
     // .{} has the empty anonymous struct type on Zig master.
     return @typeInfo(T) == .@"struct" and (@typeInfo(T).@"struct".is_tuple or T == @TypeOf(.{}));
 }
+
+/// Flatten the success tuples of a fixed collection in input order.
+pub fn AllValues(comptime Senders: type) type {
+    var count: usize = 0;
+    for (@typeInfo(Senders).@"struct".field_types) |f| count += @typeInfo(f.Values).@"struct".field_types.len;
+    var types: [count]type = undefined;
+    var i: usize = 0;
+    for (@typeInfo(Senders).@"struct".field_types) |f| {
+        for (@typeInfo(f.Values).@"struct".field_types) |v| {
+            types[i] = v;
+            i += 1;
+        }
+    }
+    return @Tuple(&types);
+}

@@ -34,6 +34,10 @@ Context 优先使用内核支持的延迟任务执行。内核拒绝这些初始
 
 停止请求可能取消队列里的请求，也可能要求内核取消在途 I/O。已提交请求的存储须保留到目标 CQE 与关联的取消 CQE 都收尾。如果 I/O 先于取消完成，仍可能收到成功结果。
 
+在所属 reactor 上启动的普通 I/O 会优先使用[本地取消登记](../src/backends/io_uring/cancellation.zig)。停止源首次被观察时记住所属 reactor 的编号。之后的请求只读停止状态，在 reactor 线程上挂入本地链表，完成前从链表摘除。明文连接的普通收发可以同时观察父令牌和连接关闭令牌，省去每次收发合并停止源的开销。无需给自定义 sender 添加标记。
+
+发起停止的线程只通知对应的 reactor 重新检查令牌。通知中没有请求指针。reactor 合并通知后扫描当前登记的请求，因此一次检查的成本随活跃登记数线性增长。即使旧操作已经完成且地址被复用，检查也只会依据当前操作的令牌发起取消。显式注册的 `StopCallback` 仍同步执行。令牌来自其他 reactor 已绑定的停止源，或请求从其他线程提交时，仍使用取消槽或回调。TLS 继续通过资源守卫合并停止源。
+
 描述符、地址与缓冲区在完成前须有效。资源视图可通过[所有权与借用规则](lifetimes.zh-CN.md)协调生命周期。使用裸 fd 时，由调用方等在途工作收尾再关闭 fd。
 
 `ctx.shutdown()` 拒绝新工作，并请求取消队列里和在途的 I/O。关闭前接纳的 reactor 任务仍可运行。 `ctx.deinit()` 等待 reactor 退出并释放 ring，应在 reactor 外部、相关使用者收尾后调用。
@@ -41,6 +45,8 @@ Context 优先使用内核支持的延迟任务执行。内核拒绝这些初始
 ## 使用提供缓冲区接收
 
 TCP 服务可通过 `.provided_buffers = .{ .group = 1, .count = 512 }` 请求由服务管理的缓冲池。自行提供池时，要在所属 reactor 注册，并保持到源 sender 完成。每个缓冲区借用到对应交付及清理完成。即使 handler 在其他调度器完成，缓冲区也由 reactor 归还。
+
+[RecvLoop.run](../src/backends/io_uring/recv_loop.zig) 用 `letValue` 把借用的切片传给 `handler.onBytes`。处理器返回的 sender 产出 `false` 时继续接收，产出 `true` 时提前结束。`repeatUntil` 跨轮复用已连接的[接收操作](../src/backends/io_uring/recv_buffer.zig)。处理器在清理期间仍可读取切片。提前退出时，`retire` 会等在途接收收尾、缓冲区归还后再向下游交付结果。
 
 成功 CQE 带有 `F_MORE` 时，同一个 multishot SQE 可以交付多次接收。当前请求结束后，后端可以提交新的接收。池耗尽时可使用私有降级缓冲，数量由 `private_buffer_limit` 限制。该预算与 CQ 容量可以分别调整，参见 [CQ 容量对照](../benchmarks/results/2026-12-06-recv-sequence.md)。
 

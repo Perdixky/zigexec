@@ -10,9 +10,9 @@ Apply a relative timeout to a sender with `.withTimeout(ctx, ns)` (or `time.with
 
 ```zig
 const Stream = @TypeOf(connection);
-const Read = Stream.Receive.WithTimeout(*ex.IoUring);
+const Read = Stream.ReceiveInto.WithTimeout(*ex.IoUring);
 var buffer: [16]u8 = undefined;
-const read: Read = connection.receive(&buffer, .{}).withTimeout(ctx, 2 * std.time.ns_per_s);
+const read: Read = connection.receiveInto(&buffer, .{}).withTimeout(ctx, 2 * std.time.ns_per_s);
 const result = (try read.syncWait(.{})) orelse return;
 switch (result[0]) {
     .message, .fragment => |msg| std.debug.print("read {d} bytes\n", .{msg.payload.len}),
@@ -33,25 +33,39 @@ The deadline wrapper waits for both sides to retire. A target blocked in a syste
 
 ## Periodic ticks
 
-`time.ticks(ctx, period_ns)` creates a `time.Ticks(Context)` source. Use `ex.pipeline(ticks, ex.pipe.identity(), ex.sink.push(Handle, args))` to process each tick, or `ex.pipe.take(n)` to stop after n ticks. Each item includes the scheduled instant and the number of missed periods. A slow handler resumes on the same fixed timeline.
+Keep `var timer = ex.time.timer(ctx, period_ns)` at a stable address. `timer.next()` returns a sender of `Tick` with the scheduled instant and number of missed periods. `timer.next().then(handle, .{}).repeatUntil()` stops when `handle` returns true. A slow handler stays on the same fixed timeline.
 
 ## Bound a queue or a shared resource
 
-Create `sync.Channel(T)` with an allocator and positive capacity. A sender waits when the buffer is full, and a receiver waits while an open channel is empty. As with other senders, both operations can be composed with cancellation.
+`sync.Channel(T)` and `sync.channel(T, options)` are zigexec bounded FIFO extensions. The latter returns a sender that owns the queue lifetime. Both use [the same implementation](../src/sync/channel.zig). C++26 [`<execution>`](https://eel.is/c++draft/execution.syn) has no `async_channel`. These operations follow the [non-waiting](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-concurrent-concept) and [asynchronous](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-async-concept) parts of the separate P0260R23 proposal with Zig error unions and explicit ownership. Use `syncWait` for a blocking wait. There are no dedicated blocking or `emplace` overloads.
 
 ```zig
-const Channel = ex.sync.Channel(u32);
-var messages = try Channel.init(allocator, 2);
-defer messages.deinit();
+var q = try ex.sync.Channel(u32).init(allocator, 32);
+defer q.deinit();
 
-_ = try messages.send(0).syncWait(.{});
-messages.close();
-const receive: Channel.Receive = messages.receive();
-const first = (try receive.syncWait(.{})).?[0]; // @as(?u32, 0)
-const end = (try messages.receive().syncWait(.{})).?[0]; // null
+try q.tryPush(21);
+_ = try q.asyncPush(42).syncWait(.{});
+q.close();
+const first = try q.tryPop(); // 21
+const second = (try q.asyncPop().syncWait(.{})).?[0]; // 42
 ```
 
-Closing a channel rejects new sends and allows existing values to drain. The inner optional from `receive` represents a value or the drained channel. The optional from `syncWait` represents success or stopped. Retire all waiters and drain values before calling `deinit`.
+| Operation | Success | Pending | Closed |
+|---|---|---|---|
+| `tryPush(item)` | `void` | `ChannelFull` or contention | `ChannelClosed` |
+| `tryPop()` | `T` | `ChannelEmpty` or contention | `ChannelClosed` after draining |
+| `asyncPush(item)` | Empty tuple | Waits for space | `ChannelClosed` |
+| `asyncPop()` | One `T` | Waits for data | `ChannelClosed` after draining |
+
+Pass `q.producer()` to writing tasks and `q.consumer()` to reading tasks. The producer offers `tryPush`, `asyncPush`, `send` and `sendOwned`. The consumer offers `tryPop`, `asyncPop` and `receive`. Both ends can call `capacity()`, `isClosed()` and `close()`. Closing either end closes the queue and leaves buffered items available to readers.
+
+Both `Channel` and `ChannelView` expose these endpoints. Each holds one borrowed pointer. Copies share the queue's lifetime. For a manual queue, wait for all users to finish cleanup before calling `deinit()`. With `sync.channel`, finish all reads and writes inside the chain that holds the view. See the [echo example](../examples/async_echo.zig).
+
+The `try` operations never wait for a lock or dispatch another waiter's callback. `ChannelBusy` indicates lock contention. `ChannelBusyAsync` means the operation would need to wake a waiter. Fall back to an async operation in this case, as retrying may never make progress. `isClosed()` gives a snapshot. `close()` is idempotent, rejects further pushes and wakes waiters. `capacity()` bounds buffered items only. Limit concurrent work, extracted messages and outstanding producers separately.
+
+`asyncPush` and `asyncPop` deliver results through the receiver's start scheduler. `syncWait` provides one automatically. Set `start_scheduler` when connecting manually. Cancellation while waiting delivers stopped. Later cancellation cannot undo a committed transfer. If scheduling fails, the scheduler error propagates and the framework releases any undelivered owned result. `send`, `sendOwned` and `receive` retain inline completion. `receive` succeeds with `null` after the closed queue drains. For optional payloads, `asyncPop` distinguishes a stored `null` from closure.
+
+Pass ordinary values directly. For `channel_owned` handles, use `tryPush(&item)` or `asyncPush(&item)` and keep the handle stable until completion. Only admission calls `take()`. A failed `tryPush` preserves the handle. A custom `take()` must avoid blocking and re-entry. Queue construction allocates the ring once. Each operation embeds its waiter. Once all users have retired, `deinit()` releases any unclaimed owned values. See the [queue tests](../tests/channel.zig) for ownership, contention, cancellation and closure.
 
 Use `sync.Semaphore.init(available, maximum)` when managing permits. For scoped concurrency limits, prefer `acquirePermit()`: it yields a one-shot `PermitTicket` (`borrowed_result = true`) that automatically releases the permit on operation cleanup (value, error, or stopped) unless transferred to another task via `ticket.take()` and `permit.hold()`. For bare event gates (e.g. `init(0, 1)`), use `acquire()` and pair it with `release()`. Cancelled waiters are removed from the queue.
 

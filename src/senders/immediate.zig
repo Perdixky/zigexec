@@ -1,3 +1,4 @@
+const behaviour = @import("../detail/completion_behaviour.zig");
 const tuple = @import("../detail/tuple.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const c = @import("../execution/protocol.zig");
@@ -13,9 +14,8 @@ pub fn ImmediateKind(comptime V: type, comptime channel: ?enum { value, err, sto
     const owns_value = @import("../execution/value_traits.zig").containsOwned(Storage);
     return struct {
         payload: Storage,
+        pub const completion_behaviour: behaviour.CompletionBehaviour = .inline_completion;
         pub const Values = V;
-        pub const can_error = channel == null or channel == .err;
-        pub const one_shot = owns_value;
         pub const needs_discard = owns_value;
         const Self = @This();
         pub fn discard(self: *Self) void {
@@ -28,19 +28,21 @@ pub fn ImmediateKind(comptime V: type, comptime channel: ?enum { value, err, sto
                 started: StartGuard = .{},
                 pending: if (owns_value) bool else void = if (owns_value) true else {},
                 pub const needs_cleanup = owns_value;
-                pub fn cleanup(self: *@This(), after: anytype) void {
+                pub fn deinit(self: *@This()) void {
                     if (owns_value and self.pending) {
                         self.pending = false;
                         c.discardOwned(&self.payload);
                     }
-                    after.run();
                 }
                 pub fn start(self: *@This()) void {
                     self.started.begin();
-                    if (owns_value) self.pending = false;
+                    if (owns_value) {
+                        if (!self.pending) return self.receiver.setStopped();
+                        self.pending = false;
+                    }
                     if (channel) |k| switch (k) {
                         .value => self.receiver.setValue(&self.payload),
-                        .err => self.receiver.setError(self.payload),
+                        .err => self.receiver.setValue(self.payload),
                         .stopped => self.receiver.setStopped(),
                     } else self.receiver.complete(&self.payload);
                 }

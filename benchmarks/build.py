@@ -38,7 +38,10 @@ def sha(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zig", default="zig")
+    parser.add_argument("--zig-zio", help="Zig compiler for the pinned zio revision; defaults to --zig")
     parser.add_argument("--zig016", help="Existing Zig 0.16 binary; otherwise download the pinned official Linux x86_64 build")
+    parser.add_argument("--allow-zig-version-mismatch", action="store_true",
+                        help="Allow the explicitly selected --zig compiler to differ from .zigversion")
     parser.add_argument("--baseline-ref", help="Also build a zigexec baseline commit in isolated cache storage for interleaved comparison")
     parser.add_argument("--baseline-snapshot", type=Path, help="Use a saved zigexec-echo + build.json pair as baseline (including uncommitted optimizations)")
     parser.add_argument("--structured-snapshot", type=Path, help="Also compare a saved implementation with structured task ownership, as structured-echo")
@@ -50,8 +53,10 @@ def main():
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("this benchmark currently targets Linux x86_64")
     zig = str(Path(shutil.which(args.zig) or args.zig).resolve())
-    if output(zig, "version") != ZIG_VERSION:
-        parser.error(f"zigexec/zio benchmark requires {ZIG_VERSION}; pass --zig")
+    selected_zig_version = output(zig, "version")
+    if selected_zig_version != ZIG_VERSION and not args.allow_zig_version_mismatch:
+        parser.error(f"zigexec/zio benchmark requires {ZIG_VERSION}; pass --allow-zig-version-mismatch to test another compiler")
+    zig_zio = str(Path(shutil.which(args.zig_zio) or args.zig_zio).resolve()) if args.zig_zio else zig
     if not args.zigexec_only:
         for name, (url, commit) in PINS.items():
             repo = CACHE / name
@@ -129,7 +134,7 @@ def main():
         structured = {"snapshot": str(args.structured_snapshot), "build": saved}
     if not args.zigexec_only:
         compile_server("libxev-echo", zig16, "benchmarks/libxev_echo.zig", [("xev", [], ".bench-cache/libxev/src/main.zig")])
-        compile_server("zio-echo", zig, "benchmarks/zio_echo.zig", [
+        compile_server("zio-echo", zig_zio, "benchmarks/zio_echo.zig", [
             ("zio", ["zio_options"], ".bench-cache/zio/src/zio.zig"),
             ("zio_options", [], "benchmarks/zio_options.zig"),
         ], libc=True)
@@ -145,7 +150,7 @@ def main():
         "zigexec_diff": output("git", "diff", "--", "src", *echo_sources, "build.zig", "build.zig.zon"),
         "zigexec_untracked_sources": {p: (ROOT / p).read_text() for p in output("git", "ls-files", "--others", "--exclude-standard", "--", "src", *echo_sources, "build.zig", "build.zig.zon").splitlines()},
         "dependencies": {name: {"url": url, "commit": commit} for name, (url, commit) in PINS.items()},
-        "compilers": {"zigexec": output(zig, "version"), **({} if args.zigexec_only else {"libxev": output(str(zig16), "version"), "zio": output(zig, "version")}), "client": output("gcc", "--version").splitlines()[0]},
+        "compilers": {"zigexec": output(zig, "version"), **({} if args.zigexec_only else {"libxev": output(str(zig16), "version"), "zio": output(zig_zio, "version")}), "client": output("gcc", "--version").splitlines()[0]},
         "commands": commands,
         "source_sha256": {str(p.relative_to(ROOT)): sha(p) for p in sources},
         "binary_sha256": {name: sha(CACHE / name) for name in ["zigexec-echo", "echo-load"] + ([] if args.zigexec_only else ["libxev-echo", "zio-echo"]) + (["baseline-echo"] if baseline else []) + (["structured-echo"] if structured else [])},

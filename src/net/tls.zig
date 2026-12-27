@@ -343,7 +343,7 @@ fn Driver(comptime C: type) type {
                         const wake = self.releaseWriteLocked(session);
                         session.mutex.unlock();
                         wake.run();
-                        return self.receiver.setError(error.ConnectionTerminated);
+                        return self.receiver.setValue(error.ConnectionTerminated);
                     }
                     if (!self.holds_write and session.write_locked) {
                         session.mutex.unlock();
@@ -358,7 +358,7 @@ fn Driver(comptime C: type) type {
                         if (session.terminated) {
                             session.mutex.unlock();
                             self.stop_cb.deinit();
-                            return self.receiver.setError(error.ConnectionTerminated);
+                            return self.receiver.setValue(error.ConnectionTerminated);
                         }
                         if (session.write_locked) {
                             session.waiters.append(&self.waiter);
@@ -401,7 +401,7 @@ fn Driver(comptime C: type) type {
                         const wake = self.releaseWriteLocked(session);
                         session.mutex.unlock();
                         wake.run();
-                        self.receiver.setError(err);
+                        self.receiver.setValue(err);
                     }
                 }
                 fn releaseWriteLocked(self: *Op, session: *Session) wait.Batch {
@@ -433,8 +433,8 @@ fn Driver(comptime C: type) type {
                     var batch: wait.Batch = .{};
                     session.mutex.lock();
                     self.canceled = true;
-                    if (self.waiter.queue) |queue| {
-                        queue.remove(&self.waiter);
+                    if (self.waiter.queued) {
+                        session.waiters.remove(&self.waiter);
                         batch.add(&self.waiter, .stopped);
                     }
                     session.mutex.unlock();
@@ -444,12 +444,13 @@ fn Driver(comptime C: type) type {
                     self.abortWrite();
                     self.receiver.setStopped();
                 }
-                pub fn setValue(self: *Op, _: *const Values) void {
+                pub fn setValue(self: *Op, result: anyerror!*const Values) void {
+                    _ = result catch |err| {
+                        self.abortWrite();
+                        self.receiver.setValue(err);
+                        return;
+                    };
                     self.attempt();
-                }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    self.abortWrite();
-                    self.receiver.setError(err);
                 }
                 pub fn setStopped(self: *Op) void {
                     self.finishStopped();

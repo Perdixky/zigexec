@@ -99,8 +99,88 @@ test "spawnFuture forwards consumer stop token and supports abandoning via deini
     }
 }
 
-test "spawnFuture preserves can_error=false for infallible senders" {
-    const Future = ex.SpawnFuture(ex.Just(.{i64}), ex.CountingScope.Token);
-    try t.expect(!Future.can_error);
-    try t.expect(Future.one_shot);
+test "a consumed future stops on the next start" {
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    var future = try ex.spawnFuture(ex.just(.{}), scope.getToken(), alloc_env);
+    defer future.deinit();
+    try t.expectEqual(null, try future.move().repeat().syncWait(.{}));
+    _ = try scope.join().syncWait(.{});
+}
+
+test "LWG 4540 observer cancels promptly while the scope still owns uncooperative work" {
+    const Capture = struct {
+        token: ex.StopToken,
+        stops: usize = 0,
+        pub fn getEnv(self: *@This()) ex.Env {
+            return .{ .stop_token = self.token };
+        }
+        pub fn setValue(_: *@This(), _: anyerror!*const Empty) void {
+            unreachable;
+        }
+        pub fn setStopped(self: *@This()) void {
+            self.stops += 1;
+        }
+    };
+    for ([_]bool{ false, true }) |pre| {
+        var scope: ex.CountingScope = .{};
+        defer scope.deinit();
+        var stop: ex.StopSource = .{};
+        defer stop.deinit();
+        var loop: ex.RunLoop = .{};
+        const work = loop.getScheduler().schedule().unstoppable();
+        var future = try ex.spawnFuture(work, scope.getToken(), alloc_env);
+        var observer: Capture = .{ .token = stop.token() };
+        var op: ex.Connection(@TypeOf(future), *Capture) = undefined;
+        ex.connectInto(&op, &future, &observer);
+        try t.expectEqual(null, future.inner.control);
+        future.deinit();
+        if (pre) _ = stop.requestStop();
+        op.start();
+        if (!pre) _ = stop.requestStop();
+        const early = observer.stops;
+        const pending = scope.core.count;
+        loop.finish();
+        loop.run();
+        _ = try scope.join().syncWait(.{});
+        try t.expectEqual(1, early);
+        try t.expectEqual(1, pending);
+        try t.expectEqual(1, observer.stops);
+    }
+}
+
+test "LWG 4540 a ready result wins over an observer's prior stop" {
+    var scope: ex.SimpleCountingScope = .{};
+    defer scope.deinit();
+    var stop: ex.StopSource = .{};
+    defer stop.deinit();
+    _ = stop.requestStop();
+    const task = try ex.spawnFuture(ex.just(42), scope.getToken(), alloc_env);
+    try t.expectEqual(42, (try task.syncWait(.{ .stop_token = stop.token() })).?[0]);
+    _ = try scope.join().syncWait(.{});
+}
+
+test "cancelled observer discards a late owned result exactly once before join" {
+    const Owned = struct {
+        pub const channel_owned = true;
+        released: *usize,
+        pub fn deinit(self: *@This()) void {
+            self.released.* += 1;
+        }
+    };
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    var stop: ex.StopSource = .{};
+    defer stop.deinit();
+    var released: usize = 0;
+    var loop: ex.RunLoop = .{};
+    const work = ex.just(Owned{ .released = &released }).startsOn(loop.getScheduler()).unstoppable();
+    const task = try ex.spawnFuture(work, scope.getToken(), alloc_env);
+    _ = stop.requestStop();
+    try t.expect((try task.syncWait(.{ .stop_token = stop.token() })) == null);
+    try t.expectEqual(0, released);
+    loop.finish();
+    loop.run();
+    _ = try scope.join().syncWait(.{});
+    try t.expectEqual(1, released);
 }

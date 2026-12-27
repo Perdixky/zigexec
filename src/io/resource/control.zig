@@ -77,7 +77,7 @@ fn CloseImpl(comptime Context: type) type {
 
                 pub fn start(self: *Op) void {
                     if (self.context == null or !self.control.beginClose(.{ .ptr = self, .complete = drained }))
-                        self.receiver.setError(error.ResourceClosed);
+                        self.receiver.setValue(error.ResourceClosed);
                 }
                 fn drained(ptr: *anyopaque, fd: i32) void {
                     const self: *Op = @ptrCast(@alignCast(ptr));
@@ -88,20 +88,21 @@ fn CloseImpl(comptime Context: type) type {
                 pub fn getEnv(self: *Op) core.UnstoppableEnv {
                     return self.receiver.getEnv().withStopToken(core.NeverStopToken{});
                 }
-                pub fn setValue(self: *Op, _: *const Empty) void {
+                pub fn setValue(self: *Op, result: anyerror!*const Empty) void {
+                    _ = result catch |err| {
+                        // A closed context rejected the request before submitting it.
+                        // All other close errors may follow descriptor disposal.
+                        if (err == error.ContextClosed) return self.closeDirect();
+                        self.receiver.setValue(err);
+                        return;
+                    };
                     self.receiver.setValue(&.{});
-                }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    // A closed context rejected the request before submitting it.
-                    // All other close errors may follow descriptor disposal.
-                    if (err == error.ContextClosed) return self.closeDirect();
-                    self.receiver.setError(err);
                 }
                 pub fn setStopped(self: *Op) void {
                     self.closeDirect();
                 }
                 fn closeDirect(self: *Op) void {
-                    os.close(self.fd) catch |err| return self.receiver.setError(err);
+                    os.close(self.fd) catch |err| return self.receiver.setValue(err);
                     self.receiver.setValue(&.{});
                 }
             };

@@ -34,9 +34,95 @@ const Countdown = struct {
 fn syncWaitJust(n: usize) !void {
     for (0..n) |i| {
         const result = (try ex.just(.{@as(i64, @intCast(i))}).then(Inc, .{}).syncWait(.{})).?;
+        std.mem.doNotOptimizeAway(result[0]);
         sink +%= @intCast(result[0]);
     }
 }
+
+// A single allocator and identical work keep the two spawn paths comparable.
+// The join is amortized over the batch. Future observation includes syncWait.
+var allocations = std.testing.FailingAllocator.init(std.heap.c_allocator, .{});
+fn allocEnv() struct { allocator: std.mem.Allocator } {
+    return .{ .allocator = allocations.allocator() };
+}
+fn record(i: usize) void {
+    sink +%= i;
+}
+fn spawnBatch(n: usize) !void {
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    for (0..n) |i| try ex.spawn(ex.just(i).then(record, .{}), scope.getToken(), allocEnv());
+    _ = try scope.join().syncWait(.{});
+}
+fn observeBatch(n: usize) !void {
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    for (0..n) |i| {
+        const task = try ex.spawnFuture(ex.just(i), scope.getToken(), allocEnv());
+        record((try task.syncWait(.{})).?[0]);
+    }
+    _ = try scope.join().syncWait(.{});
+}
+fn scopedBatch(n: usize) !void {
+    const Work = struct {
+        fn run(token: ex.AsyncScopeToken, count: usize) !void {
+            for (0..count) |i| try token.spawn(ex.just(i).then(record, .{}));
+        }
+    };
+    _ = try ex.just(n).letAsyncScope(Work.run, .{}).syncWait(allocEnv());
+}
+fn emptyScope(n: usize) !void {
+    const Work = struct {
+        fn run(_: ex.AsyncScopeToken, i: usize) void {
+            record(i);
+        }
+    };
+    for (0..n) |i| _ = try ex.just(i).letAsyncScope(Work.run, .{}).syncWait(.{});
+}
+
+// A round trip transfers one item. Both operations and the receiver are
+// caller-owned. No syncWait or thread creation in the timed inner loop.
+const QueueBench = struct {
+    const Mode = enum { attempt, buffered, handoff, affine };
+    const Consumer = struct {
+        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+            return .{ .start_scheduler = .init(ex.InlineScheduler{}) };
+        }
+        pub fn setValue(_: *@This(), result: anytype) void {
+            const values = result catch unreachable;
+            if (values.len == 1) {
+                const value = values[0];
+                record(if (@TypeOf(value) == ?usize) value.? else value);
+            }
+        }
+        pub fn setStopped(_: *@This()) void {
+            unreachable;
+        }
+    };
+    fn run(comptime mode: Mode, n: usize) !void {
+        var allocator = std.testing.FailingAllocator.init(std.heap.c_allocator, .{ .fail_index = 1 });
+        var q = try ex.sync.Channel(usize).init(allocator.allocator(), 32);
+        defer q.deinit();
+        var receiver: Consumer = .{};
+        for (0..n) |i| {
+            if (mode == .attempt) {
+                try q.tryPush(i);
+                record(try q.tryPop());
+            } else {
+                var push = if (mode == .affine) q.asyncPush(i) else q.send(i);
+                var pop = if (mode == .affine) q.asyncPop() else q.receive();
+                var first: ex.Connection(@TypeOf(push), *Consumer) = undefined;
+                var second: ex.Connection(@TypeOf(pop), *Consumer) = undefined;
+                ex.connectInto(&first, &push, &receiver);
+                ex.connectInto(&second, &pop, &receiver);
+                if (mode == .handoff) second.start();
+                first.start();
+                if (mode != .handoff) second.start();
+            }
+        }
+        if (allocator.allocations != 1 or allocator.has_induced_failure) return error.UnexpectedAllocation;
+    }
+};
 
 fn repeatInline(n: usize) !void {
     var remaining = n;
@@ -47,6 +133,7 @@ fn whenAll3(n: usize) !void {
     for (0..n) |i| {
         const v: i64 = @intCast(i);
         const result = (try ex.whenAll(.{ ex.just(.{v}), ex.just(.{v}), ex.just(.{v}) }).syncWait(.{})).?;
+        std.mem.doNotOptimizeAway(result[0]);
         sink +%= @intCast(result[0] + result[1] + result[2]);
     }
 }
@@ -77,20 +164,18 @@ fn runLoopSchedule(n: usize) !void {
         pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
             return .{};
         }
-        pub fn setValue(self: *@This(), _: *const ex.Values(.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{})) void {
+            _ = result catch @panic("run loop failed");
             self.loop.finish();
-        }
-        pub fn setError(_: *@This(), _: anyerror) void {
-            @panic("run loop failed");
         }
         pub fn setStopped(_: *@This()) void {
             @panic("run loop stopped");
         }
     };
     var done: Done = .{ .loop = &loop };
-    const sender = ex.schedule(loop.getScheduler()).then(Countdown, .{&remaining}).repeatUntil();
+    var sender = ex.schedule(loop.getScheduler()).then(Countdown, .{&remaining}).repeatUntil();
     var operation: ex.Connection(@TypeOf(sender), *Done) = undefined;
-    ex.connectInto(&operation, sender, &done);
+    ex.connectInto(&operation, &sender, &done);
     operation.start();
     loop.run();
 }
@@ -144,12 +229,10 @@ fn Lanes(comptime stoppable: bool) type {
             pub fn getEnv(_: *Lane) ex.UnstoppableEnv {
                 return .{};
             }
-            pub fn setValue(self: *Lane, _: *const ex.Values(.{})) void {
+            pub fn setValue(self: *Lane, result: anyerror!*const ex.Values(.{})) void {
+                _ = result catch @panic("lane failed");
                 self.group.finished += 1;
                 if (self.group.finished == lane_count) self.group.done.finish();
-            }
-            pub fn setError(_: *Lane, _: anyerror) void {
-                @panic("lane failed");
             }
             pub fn setStopped(_: *Lane) void {
                 @panic("lane stopped");
@@ -167,10 +250,8 @@ fn Lanes(comptime stoppable: bool) type {
                 for (&self.lanes) |*lane| {
                     const base = self.context.getScheduler().scheduleNop();
                     const loop = base.then(Countdown, .{&lane.remaining}).repeatUntil();
-                    if (stoppable)
-                        ex.connectInto(&lane.operation, loop.withStopToken(self.stop.token()), lane)
-                    else
-                        ex.connectInto(&lane.operation, loop, lane);
+                    var work = if (stoppable) loop.withStopToken(self.stop.token()) else loop;
+                    ex.connectInto(&lane.operation, &work, lane);
                     lane.operation.start();
                 }
             }
@@ -232,6 +313,14 @@ fn measure(name: []const u8, filter: ?[]const u8, ops: usize, runs: usize, funct
         sample.* = @as(f64, @floatFromInt(now() - begin)) / @as(f64, @floatFromInt(ops));
     }
     std.mem.sort(f64, samples[0..runs], {}, std.sort.asc(f64));
+    if (std.mem.startsWith(u8, name, "scope/")) {
+        const before = allocations;
+        try @call(.auto, function, args ++ .{ops});
+        const count = allocations.allocations - before.allocations;
+        if (count != allocations.deallocations - before.deallocations or allocations.allocated_bytes != allocations.freed_bytes)
+            return error.UnreleasedScopeStorage;
+        std.debug.print("{s}  {d} allocations, {d} B/op\n", .{ name, count / ops, (allocations.allocated_bytes - before.allocated_bytes) / ops });
+    }
     std.debug.print("{s:<28} {d:>10.1} ns/op   (min {d:.1}, max {d:.1})\n", .{ name, samples[runs / 2], samples[0], samples[runs - 1] });
 }
 
@@ -242,6 +331,29 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const runs = 7;
 
     try measure("sync_wait/just.then", filter, 1_000_000, runs, syncWaitJust, .{});
+    if (matches("scope/spawn", filter)) {
+        const Probe = struct {
+            pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{})) void {}
+            pub fn setStopped(_: *@This()) void {}
+            pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+                return .{};
+            }
+        };
+        const Task = @TypeOf(ex.just(@as(usize, 0)).then(record, .{}));
+        const Scoped = struct {
+            fn call(_: ex.AsyncScopeToken) void {}
+        };
+        const Bound = @TypeOf(ex.just(.{}).letAsyncScope(Scoped.call, .{}));
+        std.debug.print("scope/empty operation {d} bytes\n", .{@sizeOf(ex.Connection(Bound, *Probe))});
+        std.debug.print("scope/inline task operation {d} bytes\n", .{@sizeOf(ex.Connection(Task, *Probe))});
+    }
+    try measure("scope/spawn", filter, 200_000, runs, spawnBatch, .{});
+    try measure("scope/future_wait", filter, 100_000, runs, observeBatch, .{});
+    try measure("scope/let_spawn", filter, 200_000, runs, scopedBatch, .{});
+    try measure("scope/let_empty_wait", filter, 100_000, runs, emptyScope, .{});
+    inline for (comptime std.meta.tags(QueueBench.Mode)) |mode| {
+        try measure("queue/" ++ @tagName(mode), filter, 500_000, runs, QueueBench.run, .{mode});
+    }
     try measure("repeat_until/inline", filter, 10_000_000, runs, repeatInline, .{});
     try measure("let_value/repeat", filter, 10_000_000, runs, letValueChain, .{});
     try measure("when_all/3xjust", filter, 1_000_000, runs, whenAll3, .{});

@@ -10,6 +10,8 @@ const decode = @import("completion.zig").decode;
 const io = @import("../../io/root.zig");
 const scheduled = @import("../../detail/scheduled.zig");
 const Context = @This();
+const cancellation = @import("cancellation.zig");
+pub const IoCancellation = cancellation.Registration;
 threadlocal var reactor_context: ?*Context = null;
 const Fifo = @import("../../detail/fifo.zig").Fifo;
 const RequestQueue = Fifo(Request, "queue_link");
@@ -17,7 +19,7 @@ const TaskQueue = Fifo(Task, "link");
 const Task = @import("../../detail/task.zig").Task;
 pub const Request = @import("request.zig");
 pub const ProvidedBufferPool = @import("buffer_pool.zig").Pool;
-pub const RecvSource = @import("recv_source.zig").RecvSource;
+pub const RecvLoop = @import("recv_loop.zig").RecvLoop;
 
 pub fn isReactorThread(self: *Context) bool {
     return reactor_context == self;
@@ -64,11 +66,15 @@ retirement_pins: std.atomic.Value(usize) = .init(0),
 opcode_probe: ?linux.io_uring_probe = null,
 provided_buffer_ring: enum { unknown, supported, unavailable } = .unknown,
 multishot_recv: enum { unknown, supported, unavailable } = .unknown,
+/// Edge-triggered marker for the mutex-protected remote inboxes.
+/// Producers set it while holding `mutex`. The reactor clears it after detaching a batch.
 inbox_pending: std.atomic.Value(bool) = .init(false),
 sleeping: std.atomic.Value(bool) = .init(false),
 request_inbox: RequestQueue = .{},
 task_inbox: TaskQueue = .{},
 cancel_inbox: std.DoublyLinkedList = .{},
+stop_pending: bool = false,
+watches: cancellation.Watches = .{},
 // Fields below belong to the reactor thread. Remote inboxes are detached in
 // batches; reentrant submissions append here without locking.
 pending: RequestQueue = .{},
@@ -108,6 +114,8 @@ fn bootAndRun(self: *Context, options: Options) void {
         self.booted.set(blocking.io);
         return;
     };
+    self.watches.notifier.register();
+    defer self.watches.notifier.unregister();
     self.opcode_probe = self.ring.get_probe() catch null;
     self.booted.set(blocking.io);
     self.run();
@@ -144,7 +152,7 @@ fn probeCancelAny(ring: *linux.IoUring) !void {
     sqe.prep_cancel(0, linux.IORING_ASYNC_CANCEL_ANY);
     _ = try ring.submit_and_wait(1);
     const cqe = try ring.copy_cqe();
-    if (cqe.res == -@as(i32, @intFromEnum(linux.E.INVAL))) return error.SystemOutdated;
+    if (cqe.res == -@as(i32, @backingInt(linux.E.INVAL))) return error.SystemOutdated;
 }
 
 /// Close submissions and cancel queued/in-flight work; completion still waits
@@ -191,7 +199,7 @@ pub fn getScheduler(self: *Context) Scheduler {
 
 fn supports(self: *Context, description: Description) bool {
     if (self.opcode_probe) |*probe| {
-        const i = @intFromEnum(submitter.opcode(description));
+        const i = @backingInt(submitter.opcode(description));
         return i < probe.ops_len and probe.ops[i].is_supported();
     }
     return true;
@@ -201,13 +209,13 @@ pub fn submit(self: *Context, request: *Request) void {
     if (!self.supports(request.description)) return self.rejectRequest(request, .{ .err = error.OperationNotSupported });
     submitter.validate(request) catch |err| return self.rejectRequest(request, .{ .err = err });
     if (reactor_context == self) {
-        if (self.closing.load(.acquire)) return self.rejectRequest(request, .{ .err = error.ContextClosed });
+        if (self.closing.load(.seq_cst)) return self.rejectRequest(request, .{ .err = error.ContextClosed });
         // Fill the SQE now, while the request's cache lines are still warm from
         // connect/start; the queue drain would touch them again only after the
         // whole CQE batch. Queue instead if that could pass queued requests
         // (FIFO), if a stop is already requested (the drain reports it), or if
         // the SQ is full.
-        if (self.pending.isEmpty() and request.cancel_state.load(.acquire) == @intFromEnum(Request.CancelState.idle)) {
+        if (self.pending.isEmpty() and request.cancel_state.load(.acquire) == @backingInt(Request.CancelState.idle)) {
             if (self.ring.get_sqe()) |sqe| return self.issue(sqe, request) else |_| {}
         }
         self.pending.append(request);
@@ -220,9 +228,9 @@ pub fn submit(self: *Context, request: *Request) void {
         return;
     }
     self.request_inbox.append(request);
-    self.inbox_pending.store(true, .seq_cst);
+    const notify = self.markInboxPendingLocked();
     self.mutex.unlock();
-    self.wakeIfSleeping();
+    if (notify) self.wakeIfSleeping();
 }
 
 fn rejectRequest(self: *Context, request: *Request, result: IoResult) void {
@@ -254,7 +262,7 @@ fn submitTask(self: *Context, task: *Task) error{ContextClosed}!void {
 
 fn enqueueTask(self: *Context, task: *Task, retirement: bool) error{ContextClosed}!void {
     if (reactor_context == self) {
-        if (!retirement and self.closing.load(.acquire)) return error.ContextClosed;
+        if (!retirement and self.closing.load(.seq_cst)) return error.ContextClosed;
         self.local_tasks.append(task);
         return;
     }
@@ -264,14 +272,26 @@ fn enqueueTask(self: *Context, task: *Task, retirement: bool) error{ContextClose
         return error.ContextClosed;
     }
     self.task_inbox.append(task);
-    self.inbox_pending.store(true, .seq_cst);
+    const notify = self.markInboxPendingLocked();
     self.mutex.unlock();
-    self.wakeIfSleeping();
+    if (notify) self.wakeIfSleeping();
+}
+
+/// Coalesce stop requests with all other work before waking the reactor.
+/// The notifier lock protects context lifetime until this call returns.
+pub fn notifyStop(self: *Context) void {
+    self.mutex.lock();
+    self.stop_pending = true;
+    const notify = self.markInboxPendingLocked();
+    self.mutex.unlock();
+    if (notify) self.wakeIfSleeping();
 }
 
 fn takeInbox(self: *Context) void {
     if (!self.inbox_pending.load(.acquire)) return;
     self.mutex.lock();
+    const check_stops = self.stop_pending;
+    self.stop_pending = false;
     var requests = self.request_inbox;
     var tasks = self.task_inbox;
     self.request_inbox = .{};
@@ -285,10 +305,11 @@ fn takeInbox(self: *Context) void {
             req.local_cancel_queued = true;
         }
     }
-    self.inbox_pending.store(false, .monotonic);
+    self.inbox_pending.store(false, .release);
     self.mutex.unlock();
     self.pending.appendBatch(&requests);
     self.local_tasks.appendBatch(&tasks);
+    if (check_stops) self.watches.check(self);
 }
 
 fn runTasks(self: *Context) void {
@@ -299,8 +320,8 @@ fn runTasks(self: *Context) void {
 }
 
 pub fn cancel(self: *Context, request: *Request) void {
-    const idle = @intFromEnum(Request.CancelState.idle);
-    const canceling = @intFromEnum(Request.CancelState.canceling);
+    const idle = @backingInt(Request.CancelState.idle);
+    const canceling = @backingInt(Request.CancelState.canceling);
     if (request.cancel_state.cmpxchgStrong(idle, canceling, .acq_rel, .acquire) != null) return;
     if (reactor_context == self) {
         if (request.in_flight and !request.cancel_sent and !request.local_cancel_queued) {
@@ -313,23 +334,23 @@ pub fn cancel(self: *Context, request: *Request) void {
     if (request.cancel_state.load(.acquire) == canceling) {
         self.cancel_inbox.append(&request.cancel_link);
         request.cancel_queued = true;
-        self.inbox_pending.store(true, .seq_cst);
+        const notify = self.markInboxPendingLocked();
         self.mutex.unlock();
-        self.wakeIfSleeping();
+        if (notify) self.wakeIfSleeping();
         return;
     }
     self.mutex.unlock();
 }
 
 fn retireCancel(self: *Context, request: *Request) void {
-    if (!request.cancellable and request.cancel_state.load(.acquire) == @intFromEnum(Request.CancelState.idle)) return;
+    if (!request.cancellable and request.cancel_state.load(.acquire) == @backingInt(Request.CancelState.idle)) return;
     if (request.local_cancel_queued) {
         self.local_cancels.remove(&request.cancel_link);
         request.cancel_link = .{};
         request.local_cancel_queued = false;
     }
-    const prev = request.cancel_state.swap(@intFromEnum(Request.CancelState.done), .acq_rel);
-    if (prev == @intFromEnum(Request.CancelState.canceling)) {
+    const prev = request.cancel_state.swap(@backingInt(Request.CancelState.done), .acq_rel);
+    if (prev == @backingInt(Request.CancelState.canceling)) {
         self.mutex.lock();
         if (request.cancel_queued) {
             self.cancel_inbox.remove(&request.cancel_link);
@@ -338,6 +359,15 @@ fn retireCancel(self: *Context, request: *Request) void {
         }
         self.mutex.unlock();
     }
+}
+
+fn markInboxPendingLocked(self: *Context) bool {
+    // Producers already hold the inbox mutex, so a plain load/store avoids a
+    // locked read-modify-write while preserving the one-wakeup edge. The
+    // release publishes the linked lists to the reactor's acquire load.
+    const notify = !self.inbox_pending.load(.monotonic);
+    self.inbox_pending.store(true, .release);
+    return notify;
 }
 
 fn wakeIfSleeping(self: *Context) void {
@@ -369,7 +399,7 @@ fn drainWake(self: *Context) void {
 }
 
 fn hasQueued(self: *Context) bool {
-    return !self.pending.isEmpty() or !self.local_tasks.isEmpty() or self.inbox_pending.load(.seq_cst);
+    return !self.pending.isEmpty() or !self.local_tasks.isEmpty() or self.inbox_pending.load(.acquire);
 }
 
 fn issue(self: *Context, sqe: *linux.io_uring_sqe, request: *Request) void {
@@ -456,7 +486,7 @@ fn flushCancels(self: *Context, closing: bool) bool {
 fn flushPending(self: *Context, closing: bool) void {
     while (true) {
         const request = self.pending.pop() orelse break;
-        if (closing or request.cancel_state.load(.acquire) != @intFromEnum(Request.CancelState.idle)) {
+        if (closing or request.cancel_state.load(.acquire) != @backingInt(Request.CancelState.idle)) {
             self.retireCancel(request);
             request.finish(.stopped);
             continue;
@@ -509,9 +539,10 @@ fn processCqes(self: *Context, cqes: []const linux.io_uring_cqe) void {
 fn run(self: *Context) void {
     reactor_context = self;
     defer reactor_context = null;
+    defer std.debug.assert(self.watches.active.first == null);
     var cqes: [256]linux.io_uring_cqe = undefined;
     while (true) {
-        const closing = self.closing.load(.acquire);
+        const closing = self.closing.load(.seq_cst);
         // After observing shutdown, this snapshot includes every remote request
         // accepted before the shutdown admission lock closed the inbox.
         self.takeInbox();
@@ -533,7 +564,7 @@ fn run(self: *Context) void {
             }
         }
         self.enter(wait);
-        if (wait != 0) self.sleeping.store(false, .release);
+        if (wait != 0) self.sleeping.store(false, .monotonic);
         const count = self.ring.copy_cqes(&cqes, 0) catch |err| switch (err) {
             error.SignalInterrupt, error.SystemResources, error.CompletionQueueOvercommitted => continue,
             else => std.debug.panic("zigexec: io_uring CQ failure: {s}", .{@errorName(err)}),
@@ -543,7 +574,7 @@ fn run(self: *Context) void {
 }
 
 fn decodeResult(request: *Request, res: i32) IoResult {
-    if (request.selection != null and res == -@as(i32, @intFromEnum(linux.E.NOBUFS)))
+    if (request.selection != null and res == -@as(i32, @backingInt(linux.E.NOBUFS)))
         return .{ .err = error.NoBuffers };
     return decode(request.description, res);
 }

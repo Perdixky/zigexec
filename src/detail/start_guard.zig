@@ -11,4 +11,9 @@ pub const StartGuard = struct {
             self.started = true;
         }
     }
+
+    /// Prepare an operation owned by `repeat` for its next activation.
+    pub inline fn reset(self: *StartGuard) void {
+        if (std.debug.runtime_safety) self.started = false;
+    }
 };

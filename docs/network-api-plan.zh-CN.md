@@ -1,6 +1,6 @@
 # zigexec 网络 API 替换计划
 
-连续消息交付接口已由[数据流水线提案](sender-pipeline-proposal.zh-CN.md)取代。
+本文保留早期设计记录。现行接口采用普通 sender 与异步作用域，见[网络指南](networking.zh-CN.md)。
 
 设计基线为 `8034378`。交付目标是一次破坏兼容的 `ex.net` 替换。用户用预连接描述端点、传输、安全和分帧需求，通过普通 sender 建连和执行单次操作，通过 stdexec sequence 消费连续交付。本文是实施计划，文中的 Zig 签名和错误名是目标接口。
 
@@ -48,7 +48,6 @@ _ = try net.serve(listener.view(), .{ .max_connections = 256 }, Echo{}).syncWait
 `Echo.call` 借用已建立的 `conn`，其函数体为：
 
 ```zig
-const respond = ex.upstream().letValue(HandleFrame, .{conn});
 return conn.messages(.{}).transformEach(respond).ignoreAllValues();
 ```
 

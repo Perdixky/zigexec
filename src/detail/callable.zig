@@ -1,3 +1,5 @@
+const workarounds = @import("workarounds.zig");
+
 pub fn CheckedResult(comptime F: type, comptime Args: type, comptime stage: []const u8) type {
     @import("diagnostics.zig").checkCall(F, Args, stage);
     return InvokeResult(F, Args);
@@ -14,7 +16,9 @@ pub fn InvokeResult(comptime F: type, comptime Args: type) type {
         if (@hasDecl(F, "__zigexec_call_tuple"))
             return @TypeOf(@call(.auto, F.__zigexec_call_tuple, .{ @as(F, undefined), @as(Args, undefined) }));
         if (!@hasDecl(F, "call")) @compileError("zigexec: " ++ @typeName(F) ++ " must declare pub fn call(self, ...)");
-        return @TypeOf(@call(.auto, F.call, .{@as(SelfArgument(F, "call"), undefined)} ++ @as(Args, undefined)));
+        const SelfArgs = @Tuple(&.{SelfArgument(F, "call")});
+        const CallArgs = workarounds.tupleConcatTypeWorkaround(SelfArgs, Args);
+        return @TypeOf(@call(.auto, F.call, @as(CallArgs, undefined)));
     }
     const Function = switch (@typeInfo(F)) {
         .pointer => |p| p.child,

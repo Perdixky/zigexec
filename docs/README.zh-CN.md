@@ -7,7 +7,7 @@
 ## 跟踪一个值
 
 1. [组合 sender](combinators.zh-CN.md)，学习传值、错误恢复和并发汇合。
-2. 用 `take(5).chunk(3)` [搭建数据流水线](pipelines.zh-CN.md)，再用 `through` 在分批前逐项变换。
+2. 用 `letAsyncScope` 和 `spawn` [管理一组并发任务](scopes.zh-CN.md)。
 3. [跟踪所有权](lifetimes.zh-CN.md)，从连接开始，到最后一次清理回调结束。
 
 ## 按场景选指南
@@ -25,4 +25,6 @@
 
 ## 设计记录
 
-[网络接口设计](network-api-plan.zh-CN.md)和[数据流水线提案](sender-pipeline-proposal.zh-CN.md)保留了设计过程。当前接口以 [API 索引](reference.zh-CN.md)为准。
+[网络接口设计](network-api-plan.zh-CN.md)保留了设计过程。当前接口以 [API 索引](reference.zh-CN.md)为准。
+
+[异步执行提案对照](wg21.zh-CN.md)按编号整理了设计要点、实现取舍和测试证据。

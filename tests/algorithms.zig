@@ -92,7 +92,7 @@ test "letValue starts dependent asynchronous work and reports factory errors" {
     try testing.expectError(error.FactoryFailed, ex.just(.{1}).letValue(Chain.fail, .{}).syncWait(.{ .allocator = std.testing.allocator }));
 }
 
-test "whenAll flattens heterogeneous tuples in input order and supports zero children" {
+test "whenAll flattens heterogeneous tuples in input order" {
     const result = (try ex.whenAll(.{
         ex.just(.{ @as(i32, 3), @as(u8, 4) }),
         ex.just(.{}),
@@ -102,7 +102,6 @@ test "whenAll flattens heterogeneous tuples in input order and supports zero chi
     try testing.expectEqual(3, result[0]);
     try testing.expectEqual(4, result[1]);
     try testing.expect(result[2]);
-    try testing.expect((try ex.whenAll(.{}).syncWait(.{ .allocator = std.testing.allocator })) != null);
     try testing.expectEqual(null, try ex.whenAll(.{ ex.just(.{}), ex.justStopped(Ints) }).syncWait(.{ .allocator = std.testing.allocator }));
     try testing.expectError(error.Broken, ex.whenAll(.{ ex.justStopped(Ints), ex.justError(Ints, error.Broken) }).syncWait(.{ .allocator = std.testing.allocator }));
 }
@@ -142,7 +141,7 @@ test "letError can recover asynchronously with multiple success values" {
 }
 
 test "completion may destroy the connection including inline whenAll parent" {
-    const sender = ex.whenAll(.{
+    var sender = ex.whenAll(.{
         ex.just(.{21}).then(double, .{}),
         ex.just(.{}).startsOn(ex.InlineScheduler{}),
     });
@@ -153,17 +152,17 @@ test "completion may destroy the connection including inline whenAll parent" {
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), values: *const Ints) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const Ints) void {
+            const values = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected error");
+            };
             defer self.completeOwnership();
             std.debug.assert(values.*[0] == 42);
         }
         fn completeOwnership(self: *@This()) void {
             testing.allocator.destroy(self.operation);
             self.called = true;
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -173,7 +172,7 @@ test "completion may destroy the connection including inline whenAll parent" {
     const Operation = Destroy.Operation;
     const operation = try testing.allocator.create(Operation);
     var receiver: Destroy = .{ .operation = operation };
-    ex.connectInto(operation, sender, &receiver);
+    ex.connectInto(operation, &sender, &receiver);
     operation.start();
     try testing.expect(receiver.called);
 }
@@ -204,7 +203,7 @@ test "whenAll reports first observed error, not lowest input index" {
     try testing.expectError(error.Early, work.syncWait(.{ .allocator = std.testing.allocator }));
 }
 
-test "whenAll passes separate arguments to then letValue and upstream subchains" {
+test "whenAll passes separate arguments to then and letValue" {
     const Add = struct {
         pub fn call(_: @This(), left: i64, right: i64) i64 {
             return left + right;
@@ -223,7 +222,7 @@ test "whenAll passes separate arguments to then letValue and upstream subchains"
     const task = ex.whenAll(.{ ex.just(@as(i64, 20)), ex.just(@as(i64, 22)) });
     try testing.expectEqual(42, (try task.then(Add, .{}).syncWait(.{})).?[0]);
     try testing.expectEqual(42, (try task.letValue(Factory, .{}).syncWait(.{})).?[0]);
-    try testing.expectEqual(42, (try task.letValue(ex.upstream().then(Add, .{}), .{}).syncWait(.{})).?[0]);
+    try testing.expectEqual(42, (try task.then(Add, .{}).syncWait(.{})).?[0]);
     try testing.expectEqual(42, (try task.then(addFn, .{}).syncWait(.{})).?[0]);
 }
 
@@ -250,16 +249,4 @@ test "whenAll preserves tuple valued arguments and syncWait packages mixed arity
     try testing.expectEqual(20, result[0]);
     try testing.expect(result[1]);
     try testing.expectEqual(22, result[2]);
-}
-
-test "single input whenAll forwards all channels and the parent stop token" {
-    var source: ex.StopSource = .{};
-    defer source.deinit();
-    const result = (try ex.whenAll(.{ex.readEnv()}).syncWait(.{ .stop_token = source.token() })).?;
-    try testing.expectEqual(source.token().source, result[0].stop_token.source);
-    try testing.expectError(error.Single, ex.whenAll(.{ex.justError(ex.Values(.{u8}), error.Single)}).syncWait(.{}));
-    try testing.expectEqual(null, try ex.whenAll(.{ex.justStopped(ex.Values(.{u8}))}).syncWait(.{}));
-    const tuple = (try ex.whenAll(.{ex.just(.{ @as(u8, 42), true })}).syncWait(.{})).?;
-    try testing.expectEqual(@as(u8, 42), tuple[0]);
-    try testing.expect(tuple[1]);
 }

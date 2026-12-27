@@ -6,6 +6,8 @@
 
 | 测量 | 内容 |
 |---|---|
+| [2026-12-18 Zig master TCP echo](results/2026-12-18-zig18-echo.md) | Zig 0.18 master LLVM 构建与 libxev、zio 的交错回显测试，含构建器与依赖版本 |
+| [2026-12-16 异步作用域](results/2026-12-16-scopes.md) | 作用域启动、等待、分配量及 TCP 回显对照 |
 | [2026-12-12 消息缓冲池](results/2026-12-12-owned-pipeline.md) | 串行、逐条分配和池化排队在突发请求与慢读者下的吞吐、延迟和存储开销 |
 | [2026-12-10 消息流水线](results/2026-12-10-sender-pipeline.md) | 单个在途请求下的串行与排队回显 |
 | [2026-12-07 作用域 I/O](results/2026-12-07-scoped-io.md) | 所有权、取消开销与 TCP echo 对照 |
@@ -25,12 +27,21 @@ zig build bench -Doptimize=ReleaseFast -Dcpu=native -- io_uring
 
 可用名称筛选项目，例如 `repeat_until/inline`。CPU 项无需创建 io_uring。 `io_uring/schedule_serial` 测试 reactor 任务队列，`io_uring/nop_serial` 测试内核 NOP；二者测量的路径不同。
 
-## 复现跨库 TCP echo 对照
-
-`build.py` 使用固定版本的比较依赖和编译器并写入 `.bench-cache/`。当前构建使用 `.zigversion` 中的 Zig，可用 `--zig` 指定路径。历史结果保留对应提交、编译器和构建参数。跨库构建还需要 Linux x86-64、Python 3.12+、Git、C 编译器和 `taskset`。
+## 异步作用域
 
 ```sh
-python3 benchmarks/build.py --zig /path/to/pinned/zig
+zig build bench -Doptimize=ReleaseFast -Dcpu=native -Dtls=false -- scope/
+zig build bench -Doptimize=ReleaseFast -Dcpu=native -Dtls=false -- queue/
+```
+
+[作用域基准](micro.zig)统计单次分配量和 ns/op，预热后取七轮中位数。`spawn` 与 `let_spawn` 在一个作用域内批量启动同步完成的任务，最后统一等待。`future_wait` 还包括每次获取结果的 `syncWait`。`let_empty_wait` 每轮新建空作用域并等待。输出中的 operation 大小和分配字节分开统计。这些数字反映启动与清理成本，网络吞吐需要单独测量。
+
+## 复现跨库 TCP echo 对照
+
+`build.py` 使用固定版本的比较依赖和编译器并写入 `.bench-cache/`。当前构建使用 `.zigversion` 中的 Zig，可用 `--zig` 指定路径。测试其他版本或 master 时，显式添加 `--allow-zig-version-mismatch`。默认仍校验固定版本，结果清单会记录实际编译器版本。若某个对照库尚不支持所选 Zig，可用 `--zig-zio` 单独选择 zio 的编译器。历史结果保留对应提交、编译器和构建参数。跨库构建还需要 Linux x86-64、Python 3.12+、Git、C 编译器和 `taskset`。
+
+```sh
+python3 benchmarks/build.py --zig /path/to/pinned/zig --zig-zio /path/to/zig-0.17.1/zig
 python3 benchmarks/run.py --verify-only
 python3 benchmarks/run.py --server-cpu 1 --client-cpus 2,3,4,5 --output /tmp/zigexec-echo.json
 ```

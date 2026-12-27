@@ -22,10 +22,10 @@ test "construct and connect are lazy; operation stays at its connected address" 
             return value + 1;
         }
     };
-    const sender = ex.just(.{41}).then(Callback, .{ .calls = &calls });
+    var sender = ex.just(.{41}).then(Callback, .{ .calls = &calls });
     var receiver: Capture = .{};
     var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&operation, sender, &receiver);
+    ex.connectInto(&operation, &sender, &receiver);
     try testing.expectEqual(0, calls);
     try testing.expectEqual(0, receiver.completions);
     ex.start(&operation);
@@ -39,14 +39,16 @@ test "all completion channels are distinct including empty success" {
     try testing.expectEqual(null, try ex.justStopped(Empty).syncWait(.{ .allocator = std.testing.allocator }));
     try testing.expectError(error.Broken, ex.justError(Empty, error.Broken).syncWait(.{ .allocator = std.testing.allocator }));
     var receiver: Capture = .{};
-    var operation: ex.Connection(@TypeOf(ex.justError(Ints, error.Broken)), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&operation, ex.justError(Ints, error.Broken), &receiver);
+    var sender = ex.justError(Ints, error.Broken);
+    var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
+    ex.connectInto(&operation, &sender, &receiver);
     operation.start();
     try testing.expectEqual(error.Broken, receiver.err.?);
     try testing.expectEqual(1, receiver.completions);
     var stopped: Capture = .{};
-    var stopped_op: ex.Connection(@TypeOf(ex.justStopped(Ints)), @TypeOf(&stopped)) = undefined;
-    ex.connectInto(&stopped_op, ex.justStopped(Ints), &stopped);
+    var stopped_op_sender = ex.justStopped(Ints);
+    var stopped_op: ex.Connection(@TypeOf(stopped_op_sender), @TypeOf(&stopped)) = undefined;
+    ex.connectInto(&stopped_op, &stopped_op_sender, &stopped);
     stopped_op.start();
     try testing.expect(stopped.stopped);
     try testing.expectEqual(1, stopped.completions);
@@ -55,7 +57,7 @@ test "all completion channels are distinct including empty success" {
 test "completion may destroy an asynchronous connection" {
     const pool = try ex.ThreadPool.init(testing.allocator, 2);
     defer pool.deinit();
-    const sender = ex.whenAll(.{
+    var sender = ex.whenAll(.{
         ex.just(.{21}).startsOn(pool.getScheduler()).then(double, .{}),
         ex.schedule(pool.getScheduler()),
     });
@@ -66,17 +68,17 @@ test "completion may destroy an asynchronous connection" {
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), values: *const Ints) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const Ints) void {
+            const values = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected error");
+            };
             defer self.completeOwnership();
             std.debug.assert(values.*[0] == 42);
         }
         fn completeOwnership(self: *@This()) void {
             testing.allocator.destroy(self.operation);
             self.finished.set();
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -86,7 +88,7 @@ test "completion may destroy an asynchronous connection" {
     const Operation = Destroy.Operation;
     const operation = try testing.allocator.create(Operation);
     var receiver: Destroy = .{ .operation = operation };
-    ex.connectInto(operation, sender, &receiver);
+    ex.connectInto(operation, &sender, &receiver);
     operation.start();
     receiver.finished.wait();
 }

@@ -27,16 +27,14 @@ pub fn Prepared(comptime Context: type, comptime kind: Kind, comptime Spec: type
                 }
                 pub fn start(self: *Op) void {
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
-                    const desc = self.spec.prepare(&self.state) catch |err| return self.receiver.setError(err);
+                    const desc = self.spec.prepare(&self.state) catch |err| return self.receiver.setValue(err);
                     @import("../execution/protocol.zig").connectChild(&self.child, raw.make(kind, self.context, desc), self);
                     self.child.start();
                 }
-                pub fn setValue(self: *Op, values: *const Leaf.Values) void {
-                    self.output = self.spec.decode(&self.state, values.*) catch |err| return self.receiver.setError(err);
+                pub fn setValue(self: *Op, result: anyerror!core.ValueRef(Leaf.Values)) void {
+                    const values = result catch |err| return self.receiver.setValue(err);
+                    self.output = self.spec.decode(&self.state, values.*) catch |err| return self.receiver.setValue(err);
                     self.receiver.setValue(&self.output);
-                }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    self.receiver.setError(err);
                 }
                 pub fn setStopped(self: *Op) void {
                     self.receiver.setStopped();

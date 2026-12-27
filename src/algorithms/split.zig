@@ -77,11 +77,9 @@ pub fn Shared(comptime S: type) type {
                     waiter.notify(waiter, &result);
                 }
             }
-            pub fn setValue(self: *State, values: *const Values) void {
+            pub fn setValue(self: *State, result: anyerror!*const Values) void {
+                const values = result catch |err| return self.complete(.{ .err = err });
                 self.complete(.{ .value = values.* });
-            }
-            pub fn setError(self: *State, err: anyerror) void {
-                self.complete(.{ .err = err });
             }
             pub fn setStopped(self: *State) void {
                 self.complete(.stopped);
@@ -91,7 +89,6 @@ pub fn Shared(comptime S: type) type {
         pub const View = struct {
             state: *State,
             pub const Values = S.Values;
-            pub const can_error = @import("../detail/completion_traits.zig").canError(S);
             pub fn Operation(comptime R: type) type {
                 return struct {
                     state: *State,
@@ -105,7 +102,9 @@ pub fn Shared(comptime S: type) type {
                     pub fn start(self: *Op) void {
                         self.started.begin();
                         const state = self.state;
-                        state.retain(); // This subscription owns State until finish.
+                        // A borrowed cached result pins State until final cleanup.
+                        // Repeated observations share that single reference.
+                        if (!retains_result or !self.retains_state) state.retain();
                         self.stop_callback.init(self.receiver.getEnv().stop_token, self, cancel);
                         state.mutex.lock();
                         if (state.result) |*result| {
@@ -149,7 +148,7 @@ pub fn Shared(comptime S: type) type {
                         receiver.complete(&self.result);
                     }
                     pub const needs_cleanup = retains_result;
-                    pub fn cleanup(self: *Op, continuation: anytype) void {
+                    pub fn deinitAsync(self: *Op, continuation: anytype) void {
                         if (retains_result and self.retains_state) {
                             self.retains_state = false;
                             return self.state.releaseWith(continuation);
@@ -204,6 +203,7 @@ fn create(allocator: std.mem.Allocator, sender: anytype, scheduler: ?StartSchedu
     const T = Shared(@TypeOf(sender));
     const state = try allocator.create(T.State);
     state.* = .{ .allocator = allocator, .start_scheduler = scheduler };
-    c.connectInto(&state.operation, sender, state);
+    var pending = sender;
+    c.connectInto(&state.operation, &pending, state);
     return .{ .state = state };
 }

@@ -1,9 +1,10 @@
-const traits = @import("../detail/completion_traits.zig");
+const behaviour = @import("../detail/completion_behaviour.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const std = @import("std");
 const c = @import("../execution/protocol.zig");
 const Task = @import("../detail/task.zig").Task;
 const Trampoline = @import("../schedulers/trampoline.zig").TrampolineScheduler;
+const CancelSlot = @import("../cancellation/slot.zig").Slot;
 
 /// How many rounds that complete synchronously may run on one trampoline frame
 /// before the loop hands control back to the trampoline's FIFO. Rounds are
@@ -20,71 +21,82 @@ pub fn setInlineRounds(rounds: usize) void {
     inline_rounds.store(rounds, .monotonic);
 }
 
-/// Like stdexec repeat_until: start each round, clean the child up on
-/// completion, then reconnect/start another round or forward the terminal
-/// result. The receiver environment is forwarded without an iteration scope.
+/// Keep the child connected between rounds and run its optional reset hook.
+/// The receiver environment is forwarded without an iteration scope.
 /// The round's task is embedded here instead of connecting a startsOn
 /// (trampoline) wrapper, so a round builds no per-round scheduler op.
 ///
 /// A round that completes synchronously is consumed by the `execute` call that
 /// started it, so an inline chain pays no per-round trampoline hop. A round
 /// that suspends completes later, off the loop's stack. An atomic handshake
-/// hands off the response only after both start and child cleanup have finished.
+/// hands off the response after start and any required cleanup have finished.
+/// Inline children with no asynchronous cleanup need no thread handoff.
 pub fn Repeat(comptime S: type, comptime until: bool) type {
-    if (comptime traits.isOneShot(S))
-        @compileError(if (until)
-            "zigexec.repeatUntil: cannot repeat a one-shot resource-owning sender"
-        else
-            "zigexec.repeat: cannot repeat a one-shot resource-owning sender");
     const fields = @typeInfo(S.Values).@"struct".field_types;
     if (until) {
         if (fields.len != 1 or fields[0] != bool)
             @compileError("zigexec.repeatUntil: expected one bool completion value; true finishes, false repeats");
     } else if (fields.len != 0)
         @compileError("zigexec.repeat: expected an empty completion tuple; use then to discard values");
+
     return struct {
         sender: S,
         pub const Values = @Tuple(&.{});
-        pub const can_error = traits.canError(S);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
+            const info = behaviour.getCompletionBehaviour(S, c.EnvOf(R));
+            // A fixed topology may still have concurrent subscribers. Each
+            // registration claims the slot or falls back independently.
+            const use_cancel_slot = info.topology == .static and !info.isSynchronous() and
+                @hasField(c.EnvOf(R), "cancel_slot") and @FieldType(c.EnvOf(R), "stop_token") != c.NeverStopToken;
+            const nested = c.isRepeated(R);
             return struct {
-                sender: S,
+                pub const __zigexec_repeated = true;
+                pub const deinit_children = .{"child"};
                 receiver: c.TypedReceiver(Values, R),
                 task: Task = .{ .run = execute },
                 child: c.ConnectedChild(S, *Op) = .{},
+                cancel_slot: if (use_cancel_slot) CancelSlot else void = if (use_cancel_slot) .{} else {},
                 started: StartGuard = .{},
-                /// The second arrival (start returning or cleanup finishing)
-                /// owns delivery. Publishing completion also makes the outcome
-                /// and detached child visible to the starting thread.
-                phase: std.atomic.Value(Phase) = .init(.starting),
-                /// The terminal outcome of the round that just completed. Stays
-                /// `.none` while the loop should keep iterating.
-                terminal: Outcome = .none,
+                phase: if (synchronous) void else std.atomic.Value(Phase) = if (synchronous) {} else .init(.starting),
+                outcome: Outcome = .initial,
                 const Op = @This();
-                pub const needs_cleanup = c.ConnectedChild(S, *Op).needs_cleanup;
+                const Child = c.OperationOf(S, *Op);
+                const reset_kind = c.resetKind(Child);
+                const synchronous = info.isSynchronous() and c.deinitKind(Child) != .async_cleanup;
 
                 const Phase = enum(u8) { starting, waiting, completed };
 
                 const Outcome = union(enum) {
-                    none,
+                    initial,
+                    again,
                     value,
-                    err: anyerror,
+                    err: c.TypedReceiver(Values, R).Failure,
                     stopped,
                 };
+
+                pub fn reset(self: *Op) void {
+                    self.outcome = .initial;
+                    if (use_cancel_slot) self.cancel_slot = .{};
+                }
 
                 pub fn start(self: *Op) void {
                     self.started.begin();
                     self.schedule();
                 }
                 pub fn getEnv(self: *Op) c.EnvOf(R) {
-                    return self.receiver.getEnv();
-                }
-                pub fn cleanup(self: *Op, continuation: anytype) void {
-                    self.child.cleanup(continuation);
+                    const env = self.receiver.getEnv();
+                    if (comptime use_cancel_slot) return env.withCancelSlot(&self.cancel_slot);
+                    if (comptime info.topology == .dynamic and @hasField(c.EnvOf(R), "cancel_slot"))
+                        return env.withCancelSlot(null);
+                    return env;
                 }
                 fn schedule(self: *Op) void {
                     (Trampoline{}).submit(&self.task);
+                }
+                fn resetFinished(self: *Op) void {
+                    self.outcome = .initial;
+                    self.schedule();
                 }
 
                 fn execute(task: *Task) void {
@@ -98,27 +110,20 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                         // first, whose child was connected eagerly and still
                         // needs cleanup.
                         if (self.receiver.getEnv().stop_token.stopRequested()) {
-                            self.deliver(.stopped);
-                            return;
+                            self.outcome = .stopped;
+                            if (nested) return self.finishDeliver();
+                            return self.child.cleanup(c.CleanupContinuation.init(self, finishDeliver));
                         }
-                        if (!self.child.isConnected()) {
-                            self.child.connect(self.sender, self);
+                        if (reset_kind != .none and self.outcome == .again) {
+                            if (reset_kind == .async_cleanup)
+                                return c.resetOperation(&self.child.op, c.CleanupContinuation.init(self, resetFinished));
+                            c.resetOperationSync(&self.child.op);
                         }
-                        self.phase.store(.starting, .monotonic);
+                        if (!synchronous) self.phase.store(.starting, .monotonic);
                         self.child.start();
-                        // If cleanup has not finished, hand off ownership. Its
-                        // continuation may now destroy self, so return without
-                        // accessing any operation storage afterwards.
-                        if (self.phase.swap(.waiting, .acq_rel) == .starting) return;
-                        // Terminal: the round already detached its child, so the
-                        // loop only has to deliver. This may destroy the
-                        // operation, so nothing may be read afterwards.
-                        if (self.terminal != .none) {
-                            self.deliver(self.terminal);
-                            return;
-                        }
-                        // An inline round that keeps going: the completion
-                        // detached the child, so reconnect on the next pass.
+                        // The completion thread may destroy self after handoff.
+                        if (!synchronous and self.phase.swap(.waiting, .acq_rel) == .starting) return;
+                        if (self.outcome != .again) return self.finishDeliver();
                         budget -= 1;
                         if (budget == 0) break;
                     }
@@ -128,51 +133,38 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                 }
 
                 fn finishDeliver(self: *Op) void {
-                    const receiver = self.receiver;
-                    switch (self.terminal) {
-                        .none => unreachable,
-                        .value => receiver.setValue(&.{}),
-                        .err => |err| receiver.setError(err),
-                        .stopped => receiver.setStopped(),
-                    }
-                }
-
-                /// Detach the child, then hand the result to the receiver. The
-                /// detach runs first so the receiver may reclaim this storage.
-                fn deliver(self: *Op, outcome: Outcome) void {
-                    self.terminal = outcome;
-                    self.cleanup(c.CleanupContinuation.init(self, finishDeliver));
-                }
-
-                fn finishSettle(self: *Op) void {
-                    // Publish only after cleanup has detached all child
-                    // resources. If start has not returned yet, the
-                    // starting thread owns delivery once it does.
-                    if (self.phase.swap(.completed, .acq_rel) == .starting) return;
-                    switch (self.terminal) {
-                        .none => self.schedule(),
+                    if (comptime use_cancel_slot) self.cancel_slot.deinit();
+                    switch (self.outcome) {
+                        .initial, .again => unreachable,
                         .value => self.receiver.setValue(&.{}),
-                        .err => |err| self.receiver.setError(err),
+                        .err => |err| err.deliver(self.receiver),
                         .stopped => self.receiver.setStopped(),
                     }
                 }
 
-                /// Completion entry point. Every completed round detaches its
-                /// child here, so the next round reconnects into the same
-                /// storage. A terminal outcome is delivered now when the round
-                /// was asynchronous, and recorded for the loop when it was not
-                /// (the loop delivers it once it stops iterating).
-                fn settle(self: *Op, outcome: Outcome) void {
-                    self.terminal = outcome;
-                    self.cleanup(c.CleanupContinuation.init(self, finishSettle));
+                fn finishSettle(self: *Op) void {
+                    // The second arrival owns the operation. The other thread
+                    // must not access it again after the exchange.
+                    if (self.phase.swap(.completed, .acq_rel) == .starting) return;
+                    if (self.outcome == .again) return self.schedule();
+                    self.finishDeliver();
                 }
 
-                pub fn setValue(self: *Op, values: *const S.Values) void {
-                    const done = until and values.*[0];
-                    self.settle(if (done) .value else .none);
+                fn settle(self: *Op, outcome: Outcome) void {
+                    self.outcome = outcome;
+                    if (synchronous) {
+                        if (!nested and outcome != .again) self.child.cleanup(c.CleanupContinuation.noop);
+                        return;
+                    }
+                    // An enclosing loop owns the final cleanup of fixed children.
+                    if (nested or outcome == .again) return self.finishSettle();
+                    self.child.cleanup(c.CleanupContinuation.init(self, finishSettle));
                 }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    self.settle(.{ .err = err });
+
+                pub fn setValue(self: *Op, result: anytype) void {
+                    const values = result catch |err| return self.settle(.{ .err = .init(err) });
+                    const done = until and values.*[0];
+                    self.settle(if (done) .value else .again);
                 }
                 pub fn setStopped(self: *Op) void {
                     self.settle(.stopped);
@@ -181,7 +173,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
         }
         pub fn connectInto(self: Self, out: anytype, r: anytype) void {
             // Like stdexec, the first child is connected with the repeat itself.
-            out.* = .{ .sender = self.sender, .receiver = .init(r) };
+            out.* = .{ .receiver = .init(r) };
             out.child.connect(self.sender, out);
         }
     };

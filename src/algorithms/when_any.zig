@@ -1,6 +1,5 @@
 //! First completion wins; cancel peers and retire every branch before forwarding.
 const std = @import("std");
-const traits = @import("../detail/completion_traits.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const StopBridge = @import("../detail/stop_bridge.zig").StopBridge;
 const c = @import("../execution/protocol.zig");
@@ -12,37 +11,13 @@ fn validate(comptime Senders: type) void {
     if (fields.field_types.len == 0) @compileError("zigexec.whenAny: requires at least one sender");
     for (fields.field_types) |S| @import("../detail/diagnostics.zig").requireSender(S, S, "whenAny");
 }
-// Zig receivers have a single Values tuple. Use a union only when the
-// alternative success signatures differ, coalescing identical signatures.
-fn signatureIndex(comptime Senders: type, comptime i: usize) usize {
-    const senders = @typeInfo(Senders).@"struct".field_types;
-    for (senders[0..i], 0..) |S, j| if (S.Values == senders[i].Values) return j;
-    return i;
-}
 
-fn SuccessValues(comptime Senders: type) type {
-    const fields = @typeInfo(Senders).@"struct";
-    const n = fields.field_types.len;
-    var types: [n]type = undefined;
-    var names: [n][:0]const u8 = undefined;
-    var count: usize = 0;
-    for (fields.field_types, 0..) |S, i| {
-        if (signatureIndex(Senders, i) != i) continue;
-        types[count] = S.Values;
-        names[count] = fields.field_names[i];
-        count += 1;
-    }
-    if (count == 1) return types[0];
-    const TagInt = std.math.IntFittingRange(0, count - 1);
-    var tags: [count]TagInt = undefined;
-    for (0..count) |i| tags[i] = @intCast(i);
-    const Tag = @Enum(TagInt, .exhaustive, names[0..count], &tags);
-    return @Tuple(&.{@Union(.auto, Tag, names[0..count], types[0..count], &@splat(.{}))});
-}
 fn Operations(comptime Senders: type, comptime Parent: type) type {
     const fields = @typeInfo(Senders).@"struct".field_types;
     var types: [fields.len]type = undefined;
-    for (fields, 0..) |S, i| types[i] = c.OperationOf(S, Parent.Child(i));
+    for (fields, 0..) |S, i| {
+        types[i] = if (hasBorrowedResult(S.Values)) c.RetiringChild(S, Parent.Child(i)) else c.OperationOf(S, Parent.Child(i));
+    }
     return @Tuple(&types);
 }
 
@@ -50,39 +25,34 @@ pub fn WhenAny(comptime Senders: type) type {
     validate(Senders);
     const fields = @typeInfo(Senders).@"struct";
     const count = fields.field_types.len;
+    const Success = @import("../detail/alternatives.zig").Success(fields);
     const has_resources = blk: {
         for (fields.field_types) |S| if (hasBorrowedResult(S.Values)) break :blk true;
         break :blk false;
     };
     return struct {
         senders: Senders,
-        pub const Values = SuccessValues(Senders);
-        pub const can_error = traits.anyCanError(Senders);
-        pub const one_shot = traits.anyOneShot(Senders);
+        pub const Values = Success.Values;
         pub fn Operation(comptime R: type) type {
             return struct {
+                pub const deinit_children = .{"children"};
                 receiver: c.TypedReceiver(Values, R),
                 children: Operations(Senders, Op) = undefined,
-                cleanup_tuple: if (has_resources) void else c.TupleCleanup(Operations(Senders, Op)) = if (has_resources) {} else .{},
-                cleanup_after: if (has_resources) c.CleanupContinuation else void = if (has_resources) .noop else {},
+                deinit_state: c.DeinitStorage(@typeInfo(Operations(Senders, Op)).@"struct".field_types) = .{},
                 bridge: StopBridge(R, count + 1) = .{},
                 winner: std.atomic.Value(usize) = .init(count),
-                result: c.Completion(Values) = undefined,
+                result: c.TypedReceiver(Values, R).Pending(false) = undefined,
                 started: StartGuard = .{},
-                cleaned: if (has_resources) [count]bool else void = if (has_resources) @splat(false) else {},
                 const Op = @This();
-                pub const needs_cleanup = if (has_resources) true else @TypeOf(@as(Op, undefined).cleanup_tuple).needs_cleanup;
-                pub fn cleanup(self: *Op, continuation: anytype) void {
-                    if (comptime has_resources) {
-                        self.cleanup_after = c.CleanupContinuation.fromValue(continuation);
-                        self.cleanupAt(0, false);
-                    } else {
-                        self.cleanup_tuple.run(self, "cleanup_tuple", "children", continuation);
-                    }
+
+                pub fn reset(self: *Op) void {
+                    self.bridge = .{};
+                    self.winner.store(count, .monotonic);
                 }
+
                 pub fn start(self: *Op) void {
                     self.started.begin();
-                    self.bridge.bindParent(self.receiver.getEnv().stop_token, self, cancel);
+                    self.bridge.bindParent(self.receiver.getEnv(), self, cancel);
                     if (self.bridge.token().stopRequested()) {
                         // No child was started. Retire their reserved arrivals together.
                         self.result = .stopped;
@@ -93,26 +63,26 @@ pub fn WhenAny(comptime Senders: type) type {
                     self.finishOne();
                 }
                 fn Child(comptime i: usize) type {
-                    const S = fields.field_types[i];
-                    const name = fields.field_names[signatureIndex(Senders, i)];
                     return struct {
+                        pub const __zigexec_repeated = c.isRepeated(R);
                         op: *Op,
                         pub fn getEnv(self: @This()) c.Env {
                             return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
                         }
-                        pub fn setValue(self: @This(), values: *const S.Values) void {
+                        pub fn setValue(self: @This(), outcome: anytype) void {
+                            const values = outcome catch |e| {
+                                if (self.op.claim(i)) {
+                                    self.op.result = .{ .err = .init(e) };
+                                    self.op.bridge.requestStop();
+                                }
+                                self.op.finishOne();
+                                return;
+                            };
                             if (self.op.claim(i)) {
-                                self.op.result = .{ .value = if (Values == S.Values) values.* else .{@unionInit(@FieldType(Values, "0"), name, values.*)} };
+                                self.op.result = .{ .value = Success.pack(values) };
                                 self.op.bridge.requestStop();
                             } else {
                                 c.discardOwned(values);
-                            }
-                            self.op.finishOne();
-                        }
-                        pub fn setError(self: @This(), e: anyerror) void {
-                            if (self.op.claim(i)) {
-                                self.op.result = .{ .err = e };
-                                self.op.bridge.requestStop();
                             }
                             self.op.finishOne();
                         }
@@ -141,40 +111,33 @@ pub fn WhenAny(comptime Senders: type) type {
                         self.result = .stopped;
                         self.winner.store(count, .monotonic);
                     }
-                    if (comptime has_resources) {
-                        self.cleanup_after = c.CleanupContinuation.init(self, publishResult);
-                        return self.cleanupAt(0, true);
-                    }
-                    self.receiver.complete(&self.result);
+                    if (comptime has_resources) return self.retireLosers(0);
+                    self.result.deliver(self.receiver);
                 }
 
-                fn publishResult(self: *Op) void {
-                    self.receiver.complete(&self.result);
-                }
-
-                fn cleanupAt(self: *Op, comptime i: usize, comptime losing_only: bool) void {
-                    if (i == count) {
-                        const after = self.cleanup_after;
-                        after.run();
-                        return;
-                    }
-                    const eligible = !losing_only or (hasBorrowedResult(fields.field_types[i].Values) and self.winner.load(.acquire) != i);
-                    if (!eligible or self.cleaned[i]) return self.cleanupAt(i + 1, losing_only);
-                    self.cleaned[i] = true;
+                // The winner stays connected until its borrowed value has
+                // been consumed. Only losing borrowed resources retire now.
+                fn retireLosers(self: *Op, comptime i: usize) void {
+                    if (i == count) return self.result.deliver(self.receiver);
+                    if (comptime !hasBorrowedResult(fields.field_types[i].Values)) return self.retireLosers(i + 1);
+                    if (self.winner.load(.acquire) == i) return self.retireLosers(i + 1);
                     const Resume = struct {
                         fn next(op: *Op) void {
-                            op.cleanupAt(i + 1, losing_only);
+                            op.retireLosers(i + 1);
                         }
                     };
-                    c.cleanupOperation(&self.children[i], c.CleanupContinuation.init(self, Resume.next));
+                    self.children[i].retire(c.CleanupContinuation.init(self, Resume.next));
                 }
             };
         }
         pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
             out.* = .{ .receiver = .init(receiver) };
             inline for (fields.field_names, 0..) |name, i| {
-                c.connectChild(&out.children[i], @field(self.senders, name), Operation(@TypeOf(receiver)).Child(i){ .op = out });
-                // Branch completion does not end downstream borrowing of associations.
+                const r = Operation(@TypeOf(receiver)).Child(i){ .op = out };
+                if (comptime hasBorrowedResult(fields.field_types[i].Values)) {
+                    out.children[i] = .{};
+                    out.children[i].connect(@field(self.senders, name), r);
+                } else c.connectChild(&out.children[i], @field(self.senders, name), r);
             }
         }
     };

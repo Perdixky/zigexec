@@ -8,7 +8,6 @@ const ForwardTarget = struct {
     pub fn getEnv(_: *@This()) ex.Env {
         return .{};
     }
-    pub fn setValue(_: *@This(), _: *const Values) void {}
-    pub fn setError(_: *@This(), _: anyerror) void {}
+    pub fn setValue(_: *@This(), _: anyerror!*const Values) void {}
     pub fn setStopped(_: *@This()) void {}
 };

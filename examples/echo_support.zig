@@ -21,18 +21,17 @@ pub const Options = struct {
     queued: bool = false,
     pooled: bool = false,
     queue_capacity: usize = 64,
-    pipe_accept: bool = false,
     stats: bool = false,
     measure_pipeline: bool = false,
 
     const Flag = enum {
         once,
         sessions,
+        @"max-connections",
         @"pipeline-metrics",
         queued,
         pooled,
         @"queue-capacity",
-        @"pipe-accept",
         multishot,
         @"provided-single",
         entries,
@@ -55,6 +54,7 @@ pub const Options = struct {
         var cert: ?[:0]const u8 = null;
         var key: ?[:0]const u8 = null;
         var saw_port = false;
+        var explicit_limit = false;
 
         while (args.next()) |arg| {
             const flag = if (std.mem.startsWith(u8, arg, "--")) std.meta.stringToEnum(Flag, arg[2..]) else null;
@@ -65,6 +65,11 @@ pub const Options = struct {
                 continue;
             }) {
                 .once => options.max_sessions = 1,
+                .@"max-connections" => {
+                    options.max_connections = try number(usize, &args);
+                    if (options.max_connections == 0) return error.InvalidArgument;
+                    explicit_limit = true;
+                },
                 .sessions => {
                     const count = try number(usize, &args);
                     if (count == 0) return error.InvalidArgument;
@@ -80,7 +85,6 @@ pub const Options = struct {
                     options.queue_capacity = try number(usize, &args);
                     if (options.queue_capacity == 0) return error.InvalidArgument;
                 },
-                .@"pipe-accept" => options.pipe_accept = true,
                 .multishot => provided = true,
                 .@"provided-single" => provided = false,
                 .entries => options.ring.entries = try number(u16, &args),
@@ -92,7 +96,7 @@ pub const Options = struct {
                 .@"tls-cert" => cert = args.next() orelse return error.InvalidArgument,
                 .@"tls-key" => key = args.next() orelse return error.InvalidArgument,
                 .help => {
-                    std.debug.print("usage: zigexec-async-echo [port] [--once|--sessions N] [--queued|--pooled] [--queue-capacity N] [--pipe-accept] [--pipeline-metrics] [--multishot|--provided-single] [--entries N] [--cq-entries N] [--buffers N] [--stats] [--tcp-nodelay] [--length-prefixed] [--tls-cert FILE --tls-key FILE]\n", .{});
+                    std.debug.print("usage: zigexec-async-echo [port] [--once|--sessions N] [--max-connections N] [--queued|--pooled] [--queue-capacity N] [--pipeline-metrics] [--multishot|--provided-single] [--entries N] [--cq-entries N] [--buffers N] [--stats] [--tcp-nodelay] [--length-prefixed] [--tls-cert FILE --tls-key FILE]\n", .{});
                     return null;
                 },
             }
@@ -100,7 +104,7 @@ pub const Options = struct {
         if ((cert == null) != (key == null)) return error.InvalidArgument;
         if (cert) |certificate| options.credentials = .{ .certificate = certificate, .private_key = key.? };
         if (provided) |multishot| options.provided_buffers = .{ .group = 1, .count = buffers, .multishot = multishot };
-        if (options.measure_pipeline) options.max_connections = @max(options.max_connections, options.max_sessions orelse 0);
+        if (options.measure_pipeline and !explicit_limit) options.max_connections = @max(options.max_connections, options.max_sessions orelse 0);
         return options;
     }
 

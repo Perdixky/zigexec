@@ -1,4 +1,4 @@
-//! Cleanup and pre-connect discard protocols at operation lifecycle boundaries.
+//! Reset, cleanup and pre-connect discard at operation lifecycle boundaries.
 //!
 //! - `discardSender`: releases pre-connect resources owned by an unconnected
 //!   sender (such as an engaged scope association, semaphore permit, or pending
@@ -11,6 +11,7 @@
 //! the continuation may reconstruct or destroy every operation visited here.
 const std = @import("std");
 const diagnostics = @import("../detail/diagnostics.zig");
+const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 
 /// Fixed-size (2-word) continuation passed across asynchronous cleanup
 /// boundaries. Parent operations store their own outer continuation and pass a
@@ -107,69 +108,204 @@ pub fn Box(comptime capacity: usize) type {
     };
 }
 
-/// True when `Op` requires a cleanup call. Operations may declare
-/// `pub const needs_cleanup: bool` to omit runtime cleanup overhead when
-/// wrapping plain senders; otherwise any `cleanup` method opts in.
-pub fn needsCleanup(comptime Op: type) bool {
+/// Legacy cleanup hooks are conservatively asynchronous. A local deinit
+/// releases only state owned by this node, never the receiver or its captures.
+pub const DeinitKind = enum {
+    none,
+    sync,
+    async_cleanup,
+
+    pub fn combine(a: DeinitKind, b: DeinitKind) DeinitKind {
+        if (a == .async_cleanup or b == .async_cleanup) return .async_cleanup;
+        return if (a == .sync or b == .sync) .sync else .none;
+    }
+};
+
+fn localKind(comptime Op: type) DeinitKind {
+    if (@hasDecl(Op, "needs_cleanup") and !Op.needs_cleanup) return .none;
+    if (@hasDecl(Op, "deinitAsync") or @hasDecl(Op, "cleanup")) return .async_cleanup;
+    return if (@hasDecl(Op, "deinit")) .sync else .none;
+}
+
+fn hasPlan(comptime Op: type) bool {
+    return @typeInfo(Op) == .@"struct" and @hasDecl(Op, "deinit_children");
+}
+
+pub fn deinitKind(comptime Op: type) DeinitKind {
     switch (@typeInfo(Op)) {
         .@"struct", .@"union", .@"enum", .@"opaque" => {},
-        else => return false,
+        else => return .none,
     }
-    if (@hasDecl(Op, "needs_cleanup")) return Op.needs_cleanup;
-    return @hasDecl(Op, "cleanup");
+    if (@hasDecl(Op, "deinit_kind")) return Op.deinit_kind;
+    if (comptime hasPlan(Op)) return LifecyclePlan(Op, .deinit).kind;
+    return localKind(Op);
+}
+
+pub fn needsCleanup(comptime Op: type) bool {
+    return deinitKind(Op) != .none;
+}
+
+fn hasStartGuard(comptime Op: type) bool {
+    return std.debug.runtime_safety and @typeInfo(Op) == .@"struct" and
+        @hasField(Op, "started") and @FieldType(Op, "started") == StartGuard;
+}
+
+fn localResetKind(comptime Op: type) DeinitKind {
+    if (!@hasDecl(Op, "reset")) return if (hasStartGuard(Op)) .sync else .none;
+    const hook = @typeInfo(@TypeOf(Op.reset));
+    if (hook == .@"fn") {
+        const params = hook.@"fn".param_types;
+        if (params.len != 0 and params[0] == *Op and hook.@"fn".return_type == void) {
+            if (params.len == 1) return .sync;
+            if (params.len == 2 and (params[1] == CleanupContinuation or params[1] == null))
+                return .async_cleanup;
+        }
+    }
+    @compileError("zigexec.repeat: expected pub fn reset(self: *Op) void");
+}
+
+/// Reset is independent of destruction. In particular, having a deinit hook
+/// does not add any work to the loop.
+pub fn resetKind(comptime Op: type) DeinitKind {
+    switch (@typeInfo(Op)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => {},
+        else => return .none,
+    }
+    if (comptime hasPlan(Op)) return LifecyclePlan(Op, .reset).kind;
+    return localResetKind(Op);
+}
+
+fn resetLocal(op: anytype, after: CleanupContinuation) void {
+    const Op = @TypeOf(op.*);
+    if (comptime hasStartGuard(Op)) op.started.reset();
+    if (comptime @hasDecl(Op, "reset")) {
+        if (comptime localResetKind(Op) == .async_cleanup) return op.reset(after);
+        op.reset();
+    }
+    after.run();
+}
+
+pub fn resetOperation(operation: anytype, after: CleanupContinuation) void {
+    const Op = @TypeOf(operation.*);
+    if (comptime resetKind(Op) == .none) return after.run();
+    if (comptime hasPlan(Op)) return LifecyclePlan(Op, .reset).run(operation, after);
+    resetLocal(operation, after);
+}
+
+pub inline fn resetOperationSync(operation: anytype) void {
+    if (comptime resetKind(@TypeOf(operation.*)) == .async_cleanup)
+        @compileError("zigexec.repeat: asynchronous reset requires a continuation");
+    resetOperation(operation, .noop);
+}
+
+fn cleanupLocal(op: anytype, after: anytype) void {
+    const Op = @TypeOf(op.*);
+    switch (comptime localKind(Op)) {
+        .none => after.run(),
+        .sync => {
+            op.deinit();
+            after.run();
+        },
+        .async_cleanup => {
+            const hook = if (@hasDecl(Op, "deinitAsync")) Op.deinitAsync else Op.cleanup;
+            if (comptime @typeInfo(@TypeOf(hook)).@"fn".param_types[1] == CleanupContinuation)
+                hook(op, CleanupContinuation.fromValue(after))
+            else
+                hook(op, after);
+        },
+    }
 }
 
 pub fn cleanupOperation(operation: anytype, continuation: anytype) void {
-    const Op = @typeInfo(@TypeOf(operation)).pointer.child;
+    const Op = @TypeOf(operation.*);
     if (comptime !needsCleanup(Op)) return continuation.run();
-    // Generic hooks can forward even a large continuation synchronously.
-    // Only erase it at a boundary that actually stores it.
-    if (comptime @typeInfo(@TypeOf(Op.cleanup)).@"fn".param_types[1] == CleanupContinuation) {
-        operation.cleanup(CleanupContinuation.fromValue(continuation));
-    } else {
-        operation.cleanup(continuation);
-    }
+    if (comptime hasPlan(Op)) return LifecyclePlan(Op, .deinit).run(operation, continuation);
+    cleanupLocal(operation, continuation);
 }
 
-/// Zero-sized unless both `First` and `Second` require cleanup. When both do,
-/// stores only a fixed-size 2-word `CleanupContinuation` on the parent
-/// operation so sequential cleanup chains never grow with nesting depth.
-pub fn PairCleanup(comptime First: type, comptime Second: type) type {
-    const first_needs = needsCleanup(First);
-    const second_needs = needsCleanup(Second);
-    const both = first_needs and second_needs;
-    return struct {
-        after: if (both) CleanupContinuation else void = if (both) .noop else {},
+/// Reset and final cleanup cannot overlap. Share their continuation slot,
+/// and omit it when neither traversal can suspend before its last step.
+pub fn DeinitStorage(comptime children: anytype) type {
+    const Storage = struct { after: CleanupContinuation = .noop };
+    var cleaning = false;
+    var resetting = false;
+    inline for (children) |Child| {
+        const explicit = @TypeOf(Child) == DeinitKind;
+        const d = if (explicit) Child else deinitKind(Child);
+        const r = if (explicit) Child else resetKind(Child);
+        if ((cleaning and d != .none) or (resetting and r != .none)) return Storage;
+        cleaning = cleaning or d == .async_cleanup;
+        resetting = resetting or r == .async_cleanup;
+    }
+    return struct {};
+}
 
-        pub const needs_cleanup = first_needs or second_needs;
+/// Visit the local hook, then only declared children in retirement order.
+/// Compile out empty steps, including tuple elements, in both traversals.
+fn LifecyclePlan(comptime Parent: type, comptime action: enum { deinit, reset }) type {
+    const fields = Parent.deinit_children;
+    const kindOf = if (action == .reset) resetKind else deinitKind;
+    const local = if (action == .reset) resetLocal else cleanupLocal;
+    const visit = if (action == .reset) resetOperation else cleanupOperation;
+    const Step = struct {
+        field: ?[]const u8 = null,
+        index: ?usize = null,
+        kind: DeinitKind,
 
-        pub fn run(
-            self: *@This(),
-            parent: anytype,
-            comptime self_field: []const u8,
-            comptime first_field: []const u8,
-            comptime second_field: []const u8,
-            continuation: anytype,
-        ) void {
-            const Parent = @typeInfo(@TypeOf(parent)).pointer.child;
-            if (comptime !both) {
-                if (comptime first_needs) {
-                    cleanupOperation(&@field(parent, first_field), continuation);
-                } else if (comptime second_needs) {
-                    cleanupOperation(&@field(parent, second_field), continuation);
-                } else {
-                    continuation.run();
-                }
-                return;
+        fn run(comptime self: @This(), parent: *Parent, after: anytype) void {
+            const name = self.field orelse return local(parent, after);
+            const child = &@field(parent, name);
+            if (self.index) |i| return visit(&child[i], after);
+            visit(child, after);
+        }
+    };
+    @setEvalBranchQuota(10000);
+    const steps = blk: {
+        var list: []const Step = &.{};
+        const own = if (action == .reset) localResetKind(Parent) else localKind(Parent);
+        if (own != .none) list = list ++ [_]Step{.{ .kind = own }};
+        for (fields, 0..) |name, i| {
+            for (0..i) |j| {
+                if (std.mem.eql(u8, name, fields[j])) @compileError("zigexec.DeinitPlan: repeated child " ++ name);
             }
-            self.after = CleanupContinuation.fromValue(continuation);
+            const T = @FieldType(Parent, name);
+            if (comptime @typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".is_tuple) {
+                for (@typeInfo(T).@"struct".field_types, 0..) |Child, j| {
+                    const k = kindOf(Child);
+                    if (k != .none) list = list ++ [_]Step{.{ .field = name, .index = j, .kind = k }};
+                }
+            } else {
+                const k = kindOf(T);
+                if (k != .none) list = list ++ [_]Step{.{ .field = name, .kind = k }};
+            }
+        }
+        break :blk list;
+    };
+    const save = blk: {
+        for (steps, 0..) |step, i| if (step.kind == .async_cleanup and i + 1 < steps.len) break :blk true;
+        break :blk false;
+    };
+    return struct {
+        pub const kind: DeinitKind = if (steps.len == 0) .none else if (save or steps[steps.len - 1].kind == .async_cleanup) .async_cleanup else .sync;
+
+        fn run(parent: *Parent, after: anytype) void {
+            if (save) parent.deinit_state.after = CleanupContinuation.fromValue(after);
+            advance(0, parent, if (save) parent.deinit_state.after else after);
+        }
+
+        fn advance(comptime i: usize, parent: *Parent, after: anytype) void {
+            if (i == steps.len) return after.run();
+            if (i + 1 == steps.len) return steps[i].run(parent, after);
+            if (steps[i].kind == .sync) {
+                steps[i].run(parent, CleanupContinuation.noop);
+                return advance(i + 1, parent, after);
+            }
             const Resume = struct {
                 fn next(p: *Parent) void {
-                    const after = @field(p, self_field).after;
-                    cleanupOperation(&@field(p, second_field), after);
+                    advance(i + 1, p, p.deinit_state.after);
                 }
             };
-            cleanupOperation(&@field(parent, first_field), CleanupContinuation.init(parent, Resume.next));
+            steps[i].run(parent, CleanupContinuation.init(parent, Resume.next));
         }
     };
 }
@@ -185,45 +321,6 @@ fn nextCleanup(comptime Ops: type, comptime start: usize) ?usize {
         if (needsCleanup(Op)) return i;
     }
     return null;
-}
-
-/// Zero-sized unless at least two elements in `Tuple` require cleanup.
-pub fn TupleCleanup(comptime Tuple: type) type {
-    const first = nextCleanup(*Tuple, 0);
-    const needs_state = first != null and nextCleanup(*Tuple, first.? + 1) != null;
-    return struct {
-        after: if (needs_state) CleanupContinuation else void = if (needs_state) .noop else {},
-
-        pub const needs_cleanup = first != null;
-
-        pub fn run(
-            self: *@This(),
-            parent: anytype,
-            comptime self_field: []const u8,
-            comptime tuple_field: []const u8,
-            continuation: anytype,
-        ) void {
-            if (comptime !needs_state)
-                return cleanupOperations(&@field(parent, tuple_field), continuation);
-
-            self.after = CleanupContinuation.fromValue(continuation);
-            const Parent = @typeInfo(@TypeOf(parent)).pointer.child;
-            const Steps = struct {
-                fn step(comptime i: usize, p: *Parent) void {
-                    const op = &@field(p, tuple_field)[i];
-                    const next = comptime nextCleanup(*Tuple, i + 1);
-                    if (next == null) return cleanupOperation(op, @field(p, self_field).after);
-                    const Resume = struct {
-                        fn run(owner: *Parent) void {
-                            step(next.?, owner);
-                        }
-                    };
-                    cleanupOperation(op, CleanupContinuation.init(p, Resume.run));
-                }
-            };
-            Steps.step(first.?, parent);
-        }
-    };
 }
 
 /// Clean up in order. For hooks that store their continuation before the
@@ -291,10 +388,6 @@ fn isSenderContainer(comptime T: type) bool {
     return true;
 }
 
-fn isExpression(comptime T: type) bool {
-    return @typeInfo(T) == .@"struct" and @hasDecl(T, "__zigexec_expression");
-}
-
 /// True when abandoning an unconnected value of type `T` must release
 /// pre-connect resources (for example an engaged association or permit).
 pub fn senderNeedsDiscard(comptime T: type) bool {
@@ -305,7 +398,7 @@ pub fn senderNeedsDiscard(comptime T: type) bool {
     if (diagnostics.isSender(T)) {
         if (@hasDecl(T, "deinit")) return true;
         inline for (@typeInfo(T).@"struct".field_types) |Field| {
-            if (diagnostics.isSender(Field) or isExpression(Field) or isSenderContainer(Field)) {
+            if (diagnostics.isSender(Field) or isSenderContainer(Field)) {
                 if (senderNeedsDiscard(Field)) return true;
             }
         }
@@ -316,6 +409,23 @@ pub fn senderNeedsDiscard(comptime T: type) bool {
             if (senderNeedsDiscard(Field)) return true;
         }
         return false;
+    }
+    return false;
+}
+
+/// A destructive slot may keep a copy only when connecting this value
+/// transfers no resources. A variant owns just its active alternative.
+pub fn transfersResources(sender: anytype) bool {
+    const T = @TypeOf(sender);
+    if (comptime !senderNeedsDiscard(T)) return false;
+    if (comptime @hasDecl(T, "__zigexec_facade")) return transfersResources(sender.inner);
+    if (comptime @hasDecl(T, "transfersResources")) return sender.transfersResources();
+    if (comptime @hasDecl(T, "discard") or @hasDecl(T, "deinit")) return true;
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, Field| {
+        if (comptime diagnostics.isSender(Field) or isSenderContainer(Field)) {
+            if (transfersResources(@field(sender, name))) return true;
+        }
     }
     return false;
 }
@@ -339,7 +449,7 @@ pub fn discardSender(sender_ptr: anytype) void {
     }
     const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types) |name, Field| {
-        if (comptime diagnostics.isSender(Field) or isExpression(Field) or isSenderContainer(Field)) {
+        if (comptime diagnostics.isSender(Field) or isSenderContainer(Field)) {
             discardSender(&@field(sender_ptr, name));
         }
     }

@@ -49,8 +49,6 @@ const TrackingSenderImpl = struct {
     async_pool: ?*ex.ThreadPool = null,
     owned: bool = false,
     pub const Values = Empty;
-    pub const can_error = false;
-    pub const one_shot = true;
 
     pub fn deinit(self: *TrackingSenderImpl) void {
         if (!self.owned) return;
@@ -286,22 +284,6 @@ test "lifecycle contract: nested associate deinit, move, closed outer scope, and
     }
 }
 
-test "lifecycle contract: deferred upstream expression discards captured resource sender when upstream fails" {
-    var scope: ex.SimpleCountingScope = .{};
-    defer scope.deinit();
-    var log: TrackingLog = .{};
-
-    const expr = ex.upstream()
-        .letValue(ex.associate(ex.just(.{}), scope.getToken()), .{})
-        .letValue(makeTrackingSender(&log, null), .{});
-
-    try t.expectError(error.Boom, ex.justError(Empty, error.Boom).letValue(expr, .{}).syncWait(.{}));
-    try t.expectEqual(@as(usize, 0), scope.core.count);
-    try log.expectBalanced();
-    try t.expectEqual(@as(usize, 1), log.discarded.load(.acquire));
-    _ = try scope.join().syncWait(.{});
-}
-
 test "lifecycle contract: Permit.hold releases permit across timeout, finishWith, and unstarted retire" {
     var backend: MockTimerBackend = .{};
     var sem = try ex.sync.Semaphore.init(1, 1);
@@ -384,8 +366,7 @@ test "operation layout: WithTimeout and WithOptionalTimeout avoid duplicating ta
         pub fn getEnv(_: *@This()) ex.Env {
             return .{};
         }
-        pub fn setValue(_: *@This(), _: *const ex.Values(.{Big})) void {}
-        pub fn setError(_: *@This(), _: anyerror) void {}
+        pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{Big})) void {}
         pub fn setStopped(_: *@This()) void {}
     };
     var backend: MockTimerBackend = .{};
@@ -435,11 +416,9 @@ test "value traits classify pointers, borrowed structs, borrowed unions, and cha
     try t.expect(ex.meta.isTransferable(Owned));
 }
 
-test "Channel.sendOwned enforces one_shot and transfers ownership only on admission" {
+test "Channel.sendOwned transfers ownership only on admission" {
     const Owned = ex.net.OwnedMessage(void);
     const Ch = ex.sync.Channel(Owned);
-    try t.expect(Ch.SendOwned.one_shot);
-    try t.expect(Ch.Writer.Push.one_shot);
 
     var pool = ex.net.BufferPool.init(t.allocator, .{ .max_per_class = 4 });
     defer pool.deinit();
@@ -493,12 +472,124 @@ test "Connection.adopt validates framer config before reserving slot" {
     _ = try conn.close().syncWait(.{});
 }
 
-test "ex.pipeline alias matches ex.sender" {
-    const items = [_]i64{ 1, 2, 3, 4 };
-    const count = (try ex.pipeline(
-        ex.source.fromSlice(i64, &items),
-        ex.pipe.identity(),
-        ex.sink.count(),
-    ).syncWait(.{})).?[0];
-    try t.expectEqual(@as(usize, 4), count);
+test "sequence waits for asynchronous cleanup before starting another step or recovering" {
+    const pool = try ex.ThreadPool.init(t.allocator, 1);
+    defer pool.deinit();
+    const Check = struct {
+        fn released(log: *TrackingLog) !void {
+            try t.expectEqual(1, log.cleanup_finished.load(.acquire));
+            try log.expectBalanced();
+        }
+        fn fail() !void {
+            return error.StepFailed;
+        }
+        fn recover(log: *TrackingLog, err: anyerror) !void {
+            try t.expectEqual(error.StepFailed, err);
+            try released(log);
+        }
+    };
+    var first: TrackingLog = .{};
+    var second: TrackingLog = .{};
+    var skipped: TrackingLog = .{};
+    const work = ex.sequence(.{
+        makeTrackingSender(&first, pool),
+        ex.just(.{}).then(Check.released, .{&first}),
+        makeTrackingSender(&second, pool).then(Check.fail, .{}),
+        makeTrackingSender(&skipped, pool),
+        makeTrackingSender(&skipped, pool),
+    });
+    _ = (try work.uponError(Check.recover, .{&second}).syncWait(.{})).?;
+    try t.expectEqual(0, skipped.connected.load(.acquire));
+    try t.expectEqual(2, skipped.discarded.load(.acquire));
+    try skipped.expectBalanced();
+    try first.expectBalanced();
+    try second.expectBalanced();
+}
+
+test "sequence and variantSender release pending and connected resources exactly once" {
+    const Choice = union(enum) { resource: ex.Sender(TrackingSenderImpl), plain: ex.Just(.{bool}) };
+    const pool = try ex.ThreadPool.init(t.allocator, 1);
+    defer pool.deinit();
+    const Mode = enum { discard, unstarted, stopped, started };
+    inline for (.{ Mode.discard, Mode.unstarted, Mode.stopped, Mode.started }) |mode| {
+        var log: TrackingLog = .{};
+        const first = ex.variantSender(Choice{ .resource = makeTrackingSender(&log, if (mode == .unstarted) null else pool) });
+        const last = ex.variantSender(Choice{ .resource = makeTrackingSender(&log, pool) });
+        var work = ex.sequence(.{ first, ex.unlessStopRequested(), last });
+        switch (mode) {
+            .discard => ex.discardSender(&work),
+            .unstarted => try t.expectError(error.Boom, ex.justError(Empty, error.Boom).letValue(work, .{}).syncWait(.{})),
+            .stopped => {
+                var stop: ex.StopSource = .{};
+                defer stop.deinit();
+                _ = stop.requestStop();
+                try t.expectEqual(null, try work.syncWait(.{ .stop_token = stop.token() }));
+            },
+            .started => try t.expect((try work.syncWait(.{})).?[0] == .resource),
+        }
+        const connected: usize = switch (mode) {
+            .discard => 0,
+            .unstarted, .stopped => 1,
+            .started => 2,
+        };
+        try t.expectEqual(connected, log.connected.load(.acquire));
+        try t.expectEqual(connected, log.cleanup_finished.load(.acquire));
+        try t.expectEqual(2 - connected, log.discarded.load(.acquire));
+        try log.expectBalanced();
+    }
+}
+
+test "unlessStopRequested cleans an eagerly connected child when cancellation precedes start" {
+    const pool = try ex.ThreadPool.init(t.allocator, 1);
+    defer pool.deinit();
+    var log: TrackingLog = .{};
+    var stop: ex.StopSource = .{};
+    defer stop.deinit();
+    _ = stop.requestStop();
+    const work = makeTrackingSender(&log, pool).unlessStopRequested();
+    try t.expectEqual(null, try work.syncWait(.{ .stop_token = stop.token() }));
+    try t.expectEqual(1, log.connected.load(.acquire));
+    try t.expectEqual(0, log.started.load(.acquire));
+    try t.expectEqual(1, log.cleanup_finished.load(.acquire));
+    try log.expectBalanced();
+}
+
+test "sequence clears the original start scheduler after asynchronous cleanup" {
+    const pool = try ex.ThreadPool.init(t.allocator, 1);
+    defer pool.deinit();
+    var log: TrackingLog = .{};
+    const work = ex.sequence(.{ makeTrackingSender(&log, pool), ex.readEnv() });
+    const env = (try work.syncWait(.{ .allocator = t.allocator })).?[0];
+    try t.expectEqual(null, env.start_scheduler);
+    try t.expectEqual(t.allocator, env.allocator.?);
+    try log.expectBalanced();
+}
+
+test "letValue retains moved arguments across asynchronous retirement and cleans only the active child" {
+    const Factory = struct {
+        fn next(log: *TrackingLog, next_log: *TrackingLog, pool: *ex.ThreadPool, fail: bool, bytes: []const u8) !ex.Sender(TrackingSenderImpl) {
+            try t.expectEqual(1, log.cleanup_finished.load(.acquire));
+            try t.expectEqualStrings("external", bytes);
+            if (fail) return error.FactoryFailed;
+            return makeTrackingSender(next_log, pool);
+        }
+        fn input() []const u8 {
+            return "external";
+        }
+    };
+    const pool = try ex.ThreadPool.init(t.allocator, 1);
+    defer pool.deinit();
+    for ([_]bool{ true, false }) |fail| {
+        var log: TrackingLog = .{};
+        var next_log: TrackingLog = .{};
+        const work = makeTrackingSender(&log, pool)
+            .then(Factory.input, .{})
+            .letValue(Factory.next, .{ &log, &next_log, pool, fail });
+        const result = work.syncWait(.{});
+        if (fail) try t.expectError(error.FactoryFailed, result) else try t.expect((try result) != null);
+        try log.expectBalanced();
+        try next_log.expectBalanced();
+        try t.expectEqual(1, log.cleanup_finished.load(.acquire));
+        try t.expectEqual(@intFromBool(!fail), next_log.cleanup_finished.load(.acquire));
+    }
 }

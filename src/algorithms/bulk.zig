@@ -1,29 +1,28 @@
-const traits = @import("../detail/completion_traits.zig");
+const behaviour = @import("../detail/completion_behaviour.zig");
+const workarounds = @import("../detail/workarounds.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const c = @import("../execution/protocol.zig");
 pub fn Bulk(comptime S: type, comptime F: type) type {
-    const Args = @TypeOf(.{@as(usize, 0)} ++ @as(S.Values, undefined));
+    const Args = workarounds.tupleConcatTypeWorkaround(@Tuple(&.{usize}), S.Values);
     if (c.Payload(c.CheckedResult(F, Args, "bulk")) != void) @compileError("bulk callback must return void or !void");
     return struct {
         sender: S,
         count: usize,
         callback: F,
         pub const Values = S.Values;
-        pub const can_error = traits.canError(S) or traits.fallible(c.CheckedResult(F, Args, "bulk"));
-        pub const one_shot = traits.isOneShot(S);
+        pub const forwards_value_scheduler = true;
+        pub const getCompletionBehaviour = behaviour.forward(S);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {
+                pub const deinit_children = .{"child"};
                 count: usize,
                 callback: F,
                 receiver: c.TypedReceiver(Values, R),
                 child: c.OperationOf(S, *Op) = undefined,
                 started: StartGuard = .{},
                 const Op = @This();
-                pub const needs_cleanup = c.needsCleanup(c.OperationOf(S, *Op));
-                pub fn cleanup(self: *Op, continuation: anytype) void {
-                    c.cleanupOperation(&self.child, continuation);
-                }
+                pub const __zigexec_repeated = c.isRepeated(R);
                 pub fn start(self: *Op) void {
                     self.started.begin();
                     self.child.start();
@@ -31,7 +30,8 @@ pub fn Bulk(comptime S: type, comptime F: type) type {
                 pub fn getEnv(self: *Op) c.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
-                pub fn setValue(self: *Op, values: *const Values) void {
+                pub fn setValue(self: *Op, outcome: anytype) void {
+                    const values = outcome catch |err| return self.receiver.setValue(err);
                     for (0..self.count) |i| {
                         if (self.receiver.getEnv().stop_token.stopRequested()) {
                             c.discardOwned(values);
@@ -41,14 +41,11 @@ pub fn Bulk(comptime S: type, comptime F: type) type {
                         if (comptime @typeInfo(@TypeOf(result)) == .error_union) {
                             result catch |err| {
                                 c.discardOwned(values);
-                                return self.receiver.setError(err);
+                                return self.receiver.setValue(err);
                             };
                         }
                     }
                     self.receiver.setValue(values);
-                }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    self.receiver.setError(err);
                 }
                 pub fn setStopped(self: *Op) void {
                     self.receiver.setStopped();

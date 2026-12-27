@@ -32,8 +32,8 @@ test "64 KiB value keeps its address through scopes scheduling and stop forwardi
     var loop: ex.RunLoop = .{};
     var stop: ex.StopSource = .{};
     defer stop.deinit();
-    const task = ex.asSender(LargeSource{ .origin = &origin })
-        .letValue(ex.upstream().letValue(ex.upstream(), .{}).continuesOn(loop.getScheduler()), .{})
+    var task = ex.asSender(LargeSource{ .origin = &origin })
+        .continuesOn(loop.getScheduler())
         .withStopToken(stop.token());
     const Capture = struct {
         values: ?*const BigValues = null,
@@ -41,13 +41,13 @@ test "64 KiB value keeps its address through scopes scheduling and stop forwardi
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = t.allocator };
         }
-        pub fn setValue(self: *@This(), values: *const BigValues) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const BigValues) void {
+            const values = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected error");
+            };
             defer self.completeOwnership();
             self.values = values;
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -59,7 +59,7 @@ test "64 KiB value keeps its address through scopes scheduling and stop forwardi
     };
     var capture: Capture = .{};
     var connection: ex.Connection(@TypeOf(task), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&connection, task, &capture);
+    ex.connectInto(&connection, &task, &capture);
     connection.start();
     try t.expect(!capture.finished);
     try t.expectEqual(null, capture.values);
@@ -81,17 +81,15 @@ test "then materializes large results in its operation before asynchronous consu
     };
     var loop: ex.RunLoop = .{};
     const source = ex.just(.{}).then(Produce, .{});
-    const task = source.letValue(ex.upstream().continuesOn(loop.getScheduler()), .{});
+    var task = source.continuesOn(loop.getScheduler());
     const Capture = struct {
         values: ?*const BigValues = null,
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = t.allocator };
         }
-        pub fn setValue(self: *@This(), values: *const BigValues) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const BigValues) void {
+            const values = result catch @panic("unexpected error");
             self.values = values;
-        }
-        pub fn setError(_: *@This(), _: anyerror) void {
-            @panic("unexpected error");
         }
         pub fn setStopped(_: *@This()) void {
             @panic("unexpected stop");
@@ -99,7 +97,7 @@ test "then materializes large results in its operation before asynchronous consu
     };
     var capture: Capture = .{};
     var connection: ex.Connection(@TypeOf(task), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&connection, task, &capture);
+    ex.connectInto(&connection, &task, &capture);
     connection.start();
     loop.finish();
     loop.run();
@@ -122,7 +120,7 @@ const PausedSource = struct {
             output: Values = .{42},
             pub fn start(self: *@This()) void {
                 const thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
-                    self.receiver.setError(err);
+                    self.receiver.setValue(err);
                     return;
                 };
                 thread.detach();
@@ -145,7 +143,7 @@ test "root completion may destroy the producer after its last operation access" 
     var published: Event = .{};
     var proceed: Event = .{};
     var exited: std.atomic.Value(bool) = .init(false);
-    const sender: PausedSource = .{ .published = &published, .proceed = &proceed, .exited = &exited };
+    var sender: PausedSource = .{ .published = &published, .proceed = &proceed, .exited = &exited };
     const Capture = struct {
         const Connection = ex.Connection(PausedSource, *@This());
         connection: *Connection,
@@ -156,13 +154,13 @@ test "root completion may destroy the producer after its last operation access" 
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = t.allocator };
         }
-        pub fn setValue(self: *@This(), values: *const PausedSource.Values) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const PausedSource.Values) void {
+            const values = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected error");
+            };
             defer self.completeOwnership();
             self.value = values.*[0];
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -178,7 +176,7 @@ test "root completion may destroy the producer after its last operation access" 
     const Connection = Capture.Connection;
     const connection = try t.allocator.create(Connection);
     var capture: Capture = .{ .connection = connection, .exited = &exited };
-    ex.connectInto(connection, sender, &capture);
+    ex.connectInto(connection, &sender, &capture);
     connection.start();
     published.wait();
     const premature = capture.retired.load(.acquire);
@@ -214,7 +212,7 @@ test "syncWait waits for producer completion" {
     try t.expectEqual(42, waiter.result);
 }
 
-test "repeat can reconnect during asynchronous completion" {
+test "repeat can restart after asynchronous completion" {
     const Effect = struct {
         round: *std.atomic.Value(usize),
         pub const Values = ex.Values(.{bool});
@@ -227,7 +225,7 @@ test "repeat can reconnect during asynchronous completion" {
                 pub fn start(self: *@This()) void {
                     self.generation = self.round.fetchAdd(1, .monotonic) + 1;
                     const thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
-                        self.receiver.setError(err);
+                        self.receiver.setValue(err);
                         return;
                     };
                     thread.detach();
@@ -255,17 +253,15 @@ test "shared results remain owned by each subscription across scheduling and own
     var origin: ?*const BigValues = null;
     var shared = try ex.asSender(LargeSource{ .origin = &origin }).split(t.allocator);
     var loop: ex.RunLoop = .{};
-    const task = shared.sender().continuesOn(loop.getScheduler());
+    var task = shared.sender().continuesOn(loop.getScheduler());
     const Capture = struct {
         values: ?*const BigValues = null,
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = t.allocator };
         }
-        pub fn setValue(self: *@This(), values: *const BigValues) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const BigValues) void {
+            const values = result catch @panic("unexpected error");
             self.values = values;
-        }
-        pub fn setError(_: *@This(), _: anyerror) void {
-            @panic("unexpected error");
         }
         pub fn setStopped(_: *@This()) void {
             @panic("unexpected stop");
@@ -273,7 +269,7 @@ test "shared results remain owned by each subscription across scheduling and own
     };
     var capture: Capture = .{};
     var connection: ex.Connection(@TypeOf(task), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&connection, task, &capture);
+    ex.connectInto(&connection, &task, &capture);
     connection.start();
     shared.deinit();
     // The shared cache is gone before the subscriber consumes its own result.

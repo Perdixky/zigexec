@@ -7,7 +7,7 @@ Start with [Getting started](getting_started.md) for a working program, or look 
 ## Follow a value
 
 1. [Compose senders](combinators.md) to transform a value, recover from errors and join concurrent tasks.
-2. [Build a pipeline](pipelines.md) with `take(5).chunk(3)` and insert a `through` callback before batching.
+2. [Manage a group of tasks](scopes.md) with `letAsyncScope` and `spawn`.
 3. [Trace ownership](lifetimes.md) from the first connection to the last cleanup callback.
 
 ## Build an application

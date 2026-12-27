@@ -133,7 +133,7 @@ test "callback-driven cancellation propagates through nested graph without polli
     defer source.deinit();
     var added: ex.StopSource = .{};
     defer added.deinit();
-    const sender = ex.whenAll(.{
+    var sender = ex.whenAll(.{
         ex.whenAll(.{ ex.asSender(AwaitStop{}), ex.just(.{}) }),
         ex.just(.{}),
     }).withStopToken(added.token()).withStopToken(source.token());
@@ -144,13 +144,13 @@ test "callback-driven cancellation propagates through nested graph without polli
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), _: *const @TypeOf(sender).Values) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const @TypeOf(sender).Values) void {
+            _ = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected error");
+            };
             defer self.completeOwnership();
             @panic("unexpected value");
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -163,7 +163,7 @@ test "callback-driven cancellation propagates through nested graph without polli
     const Operation = Receiver.Operation;
     const operation = try t.allocator.create(Operation);
     var receiver: Receiver = .{ .operation = operation };
-    ex.connectInto(operation, sender, &receiver);
+    ex.connectInto(operation, &sender, &receiver);
     operation.start();
     try t.expect(!receiver.called);
     _ = source.requestStop();
@@ -232,20 +232,18 @@ test "withStopToken resolves effective stop token before connecting child sender
         pub fn getEnv(self: *@This()) ex.Env {
             return .{ .stop_token = self.token };
         }
-        pub fn setValue(_: *@This(), _: *const ex.Values(.{})) void {
+        pub fn setValue(_: *@This(), result: anyerror!*const ex.Values(.{})) void {
+            _ = result catch @panic("unexpected error");
             @panic("unexpected value");
-        }
-        pub fn setError(_: *@This(), _: anyerror) void {
-            @panic("unexpected error");
         }
         pub fn setStopped(self: *@This()) void {
             self.stopped = true;
         }
     };
-    const sender = ex.asSender(CaptureAtConnect{}).withStopToken(added.token());
+    var sender = ex.asSender(CaptureAtConnect{}).withStopToken(added.token());
     var receiver: Receiver = .{ .token = outer.token() };
     var op: ex.Connection(@TypeOf(sender), *Receiver) = undefined;
-    ex.connectInto(&op, sender, &receiver);
+    ex.connectInto(&op, &sender, &receiver);
     op.start();
     try t.expect(!receiver.stopped);
     // Requesting stop on the OUTER token must reach the token captured at connectInto.

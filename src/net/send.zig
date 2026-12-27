@@ -1,5 +1,7 @@
 //! Network connection encoding, write scheduling, and half-close operations.
 const std = @import("std");
+const IoUring = @import("../backends/io_uring/context.zig");
+const stopRequested = @import("../io/resource.zig").stopRequested;
 const io = @import("../io/root.zig");
 const core = @import("../execution/protocol.zig");
 const message = @import("message.zig");
@@ -40,11 +42,15 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                     pub fn getEnv(self: *Op) core.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
+                    pub fn reset(self: *Op) void {
+                        self.submitted = false;
+                    }
+
                     pub fn start(self: *Op) void {
                         const slot = &self.owner.slot;
                         const data = &slot.data;
-                        if (data.writer.swap(true, .acq_rel)) return self.receiver.setError(error.ResourceBusy);
-                        if (self.getEnv().stop_token.stopRequested()) return self.finish(.stopped);
+                        if (data.writer.swap(true, .acq_rel)) return self.receiver.setValue(error.ResourceBusy);
+                        if (stopRequested(self.getEnv())) return self.finish(.stopped);
                         if (data.terminal.load(.acquire)) return self.finish(.{ .err = error.ConnectionTerminated });
                         if (data.write_closed) return self.finish(.{ .err = error.WriteClosed });
                         if (data.outbound != null) return self.finish(.{ .err = error.IncompleteMessage });
@@ -68,22 +74,18 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                         pub fn getEnv(self: @This()) core.EnvOf(R) {
                             return self.op.getEnv();
                         }
-                        pub fn setValue(self: @This(), _: *const Count) void {
+                        pub fn setValue(self: @This(), result: anyerror!*const Count) void {
+                            _ = result catch |err| return self.op.finish(.{ .err = err });
                             self.op.shutdownSocket();
-                        }
-                        pub fn setError(self: @This(), err: anyerror) void {
-                            self.op.finish(.{ .err = err });
                         }
                         pub fn setStopped(self: @This()) void {
                             self.op.finish(.stopped);
                         }
                     };
-                    pub fn setValue(self: *Op, _: *const Empty) void {
+                    pub fn setValue(self: *Op, result: anyerror!*const Empty) void {
+                        _ = result catch |err| return self.finish(.{ .err = err });
                         self.owner.slot.data.write_closed = true;
                         self.finish(.{ .value = .{} });
-                    }
-                    pub fn setError(self: *Op, err: anyerror) void {
-                        self.finish(.{ .err = err });
                     }
                     pub fn setStopped(self: *Op) void {
                         self.finish(.stopped);
@@ -151,14 +153,26 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                         message: core.OperationOf(io.SendMsg(C), *Op),
                     } = undefined,
                     const Op = @This();
+                    pub fn ioReactor(self: *const Op) ?*IoUring {
+                        return self.sender.owner.ioReactor();
+                    }
                     pub fn getEnv(self: *Op) core.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
+                    pub fn reset(self: *Op) void {
+                        self.sending_prefix = true;
+                        self.submitted = false;
+                        if (comptime stream and F != framing.ByteStream) {
+                            self.encoded = .{};
+                            self.outbound = null;
+                        }
+                    }
+
                     pub fn start(self: *Op) void {
                         const s = self.sender;
                         const data = &s.owner.slot.data;
-                        if (data.writer.swap(true, .acq_rel)) return self.receiver.setError(error.ResourceBusy);
-                        if (self.getEnv().stop_token.stopRequested()) return self.finish(.stopped);
+                        if (data.writer.swap(true, .acq_rel)) return self.receiver.setValue(error.ResourceBusy);
+                        if (stopRequested(self.getEnv())) return self.finish(.stopped);
                         if (data.terminal.load(.acquire)) return self.finish(.{ .err = error.ConnectionTerminated });
                         if (comptime !stream) return self.datagram();
                         if (data.write_closed) return self.finish(.{ .err = error.WriteClosed });
@@ -217,7 +231,7 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                             if (comptime F != framing.ByteStream) self.sender.owner.slot.data.outbound = self.outbound;
                             return self.finish(.{ .value = .{} });
                         }
-                        if (self.getEnv().stop_token.stopRequested()) return self.setStopped();
+                        if (stopRequested(self.getEnv())) return self.setStopped();
                         const slot = &self.sender.owner.slot;
                         const ctx = slot.context();
                         self.submitted = true;
@@ -286,18 +300,16 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                         core.connectChild(&self.child.message, io.sendmsg(slot.context(), slot.fd(), &self.header), self);
                         self.child.message.start();
                     }
-                    pub fn setValue(self: *Op, values: *const Count) void {
+                    pub fn setValue(self: *Op, result: anyerror!*const Count) void {
+                        const values = result catch |err| return self.finish(.{ .err = err });
                         if (!stream) return self.finish(if (values[0] == self.sender.payload.len) .{ .value = .{} } else .{ .err = error.ShortDatagramWrite });
-                        if (values[0] == 0) return self.setError(error.ShortStreamWrite);
+                        if (values[0] == 0) return self.finish(.{ .err = error.ShortStreamWrite });
                         const count = values[0];
                         if (self.sending_prefix and count > self.buffer.len) {
                             self.sending_prefix = false;
                             self.buffer = self.body()[count - self.buffer.len ..];
                         } else self.buffer = self.buffer[count..];
                         self.sendNext();
-                    }
-                    pub fn setError(self: *Op, err: anyerror) void {
-                        self.finish(.{ .err = err });
                     }
                     pub fn setStopped(self: *Op) void {
                         self.finish(.stopped);

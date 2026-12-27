@@ -1,5 +1,6 @@
 const meta = @import("../meta.zig");
 const RuntimeTuple = @import("../detail/tuple.zig").RuntimeTuple;
+const workarounds = @import("../detail/workarounds.zig");
 
 /// Statically retain a function's identity and bind a prefix of runtime values.
 /// Remaining arguments come from the upstream sender, with generic specialization.
@@ -18,7 +19,7 @@ fn Bound(comptime function: anytype, comptime Prefix: type) type {
         prefix: Prefix,
         pub const __zigexec_function = function;
         pub const __zigexec_prefix = Prefix;
-        pub fn __zigexec_call_tuple(self: @This(), args: anytype) @TypeOf(@call(.auto, function, self.prefix ++ args)) {
+        pub fn __zigexec_call_tuple(self: @This(), args: anytype) @TypeOf(@call(.auto, function, @as(workarounds.tupleConcatTypeWorkaround(Prefix, @TypeOf(args)), undefined))) {
             return @call(.auto, function, self.prefix ++ args);
         }
     };

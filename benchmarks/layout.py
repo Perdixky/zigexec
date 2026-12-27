@@ -8,8 +8,7 @@ CACHE = ROOT / ".bench-cache"
 PROBE = r'''
 const LayoutReceiver = struct {
     pub fn getEnv(_: *@This()) ex.Env { return .{}; }
-    pub fn setValue(_: *@This(), _: *const ex.Values(.{})) void {}
-    pub fn setError(_: *@This(), _: anyerror) void {}
+    pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{})) void {}
     pub fn setStopped(_: *@This()) void {}
 };
 fn printLayout(comptime label: []const u8, comptime S: type) void {

@@ -28,6 +28,23 @@ test "io_uring schedules and performs real file I/O and EOF" {
     try t.expect((try ex.io.fsync(context, file).syncWait(.{})) != null);
 }
 
+test "repeat reuses a cancellable io_uring request after each completion" {
+    const Rounds = struct {
+        fn done(count: *usize) bool {
+            count.* += 1;
+            return count.* == 128;
+        }
+    };
+    const context = try ex.IoUring.init(t.allocator, .{});
+    defer context.deinit();
+    var stop: ex.StopSource = .{};
+    defer stop.deinit();
+    var count: usize = 0;
+    const loop = context.getScheduler().scheduleNop().then(Rounds.done, .{&count}).repeatUntil();
+    try t.expect((try loop.syncWait(.{ .stop_token = stop.token() })) != null);
+    try t.expectEqual(128, count);
+}
+
 test "io_uring opens closes and reports kernel errors" {
     const context = try ex.IoUring.init(t.allocator, .{});
     defer context.deinit();
@@ -134,7 +151,7 @@ test "queued stop completion can cancel in-flight work before the reactor sleeps
             .description = .nop,
             .context = &fixture,
             .complete = Fixture.onQueued,
-            .cancel_state = .init(@intFromEnum(ex.IoUring.Request.CancelState.canceling)),
+            .cancel_state = .init(@backingInt(ex.IoUring.Request.CancelState.canceling)),
         };
         // Trigger from a CQE after the inbox wake has drained. The pre-cancelled
         // NOP completes during queue cleanup, after the active cancel scan.
@@ -159,13 +176,13 @@ test "shutdown cancels outstanding work and rejects new submissions" {
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), _: *const @Tuple(&.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const @Tuple(&.{})) void {
+            _ = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected error");
+            };
             defer self.completeOwnership();
             @panic("unexpected timer expiration");
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -176,8 +193,9 @@ test "shutdown cancels outstanding work and rejects new submissions" {
         }
     };
     var receiver: Receiver = .{};
-    var operation: ex.Connection(@TypeOf(ex.io.sleepFor(context, 60 * std.time.ns_per_s)), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&operation, ex.io.sleepFor(context, 60 * std.time.ns_per_s), &receiver);
+    var sender = ex.io.sleepFor(context, 60 * std.time.ns_per_s);
+    var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
+    ex.connectInto(&operation, &sender, &receiver);
     operation.start();
     context.shutdown();
     receiver.done.wait();
@@ -232,13 +250,14 @@ test "queue pressure flushes blocking receives before their later send" {
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), value: *const @Tuple(&.{usize})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const @Tuple(&.{usize})) void {
+            const value = result catch {
+                defer self.completeOwnership();
+                self.failed.store(true, .release);
+                return;
+            };
             defer self.completeOwnership();
             if (value.*[0] != 1) self.failed.store(true, .release);
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            self.failed.store(true, .release);
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -249,7 +268,8 @@ test "queue pressure flushes blocking receives before their later send" {
     const Operation = ex.Connection(@TypeOf(ex.io.recv(context, sockets[0], &buffers[0], 0)), *Receiver);
     var operations: [count]Operation = undefined;
     for (&operations, &buffers) |*operation, *buffer| {
-        ex.connectInto(operation, ex.io.recv(context, sockets[0], buffer, 0), &receiver);
+        var sender = ex.io.recv(context, sockets[0], buffer, 0);
+        ex.connectInto(operation, &sender, &receiver);
         operation.start();
     }
     const data: [count]u8 = @splat('x');
@@ -267,13 +287,13 @@ test "repeated in-flight cancellation safely reuses operation addresses" {
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), _: *const @Tuple(&.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const @Tuple(&.{})) void {
+            _ = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected timer error");
+            };
             defer self.completeOwnership();
             @panic("timer unexpectedly elapsed");
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected timer error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -285,8 +305,9 @@ test "repeated in-flight cancellation safely reuses operation addresses" {
     for (0..100) |_| {
         var source: ex.StopSource = .{};
         var receiver: Receiver = .{};
-        var operation: ex.Connection(@TypeOf(ex.io.sleepFor(context, 60 * std.time.ns_per_s).withStopToken(source.token())), @TypeOf(&receiver)) = undefined;
-        ex.connectInto(&operation, ex.io.sleepFor(context, 60 * std.time.ns_per_s).withStopToken(source.token()), &receiver);
+        var sender = ex.io.sleepFor(context, 60 * std.time.ns_per_s).withStopToken(source.token());
+        var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
+        ex.connectInto(&operation, &sender, &receiver);
         operation.start();
         _ = try context.getScheduler().scheduleNop().syncWait(.{ .allocator = std.testing.allocator });
         _ = source.requestStop();
@@ -298,7 +319,7 @@ test "repeated in-flight cancellation safely reuses operation addresses" {
 test "I/O completion may release its root connection" {
     const context = try ex.IoUring.init(t.allocator, .{});
     defer context.deinit();
-    const sender = ex.io.sleepFor(context, std.time.ns_per_ms);
+    var sender = ex.io.sleepFor(context, std.time.ns_per_ms);
     const Receiver = struct {
         const Operation = ex.Connection(@TypeOf(sender), *@This());
         operation: *Operation,
@@ -306,16 +327,16 @@ test "I/O completion may release its root connection" {
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), _: *const @Tuple(&.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const @Tuple(&.{})) void {
+            _ = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected I/O error");
+            };
             defer self.completeOwnership();
         }
         fn completeOwnership(self: *@This()) void {
             t.allocator.destroy(self.operation);
             self.done.set();
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected I/O error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -325,7 +346,7 @@ test "I/O completion may release its root connection" {
     const Operation = Receiver.Operation;
     const operation = try t.allocator.create(Operation);
     var receiver: Receiver = .{ .operation = operation };
-    ex.connectInto(operation, sender, &receiver);
+    ex.connectInto(operation, &sender, &receiver);
     operation.start();
     receiver.done.wait();
 }
@@ -339,15 +360,15 @@ test "a shared timer executes once and survives owner release during pending I/O
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), _: *const ex.Values(.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{})) void {
+            _ = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected I/O error");
+            };
             defer self.completeOwnership();
         }
         fn completeOwnership(self: *@This()) void {
             self.done.set();
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected I/O error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -355,8 +376,9 @@ test "a shared timer executes once and survives owner release during pending I/O
         }
     };
     var receiver: Receiver = .{};
-    var operation: ex.Connection(@TypeOf(ex.whenAll(.{ shared.sender(), shared.sender() })), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&operation, ex.whenAll(.{ shared.sender(), shared.sender() }), &receiver);
+    var sender = ex.whenAll(.{ shared.sender(), shared.sender() });
+    var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
+    ex.connectInto(&operation, &sender, &receiver);
     operation.start();
     shared.deinit();
     receiver.done.wait();
@@ -417,11 +439,10 @@ test "scoped io_uring chain forwards allocated slices and retains factory-owned 
     var observed: ?*Buffer = null;
     const bytes = try t.allocator.dupe(u8, "hello");
     defer t.allocator.free(bytes);
-    const task = ex.just(bytes).letValue(ex.upstream()
+    const task = ex.just(bytes)
         .letValue(Write, .{ context, file })
-        .letValue(ex.upstream()
         .letValue(Read, .{ .context = context, .file = file, .observed = &observed })
-        .then(Decode, .{&observed}), .{}), .{});
+        .then(Decode, .{&observed});
     try t.expectEqual(5, (try task.syncWait(.{ .allocator = std.testing.allocator })).?[0]);
     // observed is now expired; consumers must finish reading inside the scope.
 }
@@ -489,13 +510,13 @@ test "counting join uses io_uring scheduler supplied by receiver environment" {
         pub fn getEnv(self: *@This()) ex.Env {
             return .{ .start_scheduler = self.scheduler };
         }
-        pub fn setValue(self: *@This(), _: *const ex.Values(.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{})) void {
+            _ = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected scheduling error");
+            };
             defer self.completeOwnership();
             self.id = std.Thread.getCurrentId();
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected scheduling error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -506,8 +527,9 @@ test "counting join uses io_uring scheduler supplied by receiver environment" {
         }
     };
     var capture: Capture = .{ .scheduler = ex.StartScheduler.init(&scheduler) };
-    var join: ex.Connection(@TypeOf(scope.join()), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, scope.join(), &capture);
+    var join_sender = scope.join();
+    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+    ex.connectInto(&join, &join_sender, &capture);
     join.start();
     association.deinit();
     capture.done.wait();
@@ -534,12 +556,12 @@ test "shutdown drains typed and erased scheduler jobs accepted behind a busy rea
         pub fn getEnv(_: *@This()) ex.Env {
             return .{};
         }
-        pub fn setValue(self: *@This(), _: *const ex.Values(.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{})) void {
+            _ = result catch {
+                defer self.completeOwnership();
+                @panic("accepted task lost");
+            };
             defer self.completeOwnership();
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("accepted task lost");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -560,15 +582,18 @@ test "shutdown drains typed and erased scheduler jobs accepted behind a busy rea
     var entered: Event = .{};
     var release: Event = .{};
     var first: Capture = .{};
-    var blocker: ex.Connection(@TypeOf(ex.schedule(erased).then(Block, .{ &entered, &release })), @TypeOf(&first)) = undefined;
-    ex.connectInto(&blocker, ex.schedule(erased).then(Block, .{ &entered, &release }), &first);
+    var blocker_sender = ex.schedule(erased).then(Block, .{ &entered, &release });
+    var blocker: ex.Connection(@TypeOf(blocker_sender), @TypeOf(&first)) = undefined;
+    ex.connectInto(&blocker, &blocker_sender, &first);
     blocker.start();
     entered.wait();
     var captures: [2]Capture = @splat(.{});
     var typed_job: ex.Connection(ex.Schedule(ex.IoUring.Scheduler), *Capture) = undefined;
     var erased_job: ex.Connection(ex.Schedule(ex.StartScheduler), *Capture) = undefined;
-    ex.connectInto(&typed_job, scheduler.schedule(), &captures[0]);
-    ex.connectInto(&erased_job, ex.schedule(erased), &captures[1]);
+    var typed_job_sender = scheduler.schedule();
+    ex.connectInto(&typed_job, &typed_job_sender, &captures[0]);
+    var erased_job_sender = ex.schedule(erased);
+    ex.connectInto(&erased_job, &erased_job_sender, &captures[1]);
     typed_job.start();
     erased_job.start();
     context.shutdown();
@@ -616,6 +641,179 @@ test "whenAny timeout drains cancelled recv before downstream reuses the buffer"
     try t.expectEqualStrings("pong", &buffer);
 }
 
+const StopCapture = struct {
+    context: *ex.IoUring,
+    source: *ex.StopSource,
+    done: Event = .{},
+    stopped_on_reactor: bool = false,
+    succeeded: bool = false,
+
+    pub fn getEnv(self: *@This()) ex.Env {
+        return .{ .allocator = t.allocator, .stop_token = self.source.token() };
+    }
+    pub fn setValue(self: *@This(), result: anytype) void {
+        _ = result catch return self.done.set();
+        self.succeeded = true;
+        self.done.set();
+    }
+    pub fn setStopped(self: *@This()) void {
+        self.stopped_on_reactor = self.context.isReactorThread();
+        self.done.set();
+    }
+};
+
+fn hasCallbacks(source: *ex.StopSource) bool {
+    source.mutex.lock();
+    defer source.mutex.unlock();
+    return source.callbacks.first != null;
+}
+
+test "one stop edge reaches local watches and a second reactor sharing the token" {
+    const a = try ex.IoUring.init(t.allocator, .{});
+    defer a.deinit();
+    const b = try ex.IoUring.init(t.allocator, .{});
+    defer b.deinit();
+    var source: ex.StopSource = .{};
+    defer source.deinit();
+    var receivers = [_]StopCapture{ .{ .context = a, .source = &source }, .{ .context = b, .source = &source } };
+    const Timer = @TypeOf(ex.io.sleepFor(a, 0).startsOn(a.getScheduler()));
+    var ops: [2]ex.Connection(Timer, *StopCapture) = undefined;
+    for (&ops, &receivers, 0..) |*op, *receiver, i| {
+        const ctx = receiver.context;
+        var timer = ex.io.sleepFor(ctx, 5 * std.time.ns_per_s).startsOn(ctx.getScheduler());
+        ex.connectInto(op, &timer, receiver);
+        op.start();
+        // FIFO barrier after the timer was started on this reactor.
+        _ = try ctx.getScheduler().schedule().syncWait(.{});
+        try t.expectEqual(i == 1, hasCallbacks(&source));
+    }
+    try t.expect(source.requestStop());
+    for (&receivers) |*receiver| {
+        receiver.done.wait();
+        try t.expect(receiver.stopped_on_reactor);
+    }
+    try t.expect(!hasCallbacks(&source));
+}
+
+test "a queued stop check ignores an operation reused with another token" {
+    const ctx = try ex.IoUring.init(t.allocator, .{});
+    defer ctx.deinit();
+    var first: ex.StopSource = .{};
+    defer first.deinit();
+    var next: ex.StopSource = .{};
+    defer next.deinit();
+    const Timer = @TypeOf(ex.io.sleepFor(ctx, 0));
+    const State = struct {
+        task: ex.ScheduleTask = .{ .run = run },
+        timer: ex.Connection(Timer, *StopCapture) = undefined,
+        receiver: *StopCapture,
+        reuse: bool = false,
+        ready: Event = .{},
+        proceed: Event = .{},
+
+        fn run(task: *ex.ScheduleTask) void {
+            const self: *@This() = @fieldParentPtr("task", task);
+            if (self.reuse) {
+                // Reconnect before the reactor can process the old stop edge.
+                self.ready.set();
+                self.proceed.wait();
+            }
+            var sender = ex.io.sleepFor(self.receiver.context, std.time.ns_per_ms);
+            ex.connectInto(&self.timer, &sender, self.receiver);
+            self.timer.start();
+        }
+    };
+    var previous: StopCapture = .{ .context = ctx, .source = &first };
+    var successor: StopCapture = .{ .context = ctx, .source = &next };
+    var state: State = .{ .receiver = &previous };
+    try ctx.getScheduler().submit(&state.task);
+    previous.done.wait();
+    state.receiver = &successor;
+    state.reuse = true;
+    try ctx.getScheduler().submit(&state.task);
+    state.ready.wait();
+    _ = first.requestStop();
+    state.proceed.set();
+    successor.done.wait();
+    try t.expect(previous.succeeded and successor.succeeded);
+}
+
+test "a stop source outlives the reactor that observed it" {
+    var source: ex.StopSource = .{};
+    defer source.deinit();
+    {
+        const ctx = try ex.IoUring.init(t.allocator, .{});
+        defer ctx.deinit();
+        const timer = ex.io.sleepFor(ctx, std.time.ns_per_ms).startsOn(ctx.getScheduler());
+        try t.expect((try timer.syncWait(.{ .stop_token = source.token() })) != null);
+    }
+    try t.expect(source.requestStop());
+    try t.expect(!source.requestStop());
+}
+
+test "a stop racing the first local watch cannot be lost" {
+    const ctx = try ex.IoUring.init(t.allocator, .{});
+    defer ctx.deinit();
+    const Timer = @TypeOf(ex.io.sleepFor(ctx, 0));
+    const Race = struct {
+        task: ex.ScheduleTask = .{ .run = run },
+        op: ex.Connection(Timer, *StopCapture) = undefined,
+        ready: std.atomic.Value(bool) = .init(false),
+
+        fn run(task: *ex.ScheduleTask) void {
+            const self: *@This() = @fieldParentPtr("task", task);
+            self.ready.store(true, .release);
+            self.op.start();
+        }
+    };
+    for (0..128) |_| {
+        var source: ex.StopSource = .{};
+        defer source.deinit();
+        var receiver: StopCapture = .{ .context = ctx, .source = &source };
+        var race: Race = .{};
+        var timer = ex.io.sleepFor(ctx, 5 * std.time.ns_per_s);
+        ex.connectInto(&race.op, &timer, &receiver);
+        try ctx.getScheduler().submit(&race.task);
+        while (!race.ready.load(.acquire)) std.atomic.spinLoopHint();
+        try t.expect(source.requestStop());
+        receiver.done.wait();
+        try t.expect(receiver.stopped_on_reactor);
+    }
+}
+
+test "guarded plaintext receive observes parent stop and owner close without callbacks" {
+    const ctx = try ex.IoUring.init(t.allocator, .{});
+    defer ctx.deinit();
+    const format = ex.net.framing.byteStream(.{});
+    const Owner = @TypeOf(ex.net.preconnection(.{ .security = .plaintext }, format)).Connection(*ex.IoUring);
+    for ([_]bool{ false, true }) |close_owner| {
+        var sockets: [2]i32 = undefined;
+        try checked(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sockets));
+        defer _ = linux.close(sockets[1]);
+        var owner: Owner = .{};
+        try owner.adopt(ctx, sockets[0], format, t.allocator);
+        var source: ex.StopSource = .{};
+        defer source.deinit();
+        var receiver: StopCapture = .{ .context = ctx, .source = &source };
+        var buffer: [8]u8 = undefined;
+        var read = owner.view().receiveInto(&buffer, .{}).startsOn(ctx.getScheduler());
+        var op: ex.Connection(@TypeOf(read), *StopCapture) = undefined;
+        ex.connectInto(&op, &read, &receiver);
+        op.start();
+        _ = try ctx.getScheduler().schedule().syncWait(.{});
+        const used_callbacks = hasCallbacks(&source) or hasCallbacks(&owner.slot.control().stop);
+        if (!close_owner) {
+            try t.expect(source.requestStop());
+            receiver.done.wait();
+        }
+        _ = try owner.close().syncWait(.{});
+        receiver.done.wait();
+        try t.expect(receiver.stopped_on_reactor);
+        try t.expect(!used_callbacks);
+        try t.expectEqual(!close_owner, source.token().stopRequested());
+    }
+}
+
 test "event-triggered cancellation retries a full SQ and drains local submissions" {
     const context = try ex.IoUring.init(t.allocator, .{ .entries = 2 });
     defer context.deinit();
@@ -628,13 +826,13 @@ test "event-triggered cancellation retries a full SQ and drains local submission
         pub fn getEnv(_: *@This()) ex.Env {
             return .{};
         }
-        pub fn setValue(self: *@This(), _: *const ex.Values(.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{})) void {
+            _ = result catch {
+                defer self.completeOwnership();
+                @panic("timer failed");
+            };
             defer self.completeOwnership();
             @panic("timer elapsed");
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("timer failed");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -644,11 +842,12 @@ test "event-triggered cancellation retries a full SQ and drains local submission
         }
     };
     // Schedule arrives through the shared inbox, then starts the timer locally.
-    const sender = ex.io.sleepFor(context, 60 * std.time.ns_per_s).startsOn(context.getScheduler()).withStopToken(source.token());
+    const template = ex.io.sleepFor(context, 60 * std.time.ns_per_s).startsOn(context.getScheduler()).withStopToken(source.token());
     var capture: Capture = .{};
-    var operations: [count]ex.Connection(@TypeOf(sender), *Capture) = undefined;
+    var operations: [count]ex.Connection(@TypeOf(template), *Capture) = undefined;
     for (&operations) |*op| {
-        ex.connectInto(op, sender, &capture);
+        var sender = template;
+        ex.connectInto(op, &sender, &capture);
         op.start();
     }
     _ = try context.getScheduler().scheduleNop().syncWait(.{});
@@ -718,10 +917,7 @@ test "both ring modes perform I/O, cancel in flight, and drain non-cancellable w
             pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
                 return .{};
             }
-            pub fn setValue(self: *@This(), _: *const @Tuple(&.{usize})) void {
-                self.done.set();
-            }
-            pub fn setError(self: *@This(), _: anyerror) void {
+            pub fn setValue(self: *@This(), _: anyerror!*const @Tuple(&.{usize})) void {
                 self.done.set();
             }
             pub fn setStopped(self: *@This()) void {
@@ -730,9 +926,9 @@ test "both ring modes perform I/O, cancel in flight, and drain non-cancellable w
             }
         };
         var receiver: Receiver = .{};
-        const pending = ex.io.recv(context, sockets[0], &buffer, 0);
+        var pending = ex.io.recv(context, sockets[0], &buffer, 0);
         var operation: ex.Connection(@TypeOf(pending), *Receiver) = undefined;
-        ex.connectInto(&operation, pending, &receiver);
+        ex.connectInto(&operation, &pending, &receiver);
         operation.start();
         // Submitted in the same reactor batch as, and before, this nop.
         _ = try context.getScheduler().scheduleNop().syncWait(.{});
@@ -740,6 +936,24 @@ test "both ring modes perform I/O, cancel in flight, and drain non-cancellable w
         receiver.done.wait();
         try t.expect(receiver.stopped);
     }
+}
+
+test "whenAll writes indexed blocks beyond 4 GiB without reordering in memory" {
+    const context = try ex.IoUring.init(t.allocator, .{});
+    defer context.deinit();
+    const file = try fd(linux.memfd_create("zigexec-indexed", linux.MFD.CLOEXEC));
+    defer _ = linux.close(file);
+    const File = ex.fs.FileView(*ex.IoUring);
+    const view: File = .{ .context = context, .fd = file };
+    const base: u64 = 1 << 32;
+    _ = (try ex.whenAll(.{
+        view.writeAllAt("BB", base + 2),
+        view.writeAllAt("CC", base + 4),
+        view.writeAllAt("AA", base),
+    }).syncWait(.{})).?;
+    var actual: [6]u8 = undefined;
+    _ = (try view.readExactAt(&actual, base).syncWait(.{})).?;
+    try t.expectEqualStrings("AABBCC", &actual);
 }
 
 test "file exact transfers preserve position and stream exact receive reports premature EOF" {
@@ -779,11 +993,12 @@ test "concurrent cross-thread cancellation completes every active request withou
         pub fn getEnv(self: *@This()) ex.Env {
             return .{ .stop_token = self.stop.token() };
         }
-        pub fn setValue(_: *@This(), _: *const @Tuple(&.{})) void {
+        pub fn setValue(_: *@This(), result: anyerror!*const @Tuple(&.{})) void {
+            _ = result catch |err| {
+                std.debug.panic("unexpected timer error {s}", .{@errorName(err)});
+                return;
+            };
             @panic("timer should have been canceled");
-        }
-        pub fn setError(_: *@This(), err: anyerror) void {
-            std.debug.panic("unexpected timer error {s}", .{@errorName(err)});
         }
         pub fn setStopped(self: *@This()) void {
             self.stopped = true;
@@ -792,7 +1007,8 @@ test "concurrent cross-thread cancellation completes every active request withou
     };
     var items: [count]State = @splat(.{});
     for (&items) |*item| {
-        ex.connectInto(&item.op, ex.io.sleepFor(context, 10 * std.time.ns_per_s), item);
+        var sender = ex.io.sleepFor(context, 10 * std.time.ns_per_s);
+        ex.connectInto(&item.op, &sender, item);
         item.op.start();
     }
     const Canceler = struct {

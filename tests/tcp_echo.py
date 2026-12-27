@@ -53,6 +53,25 @@ def receive_exact(client, count):
 
 
 def main(binary, options=()):
+    # A TCP handshake can finish in the listen backlog before admission.
+    # Only two sessions may echo, and a slot returns after socket cleanup.
+    limited = [*options, "--max-connections", "2", "--sessions", "3"]
+    with server(binary, options=limited) as (process, address):
+        with socket.create_connection(address, timeout=5) as first, socket.create_connection(address, timeout=5) as second:
+            for client in (first, second):
+                client.sendall(b"admitted")
+                assert receive_exact(client, 8) == b"admitted"
+            with socket.create_connection(address, timeout=5) as third:
+                third.sendall(b"waiting")
+                assert not select.select([third], [], [], 0.1)[0]
+                first.shutdown(socket.SHUT_WR)
+                assert first.recv(1) == b""
+                assert receive_exact(third, 7) == b"waiting"
+                second.sendall(b"alive")
+                assert receive_exact(second, 5) == b"alive"
+                assert process.poll() is None
+        assert process.wait(timeout=10) == 0
+
     # EOF without any input must close cleanly and let --once release the reactor.
     with server(binary, once=True, options=options) as (process, address):
         with socket.create_connection(address, timeout=10) as client:

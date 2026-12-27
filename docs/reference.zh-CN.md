@@ -6,15 +6,19 @@
 
 ## 方法名和返回类型
 
-构造 sender、source 或 pipe 时使用小驼峰方法，在函数返回值或字段里用对应的大驼峰类型。表中 `through` 用到的[函数 `time` 和结构体类型 `Time`](combinators.zh-CN.md#函数与回调结构体)均定义在组合指南中。
+用小驼峰方法构造 sender，用对应的大驼峰类型声明返回值或字段。
 
 | 调用 | 返回类型 |
 |---|---|
+| `ex.sequence(.{ a, b })` | `ex.Sequence(.{ A, B })` |
+| `ex.variantSender(choice)` | `ex.VariantSender(Choice)` |
+| `ex.unlessStopRequested()` | `ex.UnlessStopRequested` |
 | `stream.send(bytes, .{})` | `Stream.Send` |
-| `ex.pipeline(source, pipe, sink)` / `ex.sender(source, pipe, sink)` | `ex.Pipeline(Source, Pipe, Sink)` |
-| `ex.pipe.take(5).chunk(3)` | `ex.pipe.Take.Chunk(3)` |
-| `ex.pipe.through(time, .{2})` | `ex.pipe.Through(time, .{u32})` |
-| `ex.pipe.through(Time, .{2})` | `ex.pipe.Through(Time, .{})` |
+| `work.letAsyncScope(run, .{})` | `Work.LetAsyncScope(run, .{})` |
+| `work.on(scheduler)` | `Work.On(Scheduler)` |
+| `work.onWith(scheduler, expression)` | `Work.OnWith(Scheduler, Expression)` |
+| `work.unstoppable()` | `Work.Unstoppable` |
+| `work.stoppedAsOptional()` | `Work.StoppedAsOptional` |
 | `listener.acceptPending()` | `Listener.AcceptPending` |
 | `pending.open()` | `Listener.Pending.Open` |
 | `listener.accept()` | `Listener.Accept` |
@@ -22,13 +26,19 @@
 | `ex.spawnFuture(work, token, env)` | `ex.SpawnFuture(Work, Token)` |
 | `file.readAt(buffer, offset)` | `File.ReadAt` |
 | `scheduler.schedule()` | `Scheduler.Schedule` |
+| `channel.producer()` | `Channel.Producer` |
+| `channel.consumer()` | `Channel.Consumer` |
 | `channel.sendOwned(&item)` | `Channel.SendOwned` |
 | `channel.receive()` | `Channel.Receive` |
+| `channel.asyncPush(item)` | `Channel.AsyncPush` |
+| `channel.asyncPop()` | `Channel.AsyncPop` |
+| `channel.tryPush(item)` | `Channel.TryPushError!void` |
+| `channel.tryPop()` | `Channel.TryPopError!T` |
 | `ex.io.readable(ctx, fd)` | `ex.io.Readable(Context)` |
 | `pc.initiate(ctx, options)` | `Preconnection.Initiate(Context)` |
 | `connection.send(message, context)` | `Connection.View.Send` |
-| `connection.messagesOwnedWithPool(options, &pool)` | `Connection.View.MessagesOwned` |
-| `connection.messages(options)` | `Connection.View.Messages` |
+| `connection.receive(.{})` | `Stream.Receive` |
+| `connection.receiveInto(&buffer, .{})` | `Stream.ReceiveInto` |
 | `work.withTimeout(ctx, ns)` | `Work.WithTimeout(Context)` |
 | `work.retire()` | `Work.Retire` |
 
@@ -39,37 +49,39 @@
 | 需求 | API | 指南与源码 |
 |---|---|---|
 | 构造完成值 | `just`、`justError`、`justStopped` | [Sender 组合](combinators.zh-CN.md) · [导出入口](../src/root.zig) |
-| 按完成通道继续执行 | `then`、`letValue`、`uponError`、`letError`、`uponStopped`、`letStopped` | [Sender 组合](combinators.zh-CN.md) · [链式接口](../src/execution/sender.zig) |
-| 汇合并发工作 | `whenAll`、`whenAny`、`finishWith`、`retire` | [调度与并发](combinators.zh-CN.md) · [导出入口](../src/root.zig) |
-| 逐个处理索引 | `bulk` | 在上游完成线程依次运行各索引。[实现](../src/algorithms/bulk.zig) |
+| 按完成通道继续执行 | `then`、`letValue`、`uponError`、`letError`、`uponStopped`、`letStopped`、`stoppedAsError`、`stoppedAsOptional` | [Sender 组合](combinators.zh-CN.md) · [链式接口](../src/execution/sender.zig) |
+| 顺序执行或选择分支 | `sequence`、`variantSender`、`unlessStopRequested` | [组合指南](combinators.zh-CN.md) · [测试](../tests/sequence.zig) |
+| 汇合并发工作 | `whenAll`、`whenAny`、`intoVariant`、`whenAllWithVariant`、`finishWith`、`retire` | [调度与并发](combinators.zh-CN.md) · [导出入口](../src/root.zig) |
+| 批量计算 | `bulk`、`bulkChunked`、`bulkUnchunked`、`parallel`、`sequenced` | [执行策略](scopes.zh-CN.md) |
 | 重复执行 | `repeat`、`repeatUntil`、`getRepeatInlineRounds`、`setRepeatInlineRounds` | [调度与并发](combinators.zh-CN.md) · [Repeat 实现](../src/algorithms/repeat.zig) |
-| 调度任务 | `schedule`、`startsOn`、`continuesOn`、`ThreadPool`、`RunLoop`、`InlineScheduler`、`TrampolineScheduler` | [调度与并发](combinators.zh-CN.md) · [调度器](../src/schedulers/) |
-| 等待或手动连接 | `syncWait`、`connectInto`、`Connection`、`cleanupOperation`、`cleanupSequence`、`discardSender` | [稳定存储](lifetimes.zh-CN.md) · [连接协议](../src/execution/connect.zig) |
-| 查询环境或取消 | `readEnv`、`readAllocator`、`Env`、`UnstoppableEnv`、`StopSource`、`StopCallback`、`withStopToken` | [环境与取消](lifetimes.zh-CN.md) · [环境类型](../src/execution/environment.zig) |
-| 共享结果或管理任务 | `split`、`splitWithScheduler`、`CountingScope`、`SimpleCountingScope`、`spawn`、`spawnFuture`、`associate` | [执行与所有权](lifetimes.zh-CN.md) · [计数作用域](../src/scopes/) |
+| 查询完成时机、执行亲和性和子任务拓扑 | `CompletionBehaviour`、`meta.getCompletionBehaviour(S, E)` | [可选的完成行为查询](lifetimes.zh-CN.md#可选的完成行为查询) · [实现](../src/detail/completion_behaviour.zig) |
+| 调度任务 | `schedule`、`startsOn`、`continuesOn`、`ThreadPool`、`RunLoop`、`InlineScheduler`、`TrampolineScheduler`、`scheduleFrom`、`on`、`onWith`、`getCompletionScheduler`、`affine` | [调度与并发](combinators.zh-CN.md) · [调度器](../src/schedulers/) |
+| 等待或手动连接 | `syncWait`、`syncWaitWithVariant`、`connectInto`、`Connection`、`cleanupOperation`、`cleanupSequence`、`discardSender` | [稳定存储](lifetimes.zh-CN.md) · [连接协议](../src/execution/connect.zig) |
+| 查询环境或取消 | `readEnv`、`readAllocator`、`Env`、`UnstoppableEnv`、`StopSource`、`StopCallback`、`withStopToken`、`writeEnv`、`unstoppable` | [环境与取消](lifetimes.zh-CN.md) · [环境类型](../src/execution/environment.zig) |
+| 共享结果或管理任务 | `split`、`splitWithScheduler`、`CountingScope`、`SimpleCountingScope`、`spawn`、`spawnFuture`、`associate`、`letAsyncScope`、`AsyncScopeToken` | [执行与所有权](lifetimes.zh-CN.md) · [计数作用域](../src/scopes/) |
 
 `ex.Values(.{T, U})` 从字段类型构造元组类型。 `meta.ValuesOf(S)` 返回完整成功元组类型，`meta.ValueOf(S)` 用于查询只有一个成功值时的字段类型。 `meta.OperationOf(S, R)` 查询 sender 对指定 receiver 的具体 operation 类型。 `meta.WaitResult(S)` 返回该 sender 的 `syncWait` 返回类型。[类型查询](../src/meta.zig)
+
+在泛型 `setValue` 中，用 `ex.meta.canError(@TypeOf(result))` 在编译期判断本次交付能否失败。传入结果类型。`error{}!T` 和普通值返回 `false`，非空错误集、`anyerror` 和相应的错误联合返回 `true`。`ex.meta.ErrorSet(T)` 提取最外层错误集。成功元组内部的错误联合仍然是普通数据。
 
 ## I/O 与协调
 
 | 命名空间 | 入口 | 指南与源码 |
 |---|---|---|
 | `ex.io` | 裸 fd 操作、`For`、`copy`、`readable`、`writable`、`Worker` | [文件与管道](files.zh-CN.md) · [I/O 导出](../src/io/root.zig) |
-| `ex.net` | `Endpoint`、`Address`、`preconnection`、`framing`、`BufferPool`, `BufferLease`, `Received`、`MessageContext` | [网络](networking.zh-CN.md) · [网络导出](../src/net/root.zig) |
+| `ex.net` | `Endpoint`、`Address`、`preconnection`、`framing`、`BufferPool`、`BufferLease`、`Received`、`MessageContext` | [网络](networking.zh-CN.md) · [网络导出](../src/net/root.zig) |
 | `ex.fs` | `File`、`Dir`、`open`、`openDir`、`openFile` | [文件 I/O](files.zh-CN.md) · [文件系统导出](../src/fs/root.zig) |
 | `ex.io.pipe` | `open`、`openInto`、`readable`、`writable`、`copy` | [管道](files.zh-CN.md) · [管道导出](../src/io/pipe.zig) |
-| `ex.pipeline`、`ex.sender`、`ex.Port`、`ex.source`、`ex.sink` | `Pipeline`、`pull`、`push`、`fromSlice`、`fromPull`、`discard`、`count` | [流水线](pipelines.zh-CN.md) |
-| `ex.pipe` | `identity`、`through`、`map`、`filter`、`take`、`chunk` | [流水线阶段](pipelines.zh-CN.md#跟踪这六个输入) · [源码](../src/pipeline/pipe.zig) |
-| `ex.time` | `Instant`、`sleepFor`、`sleepUntil`、`withTimeout`、`withDeadline`、`ticks` | [定时器](coordination.zh-CN.md) · [定时器导出](../src/time/root.zig) |
+| `ex.time` | `Instant`、`sleepFor`、`sleepUntil`、`withTimeout`、`withDeadline`、`timer` | [定时器](coordination.zh-CN.md) · [定时器导出](../src/time/root.zig) |
 | `ex.sync` | `Channel(T)`、`ChannelView(T)`、`channel`、`Semaphore` | [队列和许可](coordination.zh-CN.md) · [同步原语导出](../src/sync/root.zig) |
-| `ex.IoUring` | `init`、`getScheduler`、`shutdown`、`deinit`、`ProvidedBufferPool`、`RecvSource` | [后端](io_uring.zh-CN.md) · [Context 实现](../src/backends/io_uring/context.zig) |
+| `ex.IoUring` | `init`、`getScheduler`、`shutdown`、`deinit`、`ProvidedBufferPool`、`RecvLoop` | [后端](io_uring.zh-CN.md) · [Context 实现](../src/backends/io_uring/context.zig) |
 
 ## 完成值与常见错误
 
 | 结果 | 含义 |
 |---|---|
 | `syncWait` 返回 `null` | Sender 以 stopped 完成。 |
-| 通道接收成功值为 `.{null}` | 已关闭的通道已经排空。 |
+| `channel.receive()` 成功值为 `.{null}` | 已关闭的通道已经排空。 |
 | 文件或流读取返回零字节 | 用非空缓冲区读取时表示 EOF。报文 API 也允许零长度报文。 |
 | `UnexpectedEof` | 精确读取在填满非空目标前到达 EOF。 |
 | `WriteZero` | 完整写入尚未结束，但本次写入无进展。 |

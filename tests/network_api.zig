@@ -26,23 +26,23 @@ test "preconnection stream chains listen, initiate, and accept as pure S/R sende
     };
     const ServerFlow = struct {
         buffer: *[16]u8,
-        pub fn call(self: @This(), server: ConnView) ConnView.Receive.LetValue(CheckFirst, .{}) {
-            return server.receive(self.buffer, .{}).letValue(CheckFirst, .{ server, self.buffer });
+        pub fn call(self: @This(), server: ConnView) ConnView.ReceiveInto.LetValue(CheckFirst, .{}) {
+            return server.receiveInto(self.buffer, .{}).letValue(CheckFirst, .{ server, self.buffer });
         }
         const CheckFirst = struct {
             server: ConnView,
             buffer: *[16]u8,
-            pub fn call(self: @This(), event: ConnView.Received) !ConnView.Receive.LetValue(CheckSecond, .{}) {
+            pub fn call(self: @This(), event: ConnView.Received) !ConnView.ReceiveInto.LetValue(CheckSecond, .{}) {
                 try t.expectEqualStrings("Hello", event.message.payload);
-                return self.server.receive(self.buffer, .{}).letValue(CheckSecond, .{ self.server, self.buffer });
+                return self.server.receiveInto(self.buffer, .{}).letValue(CheckSecond, .{ self.server, self.buffer });
             }
         };
         const CheckSecond = struct {
             server: ConnView,
             buffer: *[16]u8,
-            pub fn call(self: @This(), event: ConnView.Received) !ConnView.Receive.Then(CheckEof, .{}) {
+            pub fn call(self: @This(), event: ConnView.Received) !ConnView.ReceiveInto.Then(CheckEof, .{}) {
                 try t.expectEqualStrings("", event.message.payload);
-                return self.server.receive(self.buffer, .{}).then(CheckEof, .{});
+                return self.server.receiveInto(self.buffer, .{}).then(CheckEof, .{});
             }
         };
         const CheckEof = struct {
@@ -85,10 +85,45 @@ test "preconnection stream chains listen, initiate, and accept as pure S/R sende
     try done(client.view().send("Hello", .{}));
     try done(client.view().shutdownWrite());
     var empty: [0]u8 = .{};
-    try t.expectError(error.MessageBufferTooSmall, server.view().receive(&empty, .{}).syncWait(.{}));
-    const msg = (try server.view().receive(&buffer, .{}).syncWait(.{})).?[0];
+    try t.expectError(error.MessageBufferTooSmall, server.view().receiveInto(&empty, .{}).syncWait(.{}));
+    const msg = (try server.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0];
     try t.expectEqualStrings("Hello", msg.message.payload);
-    try t.expectEqual(ConnView.Received.eof, (try server.view().receive(&buffer, .{}).syncWait(.{})).?[0]);
+    try t.expectEqual(ConnView.Received.eof, (try server.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0]);
+}
+
+test "receive reuses storage from the accept environment without a per-read allocator" {
+    const ctx = try ex.IoUring.init(t.allocator, .{});
+    defer ctx.deinit();
+    const format = net.framing.byteStream(.{});
+    const pc = net.preconnection(.{ .local = Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .security = .plaintext }, format);
+    const Owner = @TypeOf(pc).Connection(*ex.IoUring);
+    var listener: @TypeOf(pc).Listener(*ex.IoUring) = .{};
+    try done(pc.listenInto(ctx, &listener, .{}));
+    defer done(listener.close()) catch unreachable;
+    var client: Owner = .{};
+    const dial = net.preconnection(.{ .remote = .{ .address = try listener.localEndpoint() }, .security = .plaintext }, format);
+    try done(dial.initiateInto(ctx, &client, .{}));
+    defer done(client.close()) catch unreachable;
+
+    var storage = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    {
+        var server: Owner = .{};
+        try t.expect((try listener.view().acceptInto(&server).syncWait(.{ .allocator = storage.allocator() })) != null);
+        defer done(server.close()) catch unreachable;
+        const Check = struct {
+            expected: u8,
+            pub fn call(self: @This(), item: Owner.View.Borrowed) !void {
+                try t.expectEqualSlices(u8, &.{self.expected}, item.fragment.payload);
+            }
+        };
+        for ("ab") |byte| {
+            try done(client.view().send(&.{byte}, .{}));
+            const read = server.view().receive(.{}).then(Check, .{byte});
+            try t.expect((try read.syncWait(.{})) != null);
+        }
+        try t.expectEqual(1, storage.allocations);
+    }
+    try t.expectEqual(1, storage.deallocations);
 }
 
 test "unconnected datagrams distinguish truncation from an empty message" {
@@ -104,21 +139,51 @@ test "unconnected datagrams distinguish truncation from an empty message" {
     try done(a.view().send("long", .{ .peer = try b.localEndpoint() }));
     try done(a.view().send("", .{ .peer = try b.localEndpoint() }));
     var buffer: [2]u8 = undefined;
-    const first = (try b.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    const first = (try b.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0].message;
     try t.expect(first.context.truncated);
     try t.expectEqualStrings("lo", first.payload);
     const peer = first.context.peer.?;
-    const second = (try b.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    const second = (try b.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0].message;
     try t.expect(!second.context.truncated);
     try t.expectEqualStrings("", second.payload);
     try done(b.view().send("ok", .{ .peer = peer }));
-    const reply = (try a.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    const reply = (try a.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0].message;
     try t.expectEqualStrings("ok", reply.payload);
 
     try done(a.view().send("", .{ .peer = try b.localEndpoint() }));
-    try done(ex.sender(b.view().messages(.{}), ex.pipe.take(1), b.view().messageSink()));
-    const echoed = (try a.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+    const datagram = (try b.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0].message;
+    try done(b.view().send(datagram.payload, datagram.context));
+    const echoed = (try a.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0].message;
     try t.expectEqualStrings("", echoed.payload);
+}
+
+test "receive consumes one datagram per start, including an empty datagram" {
+    const linux = std.os.linux;
+    const context = try ex.IoUring.init(t.allocator, .{});
+    defer context.deinit();
+    var fds: [2]i32 = undefined;
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    defer _ = linux.close(fds[1]);
+    const format = net.framing.datagram(.{ .max_message_bytes = 8 });
+    const Owner = @TypeOf(net.preconnection(.{ .transport = .datagram }, format)).Connection(*ex.IoUring);
+    var owner: Owner = .{};
+    try owner.adopt(context, fds[0], format, t.allocator);
+    defer done(owner.close()) catch unreachable;
+    for ([_][]const u8{ "", "next", "end" }) |packet|
+        try t.expectEqual(packet.len, linux.write(fds[1], packet.ptr, packet.len));
+
+    const Check = struct {
+        expected: []const u8,
+        pub fn call(self: @This(), item: Owner.View.Borrowed) !void {
+            try t.expectEqualStrings(self.expected, item.message.payload);
+        }
+    };
+    const view = owner.view();
+    try done(view.receive(.{}).then(Check, .{""}));
+    try done(view.receive(.{}).then(Check, .{"next"}));
+    var buf: [8]u8 = undefined;
+    const packet = (try view.receiveInto(&buf, .{}).syncWait(.{})).?[0].message;
+    try t.expectEqualStrings("end", packet.payload);
 }
 
 test "partial frames retain the message id across receive calls" {
@@ -138,18 +203,18 @@ test "partial frames retain the message id across receive calls" {
     try done(a.view().send("ab", .{ .message_id = 4, .total_bytes = 4, .end_of_message = false }));
     try t.expectError(error.ResourceBusy, done(a.view().send("z", .{})));
     var bytes: [4]u8 = undefined;
-    const frag1 = (try b.view().receive(&bytes, .{ .partial = true }).syncWait(.{})).?[0].fragment;
+    const frag1 = (try b.view().receiveInto(&bytes, .{ .partial = true }).syncWait(.{})).?[0].fragment;
     try t.expectEqualStrings("ab", frag1.payload);
     try t.expect(!frag1.context.end_of_message);
     const id = frag1.context.message_id.?;
     try done(a.view().send("cd", .{ .message_id = 4 }));
-    const frag2 = (try b.view().receive(&bytes, .{}).syncWait(.{})).?[0].fragment;
+    const frag2 = (try b.view().receiveInto(&bytes, .{}).syncWait(.{})).?[0].fragment;
     try t.expectEqualStrings("cd", frag2.payload);
     try t.expectEqual(id, frag2.context.message_id.?);
     try t.expect(frag2.context.end_of_message);
     try t.expectError(error.MessageTooBig, done(a.view().send("12345", .{})));
     try done(a.view().send("next", .{}));
-    const next_msg = (try b.view().receive(&bytes, .{}).syncWait(.{})).?[0].message;
+    const next_msg = (try b.view().receiveInto(&bytes, .{}).syncWait(.{})).?[0].message;
     try t.expectEqualStrings("next", next_msg.payload);
 }
 
@@ -161,15 +226,10 @@ test "early completion preserves the suffix across all receive modes" {
     const Owner = @TypeOf(net.preconnection(.{}, framer)).Connection(*ex.IoUring);
     const Pool = ex.IoUring.ProvidedBufferPool;
     const TakeOne = struct {
-        pub fn call(_: @This(), frame: Owner.Frame) ex.Just(.{}).Then(Check, .{}) {
-            return ex.just(.{}).then(Check, .{frame});
+        pub fn call(_: @This(), item: Owner.View.Borrowed) !bool {
+            try t.expectEqualStrings("ab", item.message.payload);
+            return true;
         }
-        const Check = struct {
-            frame: Owner.Frame,
-            pub fn call(self: @This()) !void {
-                try t.expectEqualStrings("ab", self.frame.payload);
-            }
-        };
     };
     for ([_]?bool{ null, false, true }) |multi| {
         var fds: [2]i32 = undefined;
@@ -184,14 +244,58 @@ test "early completion preserves the suffix across all receive modes" {
         const wire = "\x02ab\x00\x03xyz";
         try t.expectEqual(wire.len, linux.write(fds[1], wire, wire.len));
         _ = linux.shutdown(fds[1], linux.SHUT.WR);
-        try done(ex.sender(owner.view().messages(.{}), ex.pipe.take(1), ex.sink.push(TakeOne, .{})));
+        try done(owner.view().receive(.{}).then(TakeOne, .{}).repeatUntil());
         var bytes: [8]u8 = undefined;
-        const empty_msg = (try owner.view().receive(&bytes, .{}).syncWait(.{})).?[0].message;
+        const empty_msg = (try owner.view().receiveInto(&bytes, .{}).syncWait(.{})).?[0].message;
         try t.expectEqualStrings("", empty_msg.payload);
-        const tail_msg = (try owner.view().receive(&bytes, .{}).syncWait(.{})).?[0].message;
+        const tail_msg = (try owner.view().receiveInto(&bytes, .{}).syncWait(.{})).?[0].message;
         try t.expectEqualStrings("xyz", tail_msg.payload);
-        try t.expectEqual(Owner.Received.eof, (try owner.view().receive(&bytes, .{}).syncWait(.{})).?[0]);
+        try t.expectEqual(Owner.Received.eof, (try owner.view().receiveInto(&bytes, .{}).syncWait(.{})).?[0]);
     }
+}
+
+test "a downstream failure or stop cannot replay an already received frame" {
+    const linux = std.os.linux;
+    const context = try ex.IoUring.init(t.allocator, .{});
+    defer context.deinit();
+    var pool = try ex.IoUring.ProvidedBufferPool.init(t.allocator, context, 11, 1, false);
+    defer pool.deinit();
+
+    var fds: [2]i32 = undefined;
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    defer _ = linux.close(fds[1]);
+    const framer = net.framing.lengthPrefixed(.{ .prefix = .u8_be, .max_message_bytes = 64 });
+    const Owner = @TypeOf(net.preconnection(.{}, framer)).Connection(*ex.IoUring);
+    var owner: Owner = .{};
+    try owner.adopt(context, fds[0], framer, t.allocator);
+    defer done(owner.close()) catch unreachable;
+    owner.setReceivePool(&pool);
+    const view = owner.view();
+
+    const Reject = struct {
+        pub fn call(_: @This(), item: Owner.View.Borrowed) !ex.Just(.{}) {
+            try t.expectEqualStrings("ab", item.message.payload);
+            return error.Rejected;
+        }
+    };
+    const wire = "\x02ab\x03xyz\x04tail";
+    try t.expectEqual(wire.len, linux.write(fds[1], wire, wire.len));
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(fds[1], linux.SHUT.WR)));
+    try t.expectError(error.Rejected, done(view.receive(.{}).letValue(Reject, .{})));
+    try t.expectEqual(0, pool.borrowed_slots);
+    const Stop = struct {
+        pub fn call(_: @This(), item: Owner.View.Borrowed) !ex.JustStopped(.{}) {
+            try t.expectEqualStrings("xyz", item.message.payload);
+            return ex.justStopped(ex.Values(.{}));
+        }
+    };
+    try t.expect((try view.receive(.{}).letValue(Stop, .{}).syncWait(.{})) == null);
+    try t.expectEqual(0, pool.borrowed_slots);
+
+    var bytes: [8]u8 = undefined;
+    const result = (try view.receiveInto(&bytes, .{}).syncWait(.{})).?[0];
+    try t.expectEqualStrings("tail", result.message.payload);
+    try t.expectEqual(Owner.Received.eof, (try view.receiveInto(&bytes, .{}).syncWait(.{})).?[0]);
 }
 
 test "byte-stream reader and writer share connection state with io.copy" {
@@ -211,7 +315,7 @@ test "byte-stream reader and writer share connection state with io.copy" {
     const view = connection.view();
     var scratch: [2]u8 = undefined;
     try t.expectEqual(4, (try ex.io.copy(view.reader(), view.writer(), &scratch, .{ .max_bytes = 4 }).syncWait(.{})).?[0]);
-    const tail = (try view.receive(&scratch, .{}).syncWait(.{})).?[0].fragment;
+    const tail = (try view.receiveInto(&scratch, .{}).syncWait(.{})).?[0].fragment;
     try t.expectEqualStrings("ef", tail.payload);
     var echoed: [4]u8 = undefined;
     _ = try ex.io.recvExact(context, fds[1], &echoed).syncWait(.{});
@@ -241,12 +345,12 @@ test "Unix datagrams preserve abstract names and reply to independent peers" {
         try done(sender.view().send("hi", .{ .peer = try sink.localEndpoint() }));
     }
     for (0..2) |_| {
-        const msg = (try sink.receive(&buffer, .{}).syncWait(.{})).?[0].message;
+        const msg = (try sink.receiveInto(&buffer, .{}).syncWait(.{})).?[0].message;
         try t.expectEqualStrings("hi", msg.payload);
         try done(sink.send("ok", .{ .peer = msg.context.peer.? }));
     }
     for (sockets[1..]) |*sender| {
-        const msg = (try sender.view().receive(&buffer, .{}).syncWait(.{})).?[0].message;
+        const msg = (try sender.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0].message;
         try t.expectEqualStrings("ok", msg.payload);
     }
 }
@@ -289,27 +393,54 @@ test "complete selected frames need no connection allocations" {
     const wire = "\x02ab\x00\x02cd";
     try t.expectEqual(wire.len, linux.write(fds[1], wire, wire.len));
     _ = linux.shutdown(fds[1], linux.SHUT.WR);
-    const Count = struct {
-        count: *usize,
-        frame: Owner.Frame,
-        pub fn call(self: @This()) !void {
+    const Record = struct {
+        count: usize = 0,
+        result: *usize,
+        pub fn call(self: *@This(), item: Owner.View.Borrowed) !bool {
+            if (item == .eof) return true;
             const expected = [_][]const u8{ "ab", "", "cd" };
-            try t.expectEqualStrings(expected[self.count.*], self.frame.payload);
-            self.count.* += 1;
+            try t.expectEqualStrings(expected[self.count], item.message.payload);
+            self.count += 1;
+            self.result.* = self.count;
+            return false;
         }
     };
     var count: usize = 0;
-    const Record = struct {
-        count: *usize,
-        pub fn call(self: @This(), frame: Owner.Frame) ex.Just(.{}).Then(Count, .{}) {
-            return ex.just(.{}).then(Count, .{ self.count, frame });
-        }
-    };
-    try done(ex.sender(connection.view().messages(.{}), ex.pipe.identity(), ex.sink.push(Record, .{&count})));
+    try done(connection.view().receive(.{}).then(Record, .{ .result = &count }).repeatUntil());
     try t.expectEqual(3, count);
     try t.expectEqual(0, allocations.allocations);
     try t.expectEqual(0, pool.borrowed_slots);
     try t.expectEqual(1, pool.peak_borrowed_slots);
+}
+
+test "receive reports a suffix preservation failure to the next reader" {
+    const linux = std.os.linux;
+    const context = try ex.IoUring.init(t.allocator, .{});
+    defer context.deinit();
+    var pool = try ex.IoUring.ProvidedBufferPool.init(t.allocator, context, 13, 1, false);
+    defer pool.deinit();
+    var fds: [2]i32 = undefined;
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    defer _ = linux.close(fds[1]);
+    const format = net.framing.lengthPrefixed(.{ .prefix = .u8_be, .max_message_bytes = 16 });
+    const Owner = @TypeOf(net.preconnection(.{}, format)).Connection(*ex.IoUring);
+    var owner: Owner = .{};
+    var allocations = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    try owner.adopt(context, fds[0], format, allocations.allocator());
+    defer done(owner.close()) catch unreachable;
+    owner.setReceivePool(&pool);
+    const Inspect = struct {
+        pub fn call(_: @This(), item: Owner.View.Borrowed) !void {
+            try t.expectEqualStrings("ab", item.message.payload);
+        }
+    };
+    const wire = "\x02ab\x02cd";
+    try t.expectEqual(wire.len, linux.write(fds[1], wire, wire.len));
+    _ = linux.shutdown(fds[1], linux.SHUT.WR);
+    try done(owner.view().receive(.{}).then(Inspect, .{}));
+    try t.expectEqual(0, pool.borrowed_slots);
+    var buf: [8]u8 = undefined;
+    try t.expectError(error.OutOfMemory, owner.view().receiveInto(&buf, .{}).syncWait(.{}));
 }
 
 test "a custom framer can encode a typed message and return metadata" {
@@ -352,7 +483,7 @@ test "a custom framer can encode a typed message and return metadata" {
     defer done(server.close()) catch unreachable;
     try done(client.view().send(.{ .tag = 7, .payload = "ok".* }, .{}));
     var storage: [2]u8 = undefined;
-    const received = (try server.view().receive(&storage, .{}).syncWait(.{})).?[0].message;
+    const received = (try server.view().receiveInto(&storage, .{}).syncWait(.{})).?[0].message;
     try t.expectEqual(7, received.metadata);
     try t.expectEqualStrings("ok", received.payload);
 }
@@ -389,8 +520,8 @@ test "whenAny races resource-owning initiates and missing allocator fails explic
     };
     const RecvPing = struct {
         buf: *[8]u8,
-        pub fn call(self: @This(), conn: ConnView) ConnView.Receive.Then(Check, .{}) {
-            return conn.receive(self.buf, .{}).then(Check, .{});
+        pub fn call(self: @This(), conn: ConnView) ConnView.ReceiveInto.Then(Check, .{}) {
+            return conn.receiveInto(self.buf, .{}).then(Check, .{});
         }
         const Check = struct {
             pub fn call(_: @This(), ev: ConnView.Received) !void {
@@ -450,7 +581,7 @@ test "acceptPending ticket transfers once, cleans up untaken fds, and pending.op
         };
         try done(listener.view().acceptPending().then(Ignore, .{}));
         var buf: [8]u8 = undefined;
-        try t.expectEqual(ConnView.Received.eof, (try client.view().receive(&buf, .{}).syncWait(.{})).?[0]);
+        try t.expectEqual(ConnView.Received.eof, (try client.view().receiveInto(&buf, .{}).syncWait(.{})).?[0]);
     }
 
     // 2. ticket.take() succeeds once, second take returns ResourceAlreadyTaken;
@@ -482,8 +613,8 @@ test "acceptPending ticket transfers once, cleans up untaken fds, and pending.op
 
         const ReadOne = struct {
             buf: *[16]u8,
-            pub fn call(self: @This(), conn: ConnView) ConnView.Receive.Then(Check, .{}) {
-                return conn.receive(self.buf, .{}).then(Check, .{});
+            pub fn call(self: @This(), conn: ConnView) ConnView.ReceiveInto.Then(Check, .{}) {
+                return conn.receiveInto(self.buf, .{}).then(Check, .{});
             }
             const Check = struct {
                 pub fn call(_: @This(), ev: ConnView.Received) !void {
@@ -516,4 +647,66 @@ test "acceptPending ticket transfers once, cleans up untaken fds, and pending.op
         pending.deinit();
         try t.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(raw_fd, linux.F.GETFD, 0)));
     }
+}
+
+test "framed server spawns independent queries and serializes replies on the same connection" {
+    const linux = std.os.linux;
+    const context = try ex.IoUring.init(t.allocator, .{});
+    defer context.deinit();
+    const pool = try ex.ThreadPool.init(t.allocator, 2);
+    defer pool.deinit();
+    var fds: [2]i32 = undefined;
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    const format = net.framing.lengthPrefixed(.{ .prefix = .u8_be, .max_message_bytes = 16 });
+    const Owner = @TypeOf(net.preconnection(.{}, format)).Connection(*ex.IoUring);
+    var client: Owner = .{};
+    var server: Owner = .{};
+    try client.adopt(context, fds[0], format, t.allocator);
+    defer done(client.close()) catch unreachable;
+    try server.adopt(context, fds[1], format, t.allocator);
+    defer done(server.close()) catch unreachable;
+    for ([_][]const u8{ "0", "1", "2" }) |id| try done(client.view().send(id, .{}));
+    try done(client.view().shutdownWrite());
+
+    const Handler = struct {
+        scope: *ex.CountingScope,
+        workers: *ex.ThreadPool,
+        ids: *[3]u8,
+        count: usize = 0,
+        fn failed(err: anyerror) void {
+            std.debug.panic("query failed {s}", .{@errorName(err)});
+        }
+        fn query(output: *u8, id: u8) void {
+            output.* = "abc"[id];
+        }
+        pub fn call(self: *@This(), item: Owner.View.Borrowed) !bool {
+            if (item == .eof) return true;
+            const id = try std.fmt.parseInt(u8, item.message.payload, 10);
+            const job = ex.just(.{}).then(query, .{ &self.ids[self.count], id }).startsOn(self.workers.getScheduler()).uponError(failed, .{});
+            try ex.spawn(job, self.scope.getToken(), .{ .allocator = t.allocator });
+            self.count += 1;
+            return false;
+        }
+    };
+    var ids: [3]u8 = undefined;
+    const conn = server.view();
+    var scope: ex.CountingScope = .{};
+    defer scope.deinit();
+    const result = conn.receive(.{}).then(Handler, .{ .scope = &scope, .workers = pool, .ids = &ids }).repeatUntil().syncWait(.{});
+    scope.close();
+    try done(scope.join());
+    _ = try result;
+    for (&ids) |*id| try done(conn.send(@as(*[1]u8, @ptrCast(id)), .{}));
+    try done(conn.shutdownWrite());
+
+    var bytes: [16]u8 = undefined;
+    var seen: [3]bool = @splat(false);
+    for (0..3) |_| {
+        const reply = (try client.view().receiveInto(&bytes, .{}).syncWait(.{})).?[0].message;
+        try t.expectEqual(1, reply.payload.len);
+        const i = reply.payload[0] - 'a';
+        try t.expect(i < seen.len and !seen[i]);
+        seen[i] = true;
+    }
+    try t.expectEqual(Owner.Received.eof, (try client.view().receiveInto(&bytes, .{}).syncWait(.{})).?[0]);
 }

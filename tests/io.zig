@@ -48,6 +48,64 @@ test "I/O pre-cancel unregisters callback before inline completion" {
     source.deinit();
 }
 
+test "repeat rearms the request and accepts inline completion from cancellation" {
+    const CancelOnThird = struct {
+        source: *ex.StopSource,
+        calls: usize = 0,
+        cancels: usize = 0,
+        pub const Request = Backend.Request;
+
+        pub fn submit(self: *@This(), req: *Request) void {
+            if (req.canceled or req.description.sleep != 42)
+                return req.complete(req.context, .{ .err = error.StaleRequest });
+            self.calls += 1;
+            if (self.calls == 3) {
+                _ = self.source.requestStop();
+                return;
+            }
+            req.canceled = true; // Simulate backend-private state left by completion.
+            req.complete(req.context, .{ .value = 0 });
+        }
+        pub fn cancel(self: *@This(), req: *Request) void {
+            self.cancels += 1;
+            req.complete(req.context, .stopped);
+        }
+        fn again() bool {
+            return false;
+        }
+    };
+    var source: ex.StopSource = .{};
+    defer source.deinit();
+    var backend = CancelOnThird{ .source = &source };
+    const task = ex.io.sleepFor(&backend, 42).then(CancelOnThird.again, .{}).repeatUntil();
+    try t.expectEqual(null, try task.syncWait(.{ .stop_token = source.token() }));
+    try t.expectEqual(3, backend.calls);
+    try t.expectEqual(1, backend.cancels);
+}
+
+test "repeat resets the transfer cursor after a short write" {
+    const Fragments = struct {
+        calls: usize = 0,
+        pub const Request = Backend.Request;
+        pub fn cancel(_: *@This(), _: *Request) void {}
+        pub fn submit(self: *@This(), req: *Request) void {
+            const write = req.description.write;
+            if (write.offset != 8 + self.calls % 2 or write.buffer.len != 2 - self.calls % 2)
+                return req.complete(req.context, .{ .err = error.StaleOffset });
+            self.calls += 1;
+            req.complete(req.context, .{ .value = 1 });
+        }
+        fn done(self: *@This(), written: usize) !bool {
+            try t.expectEqual(2, written);
+            return self.calls == 6;
+        }
+    };
+    var backend: Fragments = .{};
+    const task = ex.io.writeAll(&backend, 1, "ab", 8).then(Fragments.done, .{&backend}).repeatUntil();
+    try t.expect((try task.syncWait(.{})) != null);
+    try t.expectEqual(6, backend.calls);
+}
+
 const ShortSendBackend = struct {
     calls: usize = 0,
     total: usize = 0,
@@ -177,4 +235,42 @@ test "recvExact observes EOF and stop after a partial read; zero length and inva
     try t.expectEqual(null, try ex.io.recvExact(&backend, 0, &buf).withStopToken(stop.token()).syncWait(.{}));
     try t.expectEqual(1, backend.calls);
     try t.expectEqualStrings("12", buf[0..2]);
+}
+
+test "repeat cancels both pending I/O branches behind a single whenAll registration" {
+    const Pending = struct {
+        source: *ex.StopSource,
+        first: ?*Request = null,
+        canceled: usize = 0,
+        pub const Request = Backend.Request;
+
+        pub fn submit(self: *@This(), request: *Request) void {
+            const first = self.first orelse {
+                self.first = request;
+                return;
+            };
+            const callbacks = self.source.callbacks;
+            const one_parent = callbacks.first != null and callbacks.first == callbacks.last;
+            _ = self.source.requestStop();
+            first.complete(first.context, if (first.canceled) .stopped else .{ .err = error.MissedFirst });
+            request.complete(request.context, if (!one_parent)
+                .{ .err = error.UnexpectedParentCount }
+            else if (request.canceled)
+                .stopped
+            else
+                .{ .err = error.MissedSecond });
+        }
+
+        pub fn cancel(self: *@This(), request: *Request) void {
+            request.canceled = true;
+            self.canceled += 1;
+        }
+    };
+    var source: ex.StopSource = .{};
+    defer source.deinit();
+    var pending = Pending{ .source = &source };
+    const loop = ex.whenAll(.{ ex.io.sleepFor(&pending, 1), ex.io.sleepFor(&pending, 2) }).repeat();
+    try t.expectEqual(null, try loop.syncWait(.{ .stop_token = source.token() }));
+    try t.expectEqual(2, pending.canceled);
+    try t.expect(source.callbacks.first == null);
 }

@@ -42,11 +42,13 @@ pub fn Expose(comptime Context: type, comptime View: type, comptime Meta: type, 
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {
+                pub const deinit_children = .{"child"};
                 slot: std.atomic.Value(i32) = .init(-1),
                 child: core.OperationOf(Acquire, *Op) = undefined,
                 receiver: core.TypedReceiver(Values, R),
                 output: Values = undefined,
                 const Op = @This();
+                pub const __zigexec_repeated = core.isRepeated(R);
 
                 pub fn start(self: *Op) void {
                     self.child.start();
@@ -54,12 +56,14 @@ pub fn Expose(comptime Context: type, comptime View: type, comptime Meta: type, 
                 pub fn getEnv(self: *Op) core.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
-                pub fn cleanup(self: *Op, continuation: anytype) void {
+                // Close any untaken descriptor before overwriting the ticket.
+                pub const reset = deinit;
+                pub fn deinit(self: *Op) void {
                     const fd = self.slot.swap(-1, .acq_rel);
                     if (fd >= 0) os.close(fd) catch {};
-                    core.cleanupOperation(&self.child, continuation);
                 }
-                pub fn setValue(self: *Op, values: *const Acquire.Values) void {
+                pub fn setValue(self: *Op, result: anyerror!*const Acquire.Values) void {
+                    const values = result catch |err| return self.receiver.setValue(err);
                     const a = values[0];
                     if (self.getEnv().stop_token.stopRequested()) {
                         os.close(a.fd) catch {};
@@ -68,9 +72,6 @@ pub fn Expose(comptime Context: type, comptime View: type, comptime Meta: type, 
                     self.slot.store(a.fd, .release);
                     self.output = .{.{ .slot = &self.slot, .context = a.context, .metadata = a.meta }};
                     self.receiver.setValue(&self.output);
-                }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    self.receiver.setError(err);
                 }
                 pub fn setStopped(self: *Op) void {
                     self.receiver.setStopped();
@@ -100,6 +101,8 @@ pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type
 
         pub fn Operation(comptime R: type) type {
             return struct {
+                pub const deinit_children = .{"acquire"};
+                deinit_state: core.DeinitStorage(.{ core.DeinitKind.async_cleanup, core.OperationOf(Acquire, *Op) }) = .{},
                 owner: Owner(View, Context) = .{},
                 acquire: core.OperationOf(Acquire, *Op) = undefined,
                 close_op: core.OperationOf(Owner(View, Context).Close, CloseReceiver) = undefined,
@@ -108,6 +111,7 @@ pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type
                 receiver: core.TypedReceiver(Values, R),
                 output: Values = undefined,
                 const Op = @This();
+                pub const __zigexec_repeated = core.isRepeated(R);
 
                 pub fn start(self: *Op) void {
                     self.acquire.start();
@@ -115,7 +119,9 @@ pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type
                 pub fn getEnv(self: *Op) core.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
-                pub fn cleanup(self: *Op, continuation: anytype) void {
+                // Closing the borrowed view may have to wait for in-flight I/O.
+                pub const reset = deinitAsync;
+                pub fn deinitAsync(self: *Op, continuation: anytype) void {
                     if (self.opened) {
                         self.opened = false;
                         self.close_after = core.CleanupContinuation.fromValue(continuation);
@@ -123,9 +129,10 @@ pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type
                         self.close_op.start();
                         return;
                     }
-                    core.cleanupOperation(&self.acquire, continuation);
+                    continuation.run();
                 }
-                pub fn setValue(self: *Op, values: *const Acquire.Values) void {
+                pub fn setValue(self: *Op, result: anyerror!*const Acquire.Values) void {
+                    const values = result catch |err| return self.receiver.setValue(err);
                     const value = values[0];
                     if (self.getEnv().stop_token.stopRequested()) {
                         os.close(value.fd) catch {};
@@ -136,9 +143,6 @@ pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type
                     self.output = .{self.owner.view()};
                     self.receiver.setValue(&self.output);
                 }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    self.receiver.setError(err);
-                }
                 pub fn setStopped(self: *Op) void {
                     self.receiver.setStopped();
                 }
@@ -147,10 +151,7 @@ pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type
                     pub fn getEnv(_: @This()) core.UnstoppableEnv {
                         return .{};
                     }
-                    pub fn setValue(self: @This(), _: *const Empty) void {
-                        self.finish();
-                    }
-                    pub fn setError(self: @This(), _: anyerror) void {
+                    pub fn setValue(self: @This(), _: anyerror!*const Empty) void {
                         self.finish();
                     }
                     pub fn setStopped(_: @This()) void {
@@ -158,7 +159,7 @@ pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type
                     }
                     fn finish(self: @This()) void {
                         const after = self.op.close_after;
-                        core.cleanupOperation(&self.op.acquire, after);
+                        after.run();
                     }
                 };
             };
