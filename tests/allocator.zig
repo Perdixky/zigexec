@@ -35,12 +35,12 @@ const Allocating = struct {
                 return first.len + second.len;
             }
             pub fn start(self: *@This()) void {
-                const allocator = self.receiver.getEnv().getAllocator() catch |err| return self.receiver.setError(err);
-                const count = work(allocator) catch |err| return self.receiver.setError(err);
+                const allocator = self.receiver.getEnv().getAllocator() catch |err| return self.receiver.setValue(err);
+                const count = work(allocator) catch |err| return self.receiver.setValue(err);
                 self.output = .{count};
                 switch (self.outcome) {
                     .value => self.receiver.setValue(&self.output),
-                    .err => self.receiver.setError(error.AfterAllocation),
+                    .err => self.receiver.setValue(error.AfterAllocation),
                     .stopped => self.receiver.setStopped(),
                 }
             }
@@ -63,7 +63,7 @@ test "allocator crosses nested scopes factories schedules whenAll and stop overr
     defer pool.deinit();
     var stop: ex.StopSource = .{};
     defer stop.deinit();
-    const branch = ex.just(.{}).letValue(ex.upstream().letValue(ex.upstream().letValue(Query, .{}), .{}).continuesOn(pool.getScheduler()), .{}).withStopToken(stop.token()).startsOn(pool.getScheduler());
+    const branch = ex.just(.{}).letValue(Query, .{}).continuesOn(pool.getScheduler()).withStopToken(stop.token()).startsOn(pool.getScheduler());
     const values = (try ex.whenAll(.{ branch, ex.readAllocator() }).syncWait(.{ .allocator = t.allocator })).?;
     try expectAllocator(t.allocator, values[0]);
     try expectAllocator(t.allocator, values[1]);
@@ -93,19 +93,18 @@ test "custom terminal receiver supplies allocator without syncWait" {
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = t.allocator };
         }
-        pub fn setValue(self: *@This(), value: *const Allocating.Values) void {
+        pub fn setValue(self: *@This(), outcome: anyerror!*const Allocating.Values) void {
+            const value = outcome catch @panic("unexpected failure");
             self.result = value.*[0];
-        }
-        pub fn setError(_: *@This(), _: anyerror) void {
-            @panic("unexpected failure");
         }
         pub fn setStopped(_: *@This()) void {
             @panic("unexpected stop");
         }
     };
     var capture: Capture = .{};
-    var operation: ex.Connection(@TypeOf(Allocating{}), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&operation, Allocating{}, &capture);
+    var sender = Allocating{};
+    var operation: ex.Connection(@TypeOf(sender), @TypeOf(&capture)) = undefined;
+    ex.connectInto(&operation, &sender, &capture);
     try t.expectEqual(null, capture.result);
     operation.start();
     try t.expectEqual(96, capture.result.?);
@@ -164,7 +163,7 @@ test "empty environments execute synchronous and scheduled graphs without an all
             return true;
         }
     };
-    const task = ex.just(.{}).letValue(ex.upstream().letValue(ex.readEnv(), .{}), .{})
+    const task = ex.just(.{}).letValue(ex.readEnv(), .{})
         .withStopToken(stop.token()).continuesOn(pool.getScheduler())
         .then(Check, .{}).repeatUntil().startsOn(pool.getScheduler());
     const result = (try ex.whenAll(.{ task, ex.just(42) }).syncWait(.{})).?;
@@ -178,7 +177,7 @@ test "missing allocator fails at query time and can be recovered" {
     try t.expectError(error.MissingAllocator, ex.asSender(Allocating{}).syncWait(.{}));
     const pool = try ex.ThreadPool.init(t.allocator, 1);
     defer pool.deinit();
-    const task = ex.just(.{}).letValue(ex.upstream().letValue(Query, .{}), .{}).startsOn(pool.getScheduler());
+    const task = ex.just(.{}).letValue(Query, .{}).startsOn(pool.getScheduler());
     try t.expectError(error.MissingAllocator, task.syncWait(.{}));
     // No allocator is queried if the continuation is skipped.
     try t.expectEqual(null, try ex.justStopped(ex.Values(.{})).letValue(Query, .{}).syncWait(.{}));

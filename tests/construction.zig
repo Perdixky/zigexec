@@ -9,13 +9,13 @@ const Capture = struct {
     pub fn getEnv(_: *@This()) ex.Env {
         return .{};
     }
-    pub fn setValue(self: *@This(), _: *const Empty) void {
+    pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+        _ = result catch {
+            defer self.completeOwnership();
+            @panic("unexpected error");
+        };
         defer self.completeOwnership();
         self.completed = true;
-    }
-    pub fn setError(self: *@This(), _: anyerror) void {
-        defer self.completeOwnership();
-        @panic("unexpected error");
     }
     pub fn setStopped(self: *@This()) void {
         defer self.completeOwnership();
@@ -31,7 +31,6 @@ const Probe = struct {
     connects: *usize,
     starts: *usize,
     pub const Values = Empty;
-    pub const can_error = false;
     pub fn Operation(comptime R: type) type {
         return struct {
             receiver: ex.TypedReceiver(Empty, R),
@@ -55,14 +54,14 @@ test "known children connect in final storage before start, including scheduling
     var connects: usize = 0;
     var starts: usize = 0;
     const probe = ex.asSender(Probe{ .connects = &connects, .starts = &starts });
-    const task = ex.whenAll(.{
+    var task = ex.whenAll(.{
         probe.startsOn(ex.InlineScheduler{}).continuesOn(ex.InlineScheduler{}).withStopToken(.{}),
         ex.just(.{}).letValue(probe, .{}),
         ex.whenAny(.{ probe, probe }),
     });
     var capture: Capture = .{};
     var op: ex.Connection(@TypeOf(task), *Capture) = undefined;
-    ex.connectInto(&op, task, &capture);
+    ex.connectInto(&op, &task, &capture);
     try t.expectEqual(4, connects);
     try t.expectEqual(0, starts);
     try t.expect(!capture.completed and !capture.finished);
@@ -86,10 +85,10 @@ test "factory continuation connects only when upstream supplies its values" {
     var connects: usize = 0;
     var starts: usize = 0;
     var calls: usize = 0;
-    const task = ex.just(@as(usize, 42)).letValue(Factory, .{ &connects, &starts, &calls });
+    var task = ex.just(@as(usize, 42)).letValue(Factory, .{ &connects, &starts, &calls });
     var capture: Capture = .{};
     var op: ex.Connection(@TypeOf(task), *Capture) = undefined;
-    ex.connectInto(&op, task, &capture);
+    ex.connectInto(&op, &task, &capture);
     try t.expectEqual(0, connects + starts + calls);
     op.start();
     try t.expectEqual(1, connects);
@@ -120,13 +119,13 @@ test "large factory capture occurs once across ordinary adaptors and root" {
     };
     var address: usize = 0;
     const source = ex.just(.{}).letValue(Factory, .{});
-    const task = source.then(Check, .{&address}).then(Noop, .{}).uponError(Recover, .{}).withStopToken(.{}).startsOn(ex.InlineScheduler{});
+    var task = source.then(Check, .{&address}).then(Noop, .{}).uponError(Recover, .{}).withStopToken(.{}).startsOn(ex.InlineScheduler{});
     const Op = ex.Connection(@TypeOf(task), *Capture);
     try t.expect(@sizeOf(Op) < @sizeOf(Factory) + 2048);
     try t.expectEqual(@sizeOf(*Capture), @sizeOf(ex.TypedReceiver(Empty, *Capture)));
     var capture: Capture = .{};
     var op: Op = undefined;
-    ex.connectInto(&op, task, &capture);
+    ex.connectInto(&op, &task, &capture);
     op.start();
     try t.expect(capture.finished);
     try t.expect(address >= @intFromPtr(&op));
@@ -136,7 +135,6 @@ test "large factory capture occurs once across ordinary adaptors and root" {
 test "custom senders compose with built-ins when they implement the typed protocol" {
     const Custom = struct {
         pub const Values = Empty;
-        pub const can_error = false;
         pub fn Operation(comptime R: type) type {
             return struct {
                 receiver: ex.TypedReceiver(Empty, R),
@@ -149,10 +147,10 @@ test "custom senders compose with built-ins when they implement the typed protoc
             out.* = .{ .receiver = .init(receiver) };
         }
     };
-    const task = ex.whenAll(.{ ex.asSender(Custom{}).startsOn(ex.InlineScheduler{}), Custom{} });
+    var task = ex.whenAll(.{ ex.asSender(Custom{}).startsOn(ex.InlineScheduler{}), Custom{} });
     var capture: Capture = .{};
     var op: ex.Connection(@TypeOf(task), *Capture) = undefined;
-    ex.connectInto(&op, task, &capture);
+    ex.connectInto(&op, &task, &capture);
     op.start();
     try t.expect(capture.completed and capture.finished);
 }

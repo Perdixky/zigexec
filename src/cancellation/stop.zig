@@ -1,5 +1,6 @@
 //! Intrusive, allocation-free cooperative cancellation primitives.
 const std = @import("std");
+const Slot = @import("slot.zig").Slot;
 const blocking = @import("../detail/blocking.zig");
 
 const check_lifetime = std.debug.runtime_safety;
@@ -11,7 +12,7 @@ const Invocation = struct {
 
 /// Intrusive, allocation-free stop source. Keep its address stable after use.
 pub const StopSource = struct {
-    requested: std.atomic.Value(bool) = .init(false),
+    signal: @import("reactor.zig").Signal = .{},
     mutex: blocking.Mutex = .{},
     finished: blocking.Condition = .{},
     callbacks: std.DoublyLinkedList = .{},
@@ -26,9 +27,9 @@ pub const StopSource = struct {
     /// Recursive requests return false. Callbacks may register/remove callbacks.
     /// Source lifetime must include the whole call, even if a callback completes work.
     pub fn requestStop(self: *StopSource) bool {
-        if (self.requested.load(.acquire)) return false;
+        if (self.signal.requested()) return false;
         self.mutex.lock();
-        if (self.requested.swap(true, .acq_rel)) {
+        if (!self.signal.request()) {
             self.mutex.unlock();
             return false;
         }
@@ -52,21 +53,19 @@ pub const StopSource = struct {
     fn unlinkLocked(self: *StopSource, callback: *StopCallback) void {
         self.callbacks.remove(&callback.link);
         callback.link = .{};
-        callback.linked = false;
     }
 
     fn invokeLocked(self: *StopSource, callback: *StopCallback) void {
         // Execution bookkeeping lives on the dispatcher's stack, so a callback may
         // unregister AND destroy its own registration while executing.
         var invocation: Invocation = .{ .thread = std.Thread.getCurrentId() };
-        callback.invocation = &invocation;
-        const function = callback.function;
-        const context = callback.context;
+        const target = callback.state.registered;
+        callback.state = .{ .invoking = &invocation };
         if (check_lifetime) self.running += 1;
         self.mutex.unlock();
-        function(context);
+        target.function(target.context);
         self.mutex.lock();
-        if (!invocation.removed) callback.invocation = null;
+        if (!invocation.removed) callback.state = .idle;
         if (check_lifetime) self.running -= 1;
         self.finished.broadcast();
     }
@@ -77,7 +76,7 @@ pub const StopToken = struct {
     source: ?*StopSource = null,
 
     pub fn stopRequested(self: StopToken) bool {
-        return if (self.source) |source| source.requested.load(.acquire) else false;
+        return if (self.source) |source| source.signal.requested() else false;
     }
 
     pub fn stopPossible(self: StopToken) bool {
@@ -89,33 +88,68 @@ pub const StopToken = struct {
 /// immediately. deinit waits for a foreign invocation, but supports self-removal.
 pub const StopCallback = struct {
     source: ?*StopSource = null,
-    context: *anyopaque = undefined,
-    function: *const fn (*anyopaque) void = undefined,
     link: std.DoublyLinkedList.Node = .{},
-    linked: bool = false,
-    invocation: ?*Invocation = null,
+    // Only a direct registration has a non-null source. Its state is
+    // protected by that source's mutex. A slot owns its own synchronization.
+    state: union(enum) {
+        idle,
+        registered: struct { context: *anyopaque, function: *const fn (*anyopaque) void },
+        invoking: *Invocation,
+        shared: *Slot,
+    } = .idle,
+
+    /// Bind in the current cancellation domain. A stopped slot lets the
+    /// caller skip submission or forward stop directly to a private source.
+    pub fn initIn(self: *StopCallback, env: anytype, context: *anyopaque, function: *const fn (*anyopaque) void) bool {
+        const token = env.stop_token;
+        if (comptime @TypeOf(token) == @import("../execution/environment.zig").NeverStopToken) return true;
+        if (!token.stopPossible()) return true;
+        if (@hasField(@TypeOf(env), "cancel_slot")) {
+            if (env.cancel_slot) |slot| {
+                std.debug.assert(self.source == null and self.state == .idle);
+                self.state = .{ .shared = slot };
+                switch (slot.install(token, context, function)) {
+                    .installed => return true,
+                    .busy => self.state = .idle,
+                    .stopped => {
+                        self.state = .idle;
+                        return false;
+                    },
+                }
+            }
+        }
+        self.init(token, context, function);
+        return true;
+    }
 
     pub fn init(self: *StopCallback, token: StopToken, context: *anyopaque, function: *const fn (*anyopaque) void) void {
-        std.debug.assert(self.source == null);
-        self.* = .{ .source = token.source, .context = context, .function = function };
+        std.debug.assert(self.source == null and self.state == .idle);
         const source = token.source orelse return;
+        self.source = source;
+        self.state = .{ .registered = .{ .context = context, .function = function } };
         source.mutex.lock();
         if (check_lifetime) source.registrations += 1;
-        if (source.requested.load(.acquire)) {
+        if (source.signal.requested()) {
             source.invokeLocked(self);
         } else {
             source.callbacks.prepend(&self.link);
-            self.linked = true;
         }
         source.mutex.unlock();
     }
 
     pub fn deinit(self: *StopCallback) void {
-        const source = self.source orelse return;
+        const source = self.source orelse {
+            if (self.state == .shared) {
+                self.state.shared.clear();
+                self.state = .idle;
+            }
+            return;
+        };
         source.mutex.lock();
         defer source.mutex.unlock();
-        if (self.linked) source.unlinkLocked(self);
-        while (self.invocation) |invocation| {
+        if (self.state == .registered) source.unlinkLocked(self);
+        while (self.state == .invoking) {
+            const invocation = self.state.invoking;
             if (invocation.thread == std.Thread.getCurrentId()) {
                 invocation.removed = true;
                 break;
@@ -124,6 +158,6 @@ pub const StopCallback = struct {
         }
         if (check_lifetime) source.registrations -= 1;
         self.source = null;
-        self.invocation = null;
+        self.state = .idle;
     }
 };

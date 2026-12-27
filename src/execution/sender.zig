@@ -1,9 +1,9 @@
 //! Uniform fluent facade. Free functions and methods use the same algorithms.
 const std = @import("std");
 const cb = @import("../callbacks/init.zig");
+const adapt = @import("../algorithms/adaptors.zig");
 const types = @import("../types.zig");
 const core = @import("protocol.zig");
-const traits = @import("../detail/completion_traits.zig");
 const transform = @import("../algorithms/transform.zig");
 const let_algo = @import("../algorithms/let.zig");
 const let_value = @import("../algorithms/let_value.zig");
@@ -19,8 +19,6 @@ pub fn Sender(comptime Impl: type) type {
 
         inner: Impl,
         pub const Values = Impl.Values;
-        pub const can_error = traits.canError(Impl);
-        pub const one_shot = traits.isOneShot(Impl);
         pub fn Operation(comptime R: type) type {
             return @import("receiver.zig").OperationOf(Impl, R);
         }
@@ -39,6 +37,9 @@ pub fn Sender(comptime Impl: type) type {
         pub fn LetValue(comptime Target: anytype, comptime arg_types: anytype) type {
             return types.LetValue(Self, Target, arg_types);
         }
+        pub fn LetAsyncScope(comptime Callback: anytype, comptime arg_types: anytype) type {
+            return types.LetAsyncScope(Self, Callback, arg_types);
+        }
         pub fn LetError(comptime Callback: anytype, comptime arg_types: anytype) type {
             return types.LetError(Self, Callback, arg_types);
         }
@@ -48,6 +49,12 @@ pub fn Sender(comptime Impl: type) type {
         pub fn Bulk(comptime Callback: anytype, comptime arg_types: anytype) type {
             return types.Bulk(Self, Callback, arg_types);
         }
+        pub fn BulkChunked(comptime P: type, comptime Callback: anytype, comptime arg_types: anytype) type {
+            return types.BulkChunked(Self, P, Callback, arg_types);
+        }
+        pub fn BulkUnchunked(comptime P: type, comptime Callback: anytype, comptime arg_types: anytype) type {
+            return types.BulkUnchunked(Self, P, Callback, arg_types);
+        }
         pub const Repeat = types.Repeat(Self);
         pub const RepeatUntil = types.RepeatUntil(Self);
         pub fn StartsOn(comptime Scheduler: type) type {
@@ -56,6 +63,21 @@ pub fn Sender(comptime Impl: type) type {
         pub fn ContinuesOn(comptime Scheduler: type) type {
             return types.ContinuesOn(Self, Scheduler);
         }
+        pub fn WriteEnv(comptime P: type) type {
+            return types.WriteEnv(Self, P);
+        }
+        pub fn On(comptime Scheduler: type) type {
+            return types.On(Scheduler, Self);
+        }
+        pub fn OnWith(comptime Scheduler: type, comptime Expression: type) type {
+            return types.OnWith(Self, Scheduler, Expression);
+        }
+        pub const UnlessStopRequested = Sender(@import("../senders/unless_stop_requested.zig").Guard(Self));
+        pub const Unstoppable = types.Unstoppable(Self);
+        pub const Affine = types.Affine(Self);
+        pub const IntoVariant = types.IntoVariant(Self);
+        pub const StoppedAsOptional = types.StoppedAsOptional(Self);
+        pub const StoppedAsError = types.StoppedAsError(Self);
         pub const WithStopToken = types.WithStopToken(Self);
         pub const Retire = types.Retire(Self);
         pub fn FinishWith(comptime Output: type) type {
@@ -72,8 +94,8 @@ pub fn Sender(comptime Impl: type) type {
             return types.Associated(Self, Token);
         }
 
-        pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
-            @import("receiver.zig").connectChild(out, self.inner, receiver);
+        pub fn connectInto(self: *Self, out: anytype, receiver: anytype) void {
+            @import("receiver.zig").connectFrom(out, &self.inner, receiver);
         }
         pub fn then(self: Self, comptime callback: anytype, args: anytype) Then(cb.Resolved(callback, @TypeOf(args)), .{}) {
             return asSender(transform.then(self, cb.init(callback, args)));
@@ -91,14 +113,23 @@ pub fn Sender(comptime Impl: type) type {
         ) LetValue(@TypeOf(let_value.capture(target, args)), .{}) {
             return asSender(let_value.letValue(self, target, args));
         }
-        pub fn letError(self: Self, comptime callback: anytype, args: anytype) LetError(cb.Resolved(callback, @TypeOf(args)), .{}) {
-            return asSender(let_algo.letError(self, cb.init(callback, args)));
+        pub fn letAsyncScope(self: Self, target: anytype, args: anytype) LetAsyncScope(@TypeOf(let_value.captureFor("letAsyncScope", target, args)), .{}) {
+            return .{ .inner = .{ .sender = self, .callback = let_value.captureFor("letAsyncScope", target, args) } };
         }
-        pub fn letStopped(self: Self, comptime callback: anytype, args: anytype) LetStopped(cb.Resolved(callback, @TypeOf(args)), .{}) {
-            return asSender(let_algo.letStopped(self, cb.init(callback, args)));
+        pub fn letError(self: Self, target: anytype, args: anytype) LetError(@TypeOf(let_value.captureFor("letError", target, args)), .{}) {
+            return asSender(let_algo.letError(self, let_value.captureFor("letError", target, args)));
+        }
+        pub fn letStopped(self: Self, target: anytype, args: anytype) LetStopped(@TypeOf(let_value.captureFor("letStopped", target, args)), .{}) {
+            return asSender(let_algo.letStopped(self, let_value.captureFor("letStopped", target, args)));
         }
         pub fn bulk(self: Self, count: usize, comptime callback: anytype, args: anytype) Bulk(cb.Resolved(callback, @TypeOf(args)), .{}) {
             return asSender(@import("../algorithms/bulk.zig").bulk(self, count, cb.init(callback, args)));
+        }
+        pub fn bulkChunked(self: Self, policy: anytype, count: usize, comptime callback: anytype, args: anytype) BulkChunked(@TypeOf(policy), cb.Resolved(callback, @TypeOf(args)), .{}) {
+            return @import("../algorithms/bulk_policy.zig").bulkChunked(self, policy, count, callback, args);
+        }
+        pub fn bulkUnchunked(self: Self, policy: anytype, count: usize, comptime callback: anytype, args: anytype) BulkUnchunked(@TypeOf(policy), cb.Resolved(callback, @TypeOf(args)), .{}) {
+            return @import("../algorithms/bulk_policy.zig").bulkUnchunked(self, policy, count, callback, args);
         }
         pub fn repeat(self: Self) Repeat {
             return asSender(@import("../algorithms/repeat.zig").Repeat(Self, false){ .sender = self });
@@ -111,6 +142,36 @@ pub fn Sender(comptime Impl: type) type {
         }
         pub fn continuesOn(self: Self, scheduler: anytype) ContinuesOn(@TypeOf(scheduler)) {
             return asSender(@import("../algorithms/continues_on.zig").continuesOn(self, scheduler));
+        }
+        pub fn writeEnv(self: Self, properties: anytype) WriteEnv(@TypeOf(properties)) {
+            return adapt.writeEnv(self, properties);
+        }
+        pub fn unlessStopRequested(self: Self) UnlessStopRequested {
+            return .{ .inner = .{ .sender = self } };
+        }
+        pub fn unstoppable(self: Self) Unstoppable {
+            return adapt.unstoppable(self);
+        }
+        pub fn on(self: Self, scheduler: anytype) On(@TypeOf(scheduler)) {
+            return adapt.on(scheduler, self);
+        }
+        pub fn onWith(self: Self, scheduler: anytype, expression: anytype) OnWith(@TypeOf(scheduler), @TypeOf(expression)) {
+            return adapt.onWith(self, scheduler, expression);
+        }
+        pub fn affine(self: Self) Affine {
+            return adapt.affine(self);
+        }
+        pub fn intoVariant(self: Self) IntoVariant {
+            return adapt.intoVariant(self);
+        }
+        pub fn stoppedAsOptional(self: Self) StoppedAsOptional {
+            return adapt.stoppedAsOptional(self);
+        }
+        pub fn stoppedAsError(self: Self, err: anyerror) StoppedAsError {
+            return adapt.stoppedAsError(self, err);
+        }
+        pub fn syncWaitWithVariant(self: Self, env: anytype) anyerror!?@import("../meta.zig").ValueOf(IntoVariant) {
+            return adapt.syncWaitWithVariant(self, env);
         }
         pub fn withStopToken(self: Self, token: core.StopToken) WithStopToken {
             return asSender(@import("../algorithms/with_stop_token.zig").withStopToken(self, token));
@@ -148,9 +209,7 @@ pub fn Sender(comptime Impl: type) type {
             self.inner.deinit();
         }
         pub fn move(self: *Self) Self {
-            if (comptime !@hasDecl(Impl, "move"))
-                @compileError("zigexec.Sender.move: " ++ @typeName(Impl) ++ " does not support moving ownership");
-            return .{ .inner = self.inner.move() };
+            return .{ .inner = @import("value_traits.zig").moveSlot(&self.inner) };
         }
         pub fn isEngaged(self: Self) bool {
             if (comptime !@hasDecl(Impl, "isEngaged"))

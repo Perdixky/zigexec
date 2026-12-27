@@ -1,4 +1,4 @@
-const traits = @import("../detail/completion_traits.zig");
+const behaviour = @import("../detail/completion_behaviour.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const c = @import("../execution/protocol.zig");
 
@@ -22,21 +22,19 @@ pub fn Transform(comptime S: type, comptime F: type, comptime channel: Channel) 
         sender: S,
         callback: F,
         pub const Values = V;
-        pub const can_error = (channel != .err and traits.canError(S)) or traits.fallible(c.CheckedResult(F, Args, stage));
-        pub const one_shot = traits.isOneShot(S);
+        pub const forwards_value_scheduler = channel == .value;
+        pub const getCompletionBehaviour = behaviour.forward(S);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {
+                pub const deinit_children = .{"child"};
                 callback: F,
                 receiver: c.TypedReceiver(V, R),
                 output: V = undefined,
                 child: c.OperationOf(S, *Op) = undefined,
                 started: StartGuard = .{},
                 const Op = @This();
-                pub const needs_cleanup = c.needsCleanup(c.OperationOf(S, *Op));
-                pub fn cleanup(self: *Op, continuation: anytype) void {
-                    c.cleanupOperation(&self.child, continuation);
-                }
+                pub const __zigexec_repeated = c.isRepeated(R);
                 pub fn start(self: *Op) void {
                     self.started.begin();
                     self.child.start();
@@ -47,18 +45,19 @@ pub fn Transform(comptime S: type, comptime F: type, comptime channel: Channel) 
                 fn apply(self: *Op, args: anytype) void {
                     const result = c.invokeStored(&self.callback, args);
                     if (comptime @typeInfo(@TypeOf(result)) == .error_union) {
-                        const value = result catch |err| return self.receiver.setError(err);
+                        const value = result catch |err| return self.receiver.setValue(err);
                         self.output = c.resultValues(value);
                     } else {
                         self.output = c.resultValues(result);
                     }
                     self.receiver.setValue(&self.output);
                 }
-                pub fn setValue(self: *Op, values: *const S.Values) void {
-                    if (channel == .value) self.apply(values.*) else self.receiver.setValue(values);
-                }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    if (channel == .err) self.apply(.{err}) else self.receiver.setError(err);
+                pub fn setValue(self: *Op, result: anytype) void {
+                    const values = result catch |err| {
+                        if (channel == .err) self.apply(.{err}) else self.receiver.setValue(err);
+                        return;
+                    };
+                    if (channel == .value) self.apply(c.moveValue(values)) else self.receiver.setValue(values);
                 }
                 pub fn setStopped(self: *Op) void {
                     if (channel == .stopped) self.apply(.{}) else self.receiver.setStopped();

@@ -3,6 +3,61 @@ const ex = @import("zigexec");
 const t = std.testing;
 const MockIo = @import("io.zig").Backend;
 
+test "completion behaviour is optional and follows the actual child environment" {
+    const Unannotated = @import("support.zig").AwaitStop;
+    const Dependent = struct {
+        pub const Values = ex.Values(.{});
+        pub fn getCompletionBehaviour(comptime E: type) ex.CompletionBehaviour {
+            if (E == ex.UnstoppableEnv) return .inline_completion;
+            return .unknown;
+        }
+    };
+    const Async = struct {
+        pub const Values = ex.Values(.{});
+        pub const completion_behaviour: ex.CompletionBehaviour = .asynchronous;
+    };
+    comptime {
+        const query = ex.meta.getCompletionBehaviour;
+        try t.expectEqual(ex.CompletionBehaviour.unknown, query(ex.Sender(Unannotated), ex.Env));
+        try t.expectEqual(ex.CompletionBehaviour.unknown, query(ex.Sender(Dependent), void));
+        try t.expectEqual(ex.CompletionBehaviour.inline_completion, query(ex.Unstoppable(Dependent), ex.Env));
+        try t.expectEqual(ex.CompletionBehaviour.asynchronous, query(ex.IntoVariant(Async), ex.Env));
+        try t.expectEqual(ex.CompletionBehaviour.unknown, query(ex.Sender(Async).UnlessStopRequested, ex.Env));
+        try t.expectEqual(ex.CompletionBehaviour.asynchronous, query(ex.Sender(Async).UnlessStopRequested, ex.UnstoppableEnv));
+        try t.expectEqual(ex.CompletionBehaviour.inline_completion, query(@TypeOf(makeWork(7)), void));
+        try t.expectEqual(ex.CompletionBehaviour.inline_completion, query(@TypeOf(makeNumber(1).letValue(makeNumber, .{})), ex.Env));
+        try t.expectEqual(ex.CompletionBehaviour.unknown, query(ex.WhenAll(.{ ex.Just(.{}), Async }), ex.Env));
+        try t.expectEqual(ex.CompletionBehaviour.inline_completion, query(ex.WhenAll(.{ ex.Just(.{}), ex.ReadEnv }), ex.Env));
+    }
+}
+
+test "RunLoop schedule may reject inline" {
+    var loop: ex.RunLoop = .{};
+    loop.finish();
+    const scheduled = loop.getScheduler().schedule();
+    try t.expectEqual(ex.CompletionBehaviour.unknown, ex.getCompletionBehaviour(@TypeOf(scheduled), ex.Env));
+    try t.expectError(error.SchedulerStopped, scheduled.syncWait(.{}));
+}
+
+test "meta.canError reads the outer result type at compile time" {
+    const E = error{Rejected};
+    const Callbacks = struct {
+        fn ok() !void {}
+        fn fail() !void {
+            return error.Rejected;
+        }
+    };
+    comptime {
+        for (.{ void, u32, error{}, error{}!u32, @TypeOf(Callbacks.ok()), ex.Values(.{E!u32}) }) |T| {
+            try t.expect(!ex.meta.canError(T));
+        }
+        for (.{ E, E!void, anyerror, anyerror!u32, @TypeOf(Callbacks.fail()) }) |T| {
+            try t.expect(ex.meta.canError(T));
+        }
+        try t.expectEqual(E, ex.meta.ErrorSet(E!u32));
+    }
+}
+
 fn double(n: i64) i64 {
     return n * 2;
 }
@@ -24,7 +79,7 @@ test "named constructors are exact return types and support type-level compositi
     const moved: ex.ContinuesOn(@TypeOf(joined), ex.InlineScheduler) = joined.continuesOn(ex.InlineScheduler{});
     const cancellable: @TypeOf(moved).WithStopToken = moved.withStopToken(.{});
     try t.expectEqual(42, (try cancellable.syncWait(.{ .allocator = std.testing.allocator })).?[0]);
-    const nothing: ex.WhenAll(.{}) = ex.whenAll(.{});
+    const nothing: ex.WhenAll(.{ ex.Just(.{}), ex.Just(.{}) }) = ex.whenAll(.{ empty, empty });
     try t.expect((try nothing.syncWait(.{ .allocator = std.testing.allocator })) != null);
 }
 
@@ -185,7 +240,7 @@ test "I/O named types match every constructor without running I/O" {
     try t.expectEqual(Io.ScheduleNop, M.ReturnOf(ex.IoUring.Scheduler.scheduleNop, .{ex.IoUring.Scheduler}));
 }
 
-test "preconnection methods pair with named sender and source types" {
+test "preconnection methods pair with named sender types" {
     const pc = ex.net.preconnection(.{}, ex.net.framing.byteStream(.{}));
     const P = @TypeOf(pc);
     const DatagramPc = @TypeOf(ex.net.preconnection(.{ .transport = .datagram }, ex.net.framing.datagram(.{})));
@@ -202,9 +257,11 @@ test "preconnection methods pair with named sender and source types" {
         try expectNamedMethod(Listener, "acceptInto", .{ Listener, *P.Connection(Context) });
         try expectNamedMethod(Listener.Pending, "open", .{Listener.Pending});
         try expectNamedMethod(Listener.Pending, "openInto", .{ Listener.Pending, *P.Connection(Context) });
-        try expectNamedMethod(Stream, "receive", .{ Stream, []u8, ex.net.ReceiveOptions });
+        try expectNamedMethod(Stream, "receiveInto", .{ Stream, []u8, ex.net.ReceiveOptions });
+        try expectNamedMethod(Stream, "receive", .{ Stream, ex.net.ReceiveOptions });
+        try t.expect(ex.meta.borrowsOperation(Stream.Receive.Values));
+        try t.expect(!ex.meta.borrowsOperation(Stream.ReceiveInto.Values));
         try expectNamedMethod(Stream, "send", .{ Stream, []const u8, ex.net.MessageContext });
-        try expectNamedMethod(Stream, "messages", .{ Stream, ex.net.ReceiveOptions });
         try expectNamedMethod(Stream, "shutdownWrite", .{Stream});
         try t.expect(!@hasDecl(DatagramPc.ConnectionView(Context), "shutdownWrite"));
         try t.expect(!@hasDecl(DatagramPc.ListenerView(Context), "accept"));
@@ -220,8 +277,7 @@ test "meta helpers describe operations and do not execute factories" {
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(_: *@This(), _: *const ex.Values(.{i64})) void {}
-        pub fn setError(_: *@This(), _: anyerror) void {}
+        pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{i64})) void {}
         pub fn setStopped(_: *@This()) void {}
     };
     const Factory = struct {
@@ -282,28 +338,20 @@ test "resource view methods have named result types" {
         try expectNamedMethod(Owner, "close", .{*Owner});
 }
 
-test "free resource constructors and pipelines return public sender types" {
+test "free resource constructors return public sender types" {
     const C = *MockIo;
     const pc = ex.net.preconnection(.{}, ex.net.framing.byteStream(.{}));
     const P = @TypeOf(pc);
     const Stream = P.ConnectionView(C);
     const Dir = ex.fs.DirView(C);
-    const Use = struct {
-        pub fn call(_: @This(), _: anytype) ex.Just(.{}) {
-            return ex.just(.{});
-        }
-    };
 
     try t.expectEqual(ex.CountingScope.Join, @TypeOf(@as(*ex.CountingScope, undefined).join()));
     try t.expectEqual(ex.fs.Open(C), @TypeOf(ex.fs.open(@as(C, undefined), ex.fs.cwd, ".", .{})));
     try t.expectEqual(ex.fs.OpenDir(C), @TypeOf(ex.fs.openDir(@as(C, undefined), @as(Dir, undefined), ".")));
     try t.expectEqual(ex.fs.OpenFile(C), @TypeOf(ex.fs.openFile(@as(C, undefined), ex.fs.cwd, ".", .{})));
-    try t.expectEqual(ex.pipe.Open(C), @TypeOf(ex.pipe.open(@as(C, undefined), .{})));
+    try t.expectEqual(ex.io.pipe.Open(C), @TypeOf(ex.io.pipe.open(@as(C, undefined), .{})));
     try t.expectEqual(ex.sync.OpenChannel(u32), @TypeOf(ex.sync.channel(u32, .{ .capacity = 4 })));
-    const chunks: Stream.Messages = undefined;
-    const pipeline = ex.sender(chunks, ex.pipe.identity(), ex.sink.push(Use, .{}));
-    try t.expectEqual(ex.Pipeline(Stream.Messages, ex.pipe.Identity, ex.sink.Push(Use, .{})), @TypeOf(pipeline));
-    try t.expectEqual(ex.Port.Push(Use, .{}), ex.sink.Push(Use, .{}));
+    try t.expectEqual(Stream.Receive, @TypeOf(@as(Stream, undefined).receive(.{})));
 }
 
 test "poll, copy, timer and synchronization methods have public result types" {
@@ -328,11 +376,11 @@ test "poll, copy, timer and synchronization methods have public result types" {
     try expectNamedMethod(Reader, "readSome", .{ Reader, []u8 });
     try expectNamedMethod(Writer, "writeAll", .{ Writer, []const u8 });
     try t.expectEqual(ex.io.Copy(Reader, Writer), M.ReturnOf(ex.io.copy, .{ Reader, Writer, []u8, ex.io.CopyOptions }));
-    try t.expectEqual(ex.pipe.Copy(Reader, Writer), M.ReturnOf(ex.pipe.copy, .{ Reader, Writer, []u8, ex.io.CopyOptions }));
+    try t.expectEqual(ex.io.pipe.Copy(Reader, Writer), M.ReturnOf(ex.io.pipe.copy, .{ Reader, Writer, []u8, ex.io.CopyOptions }));
     try t.expectEqual(ex.io.Readable(C), M.ReturnOf(ex.io.readable, .{ C, i32 }));
     try t.expectEqual(ex.io.Writable(C), M.ReturnOf(ex.io.writable, .{ C, i32 }));
-    try t.expectEqual(ex.pipe.Readable(C), M.ReturnOf(ex.pipe.readable, .{ C, i32 }));
-    try t.expectEqual(ex.pipe.Writable(C), M.ReturnOf(ex.pipe.writable, .{ C, i32 }));
+    try t.expectEqual(ex.io.pipe.Readable(C), M.ReturnOf(ex.io.pipe.readable, .{ C, i32 }));
+    try t.expectEqual(ex.io.pipe.Writable(C), M.ReturnOf(ex.io.pipe.writable, .{ C, i32 }));
     try t.expectEqual(ex.time.SleepFor(C), M.ReturnOf(ex.time.sleepFor, .{ C, u64 }));
     try t.expectEqual(ex.io.SleepUntil(C), M.ReturnOf(ex.io.sleepUntil, .{ C, ex.time.Instant }));
     try t.expectEqual(ex.time.WithDeadline(C, Target), M.ReturnOf(ex.time.withDeadline, .{ C, Target, ex.time.Instant }));
@@ -341,7 +389,7 @@ test "poll, copy, timer and synchronization methods have public result types" {
     try t.expectEqual(Target.WithDeadline(C), @TypeOf(@as(Target, undefined).withDeadline(@as(C, undefined), .{ .nanoseconds = 1 })));
     try t.expectEqual(Target.Retire, @TypeOf(@as(Target, undefined).retire()));
     try t.expectEqual(ex.Retire(Target), @TypeOf(ex.retire(@as(Target, undefined))));
-    try t.expectEqual(ex.time.Ticks(C), M.ReturnOf(ex.time.ticks, .{ C, u64 }));
+    try t.expectEqual(ex.time.Timer(C), M.ReturnOf(ex.time.timer, .{ C, u64 }));
     try t.expectEqual(ex.io.Worker.Job(JobSpec), M.ReturnOf(ex.io.Worker.job, .{ ?*ex.io.Worker, JobSpec }));
     try expectNamedMethod(Channel, "send", .{ *Channel, u32 });
     try expectNamedMethod(Channel, "receive", .{*Channel});
@@ -381,38 +429,91 @@ test "scheduler and owner sender methods have named result types" {
     try t.expectEqual(S.Shared, ex.Shared(S));
 }
 
-test "deferred upstream stages use the same type naming as fluent senders" {
-    const Callback = struct {
-        pub fn call(_: @This(), _: anytype) void {}
+test "completion axes survive transparent adaptors and combine independently" {
+    const ContextBound = struct {
+        pub const Values = ex.Values(.{});
+        pub const completion_behaviour: ex.CompletionBehaviour = .{
+            .timing = .deferred,
+            .affinity = .same_context,
+            .topology = .dynamic,
+        };
+        fn discard() void {}
     };
-    const Factory = struct {
-        pub fn call(_: @This(), _: anytype) ex.Just(.{}) {
-            return ex.just(.{});
-        }
-    };
-    const Input = ex.Upstream;
-    const node = ex.upstream();
-    const scheduler = ex.InlineScheduler{};
-    try t.expectEqual(Input, @TypeOf(node));
-    try t.expectEqual(Input.Then(Callback, .{}), @TypeOf(node.then(Callback, .{})));
-    try t.expectEqual(Input.UponError(Callback, .{}), @TypeOf(node.uponError(Callback, .{})));
-    try t.expectEqual(Input.UponStopped(Callback, .{}), @TypeOf(node.uponStopped(Callback, .{})));
-    try t.expectEqual(Input.LetValue(Factory, .{}), @TypeOf(node.letValue(Factory, .{})));
-    try t.expectEqual(Input.LetError(Factory, .{}), @TypeOf(node.letError(Factory, .{})));
-    try t.expectEqual(Input.LetStopped(Factory, .{}), @TypeOf(node.letStopped(Factory, .{})));
-    try t.expectEqual(Input.StartsOn(ex.InlineScheduler), @TypeOf(node.startsOn(scheduler)));
-    try t.expectEqual(Input.ContinuesOn(ex.InlineScheduler), @TypeOf(node.continuesOn(scheduler)));
-    try t.expectEqual(Input.WithStopToken, @TypeOf(node.withStopToken(.{})));
-    try t.expectEqual(Input.Retire, @TypeOf(node.retire()));
-    try t.expectEqual(Input.WithTimeout(*MockIo), @TypeOf(node.withTimeout(@as(*MockIo, undefined), 1)));
-    try t.expectEqual(Input.WithDeadline(*MockIo), @TypeOf(node.withDeadline(@as(*MockIo, undefined), .{ .nanoseconds = 1 })));
-    try t.expectEqual(Input.Bulk(Callback, .{}), @TypeOf(node.bulk(1, Callback, .{})));
-    try t.expectEqual(Input.Repeat, @TypeOf(node.repeat()));
-    try t.expectEqual(Input.RepeatUntil, @TypeOf(node.repeatUntil()));
+    comptime {
+        const query = ex.meta.getCompletionBehaviour;
+        const bound = ex.Sender(ContextBound);
+        const transformed = bound.Then(ContextBound.discard, .{});
+        const info = query(transformed, ex.Env);
+        try t.expectEqual(ContextBound.completion_behaviour, info);
+        try t.expectEqual(ex.Timing, @TypeOf(info.timing));
+        try t.expectEqual(ex.Affinity, @TypeOf(info.affinity));
+        try t.expectEqual(ex.Topology, @TypeOf(info.topology));
+        try t.expect(!info.isInline());
+        try t.expectEqual(transformed, ex.Affine(transformed));
+        const early = query(transformed.UnlessStopRequested, ex.Env);
+        try t.expectEqual(.unknown, early.timing);
+        try t.expectEqual(.same_context, early.affinity);
+        try t.expectEqual(.dynamic, early.topology);
+        try t.expectEqual(.asynchronous, info.common(.asynchronous).timing);
+        const hop = query(ex.StartsOn(ex.TrampolineScheduler, ex.Just(.{})), ex.Env);
+        try t.expectEqual(.unknown, hop.timing);
+        try t.expectEqual(.same_thread, hop.affinity);
+        try t.expect(!hop.isInline());
+        try t.expect(!hop.preservesContext());
+        const two_hops = info.followedBy(info);
+        try t.expectEqual(.unknown, two_hops.timing);
+        try t.expectEqual(.same_context, two_hops.affinity);
+    }
+}
 
-    const Empty = ex.Just(.{});
-    const Flag = ex.Just(.{bool});
-    try expectNamedMethod(Empty, "repeat", .{Empty});
-    try expectNamedMethod(Flag, "repeatUntil", .{Flag});
-    try expectNamedMethod(Empty, "withStopToken", .{ Empty, ex.StopToken });
+test "topology is local to each scope and fixed fan-out stays static" {
+    const Body = struct {
+        fn run(_: ex.AsyncScopeToken) void {}
+        fn discard() void {}
+    };
+    comptime {
+        const query = ex.getCompletionBehaviour;
+        const scope = ex.LetAsyncScope(ex.Just(.{}), Body.run, .{});
+        const scoped = scope.Then(Body.discard, .{});
+        const unannotated = @import("support.zig").AwaitStop;
+        try t.expectEqual(.dynamic, query(scoped, void).topology);
+        try t.expectEqual(.dynamic, query(ex.Retire(scoped), ex.Env).topology);
+        try t.expectEqual(.dynamic, query(ex.WithStopToken(scoped), ex.Env).topology);
+        try t.expectEqual(.static, query(ex.WithStopToken(ex.Just(.{})), ex.Env).topology);
+        try t.expect(query(ex.WithStopToken(ex.Just(.{})), ex.UnstoppableEnv).isInline());
+        try t.expectEqual(.dynamic, query(ex.Sequence(.{ unannotated, scoped }), ex.Env).topology);
+        try t.expectEqual(.dynamic, query(ex.StartsOn(ex.RunLoop.Scheduler, scoped), ex.Env).topology);
+        try t.expectEqual(.dynamic, query(ex.ContinuesOn(scoped, ex.InlineScheduler), ex.Env).topology);
+        try t.expectEqual(.static, query(ex.Repeat(scope), ex.Env).topology);
+        try t.expectEqual(.static, query(ex.WhenAll(.{ scope, unannotated }), ex.Env).topology);
+        try t.expectEqual(.static, query(ex.WhenAny(ex.Values(.{ scope, unannotated })), ex.Env).topology);
+        try t.expectEqual(.static, query(@TypeOf(makeNumber(1).letValue(makeNumber, .{})), ex.Env).topology);
+    }
+}
+
+test "repeat stores a cancellation slot only for stoppable, potentially suspending static rounds" {
+    const Probe = struct {
+        pub fn getEnv(_: *@This()) ex.Env {
+            unreachable;
+        }
+        pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{})) void {}
+        pub fn setStopped(_: *@This()) void {}
+        fn body(_: ex.AsyncScopeToken) void {}
+    };
+    const UnstoppableProbe = struct {
+        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+            unreachable;
+        }
+        pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{})) void {}
+        pub fn setStopped(_: *@This()) void {}
+    };
+    comptime {
+        const Fixed = ex.Repeat(ex.io.SleepFor(*MockIo));
+        const Dynamic = ex.Repeat(ex.LetAsyncScope(ex.Just(.{}), Probe.body, .{}));
+        const Inline = ex.Repeat(ex.Just(.{}));
+        try t.expect(@sizeOf(@FieldType(Fixed.Operation(*Probe), "cancel_slot")) > 0);
+        try t.expectEqual(void, @FieldType(Inline.Operation(*Probe), "cancel_slot"));
+        try t.expectEqual(void, @FieldType(Dynamic.Operation(*Probe), "cancel_slot"));
+        try t.expectEqual(void, @FieldType(Fixed.Operation(*UnstoppableProbe), "cancel_slot"));
+    }
 }

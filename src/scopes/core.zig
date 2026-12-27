@@ -131,7 +131,6 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
             scope: *Self,
             pub const Values = Empty;
             // Scheduling completion may report scheduler error/stopped, never task errors.
-            pub const can_error = true;
             pub fn Operation(comptime R: type) type {
                 return struct {
                     scope: *Self,
@@ -148,7 +147,7 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
                             scope.state = .joined;
                             scope.mutex.unlock();
                             const receiver = self.receiver;
-                            if (self.scheduler_error) |err| receiver.setError(err) else receiver.setValue(&.{});
+                            if (self.scheduler_error) |err| receiver.setValue(err) else receiver.setValue(&.{});
                         } else {
                             scope.state = switch (scope.state) {
                                 .unused, .open, .open_and_joining => .open_and_joining,
@@ -161,14 +160,14 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
                     }
                     fn notifyReady(waiter: *Task) void {
                         const self: *@This() = @fieldParentPtr("waiter", waiter);
-                        if (self.scheduler_error) |err| self.receiver.setError(err) else self.transfer.start();
+                        if (self.scheduler_error) |err| self.receiver.setValue(err) else self.transfer.start();
                     }
                 };
             }
             pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
                 out.* = .{ .scope = self.scope, .receiver = .init(receiver) };
                 if (out.receiver.getEnv().getStartScheduler()) |scheduler| {
-                    scheduler.schedule().connectInto(&out.transfer, out.receiver);
+                    c.connectChild(&out.transfer, scheduler.schedule(), out.receiver);
                 } else |err| {
                     // A runtime Env cannot reject connect at compile time. Still
                     // drain associations before reporting an invalid environment.

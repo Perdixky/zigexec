@@ -69,18 +69,16 @@ pub fn Slot(comptime C: type, comptime Data: type) type {
                     const Op = @This();
                     pub fn start(self: *Op) void {
                         if (self.slot.phase.cmpxchgStrong(.open, .closing, .acq_rel, .acquire)) |phase|
-                            return self.receiver.setError(if (phase == .empty) error.ResourceClosed else error.ResourceBusy);
+                            return self.receiver.setValue(if (phase == .empty) error.ResourceClosed else error.ResourceBusy);
                         core.connectChild(&self.child, self.slot.socket.close(), self);
                         self.child.start();
                     }
                     pub fn getEnv(self: *Op) core.UnstoppableEnv {
                         return self.receiver.getEnv().withStopToken(core.NeverStopToken{});
                     }
-                    pub fn setValue(self: *Op, _: *const Empty) void {
+                    pub fn setValue(self: *Op, result: anyerror!*const Empty) void {
+                        _ = result catch |err| return self.finish(.{ .err = err });
                         self.finish(.{ .value = .{} });
-                    }
-                    pub fn setError(self: *Op, err: anyerror) void {
-                        self.finish(.{ .err = err });
                     }
                     pub fn setStopped(_: *Op) void {
                         unreachable;

@@ -2,12 +2,12 @@
 
 [English](README.md) · **简体中文** · [仓库首页](../README.zh-CN.md)
 
-第一次使用可以从[快速开始](getting_started.zh-CN.md)运行一个完整程序。查函数和返回类型请看 [API 索引](reference.zh-CN.md)。已有项目请看[升级到 0.2](migration.zh-CN.md)。
+第一次使用可以从[快速开始](getting_started.zh-CN.md)运行一个完整程序。查函数和返回类型请看 [API 索引](reference.zh-CN.md)。v0.2.0 之后的接口变化见[升级指南](migration.zh-CN.md)。
 
 ## 跟踪一个值
 
 1. [组合 sender](combinators.zh-CN.md)，学习传值、错误恢复和并发汇合。
-2. [搭建数据流水线](pipelines.zh-CN.md)，观察五项输入怎样组成两个批次。
+2. 用 `letAsyncScope` 和 `spawn` [管理一组并发任务](scopes.zh-CN.md)。
 3. [跟踪所有权](lifetimes.zh-CN.md)，从连接开始，到最后一次清理回调结束。
 
 ## 按场景选指南
@@ -25,4 +25,6 @@
 
 ## 设计记录
 
-[网络接口设计](network-api-plan.zh-CN.md)和[数据流水线提案](sender-pipeline-proposal.zh-CN.md)保留了设计过程。当前接口以 [API 索引](reference.zh-CN.md)为准。
+[网络接口设计](network-api-plan.zh-CN.md)保留了设计过程。当前接口以 [API 索引](reference.zh-CN.md)为准。
+
+[异步执行提案对照](wg21.zh-CN.md)按编号整理了设计要点、实现取舍和测试证据。

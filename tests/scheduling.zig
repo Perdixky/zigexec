@@ -106,20 +106,19 @@ test "runLoop can be driven on caller thread with manual receiver" {
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), _: *const Empty) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+            _ = result catch @panic("unexpected error");
             self.called = true;
             self.loop.finish();
-        }
-        pub fn setError(_: *@This(), _: anyerror) void {
-            @panic("unexpected error");
         }
         pub fn setStopped(_: *@This()) void {
             @panic("unexpected stopped");
         }
     };
     var receiver: Receiver = .{ .loop = &loop };
-    var operation: ex.Connection(@TypeOf(loop.getScheduler().schedule()), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&operation, loop.getScheduler().schedule(), &receiver);
+    var sender = loop.getScheduler().schedule();
+    var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
+    ex.connectInto(&operation, &sender, &receiver);
     operation.start();
     try testing.expect(!receiver.called);
     loop.run();
@@ -200,10 +199,12 @@ test "finish drains jobs queued before run and closes further submissions" {
     var loop: ex.RunLoop = .{};
     var left: Capture = .{};
     var right: Capture = .{};
-    var first: ex.Connection(@TypeOf(ex.just(.{1}).startsOn(loop.getScheduler())), @TypeOf(&left)) = undefined;
-    ex.connectInto(&first, ex.just(.{1}).startsOn(loop.getScheduler()), &left);
-    var second: ex.Connection(@TypeOf(ex.just(.{2}).startsOn(loop.getScheduler())), @TypeOf(&right)) = undefined;
-    ex.connectInto(&second, ex.just(.{2}).startsOn(loop.getScheduler()), &right);
+    var first_sender = ex.just(.{1}).startsOn(loop.getScheduler());
+    var first: ex.Connection(@TypeOf(first_sender), @TypeOf(&left)) = undefined;
+    ex.connectInto(&first, &first_sender, &left);
+    var second_sender = ex.just(.{2}).startsOn(loop.getScheduler());
+    var second: ex.Connection(@TypeOf(second_sender), @TypeOf(&right)) = undefined;
+    ex.connectInto(&second, &second_sender, &right);
     first.start();
     second.start();
     loop.finish();
@@ -228,31 +229,32 @@ test "startsOn propagates start_scheduler into child environment" {
         pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
             return .{};
         }
-        pub fn setValue(self: *@This(), values: *const ex.Values(.{bool})) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{bool})) void {
+            const values = result catch |err| {
+                std.debug.panic("unexpected error {s}", .{@errorName(err)});
+                return;
+            };
             self.saw = values[0];
             self.done.set();
-        }
-        pub fn setError(_: *@This(), err: anyerror) void {
-            std.debug.panic("unexpected error {s}", .{@errorName(err)});
         }
         pub fn setStopped(_: *@This()) void {
             @panic("unexpected stopped");
         }
     };
     var receiver: Receiver = .{};
-    const sender = ex.readEnv().then(CheckStartScheduler, .{}).startsOn(pool.getScheduler());
+    var sender = ex.readEnv().then(CheckStartScheduler, .{}).startsOn(pool.getScheduler());
     var op: ex.Connection(@TypeOf(sender), *Receiver) = undefined;
-    ex.connectInto(&op, sender, &receiver);
+    ex.connectInto(&op, &sender, &receiver);
     op.start();
     receiver.done.wait();
     try testing.expect(receiver.saw);
 
     // Pointer schedulers (with and without submit) must also work with startsOn.
     var sched = pool.getScheduler();
-    const ptr_sender = ex.readEnv().then(CheckStartScheduler, .{}).startsOn(&sched);
+    var ptr_sender = ex.readEnv().then(CheckStartScheduler, .{}).startsOn(&sched);
     var ptr_receiver: Receiver = .{};
     var ptr_op: ex.Connection(@TypeOf(ptr_sender), *Receiver) = undefined;
-    ex.connectInto(&ptr_op, ptr_sender, &ptr_receiver);
+    ex.connectInto(&ptr_op, &ptr_sender, &ptr_receiver);
     ptr_op.start();
     ptr_receiver.done.wait();
     try testing.expect(ptr_receiver.saw);

@@ -2,22 +2,21 @@
 
 [English](getting_started.md) · **简体中文** · [文档目录](README.zh-CN.md)
 
-先运行仓库里的并行计算，再把 zigexec 加到自己的应用里。以下命令适用于 Linux、Zig 0.17.1 和 zigexec 0.2.0。
+以下步骤使用 Linux、Zig 0.18.0-dev.2015+515fccac4 和 zigexec v0.3.0。从 v0.2.0 升级时，先查阅[升级指南](migration.zh-CN.md)。
 
 ## 构建仓库
 
 第一次运行可以关闭 TLS。这个示例只用线程池，无需创建 io_uring。
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
+git clone --depth 1 --branch v0.3.0 https://github.com/Perdixky/zigexec.git
 cd zigexec
-zig build --fetch=all
 zig build run -Dtls=false
 ```
 
-即使关闭 TLS，构建脚本在配置阶段仍会导入 `translate_c`。每个项目首次构建前都要预取全部依赖，避免找不到模块。
+关闭 TLS 后可以直接构建示例。启用 TLS 时，构建脚本会按需获取锁定版本的 `translate_c`。
 
-终端应打印 `3² + 4² + 5² = 50`。打开 [pipeline.zig](../examples/pipeline.zig)，按这个顺序读代码。
+终端应打印 `3² + 4² + 5² = 50`。打开 [when_all.zig](../examples/when_all.zig)，按这个顺序读代码。
 
 1. `startsOn(cpu)` 把每个平方运算交给线程池。
 2. `whenAll` 等待三个分支，按传入顺序把结果交给 `Sum`。
@@ -46,7 +45,7 @@ exe.root_module.addImport("zigexec", dep.module("zigexec"));
 
 ## 运行第一个 sender
 
-将应用入口替换为以下程序。在应用目录先运行一次 `zig build --fetch=all`，再运行 `zig build run`，应打印 `42`。
+将应用入口替换为以下程序。在应用目录运行 `zig build run`，应打印 `42`。
 
 ```zig
 const std = @import("std");

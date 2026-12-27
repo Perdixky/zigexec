@@ -1,7 +1,8 @@
+const behaviour = @import("../detail/completion_behaviour.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const c = @import("../execution/protocol.zig");
 pub const ReadEnv = struct {
-    pub const can_error = false;
+    pub const completion_behaviour: behaviour.CompletionBehaviour = .inline_completion;
     pub const Values = @Tuple(&.{c.Env});
     pub fn Operation(comptime R: type) type {
         return struct {

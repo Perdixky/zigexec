@@ -47,12 +47,14 @@ A partial read is normal. Exact reads return `UnexpectedEof` if they reach EOF b
 
 ## Work relative to a directory
 
-Open a directory with `fs.openDir(ctx, parent, path)` and borrow its `DirView` in `.letValue(...)` to call `statAt`, `renameAt`, or `unlinkAt`. To enumerate entries, use `ex.pipeline(dir.entries(.{ .worker = &worker, .scratch = &scratch }), ex.pipe.identity(), ex.sink.push(Visit, args))`. Each name borrows the enumeration buffer through its delivery and cleanup. See the [directory test](../tests/async_io.zig).
+Borrow a `DirView` from `fs.openDir(ctx, parent, path)` to call `statAt`, `renameAt` or `unlinkAt`. Keep `var cursor = dir.entries(.{ .worker = &worker, .scratch = &scratch })` in stable storage. `cursor.next()` returns a sender of `?fs.Entry`. A null entry marks EOF. Names borrow scratch space until it is refilled. See the [scan example](../tests/async_io.zig).
 
 `fs.openFile` is useful when the fd should outlive the current operation. Take its ticket into an `fs.File(C)` owner in a continuation. A separately opened file can be handed out from an `openDir` chain while the directory itself closes on cleanup. See [I/O handoffs](lifetimes.md#io-handoffs).
 
 ## Copy and poll
 
 `pipe.open(ctx, options)` returns a resource-owning sender yielding `(ReadView, WriteView)` and closes any still-open ends during cleanup (use `pipe.openInto(ctx, &reader, &writer, options)` for caller-managed owners). `io.copy(reader, writer, &scratch, .{ .max_bytes = 4096 })` reads into the supplied buffer and writes each portion before reading more. It returns the total byte count. Use `.{}` to copy until EOF. Call `writer.close()` to signal EOF to the reader once buffered data has been consumed.
+
+[The copy algorithm](../src/io/copy.zig) uses `sequenceLast` for one read, one write and the end-of-input check. Each step finishes cleanup before the next one starts, so the read and write can share the same scratch buffer. `repeatUntil` runs these steps until EOF or the byte limit. A reader must return at most the number of bytes requested. A successful `writeAll` must report the full chunk length.
 
 Use `readable` and `writable` to wait for readiness. Another task may consume that readiness before you issue the I/O, so handle `WouldBlock` on nonblocking descriptors.

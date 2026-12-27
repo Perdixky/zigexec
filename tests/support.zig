@@ -31,12 +31,13 @@ pub const IntCapture = struct {
     pub fn getEnv(_: *@This()) ex.Env {
         return .{ .allocator = std.testing.allocator };
     }
-    pub fn setValue(self: *@This(), values: *const Ints) void {
+    pub fn setValue(self: *@This(), result: anyerror!*const Ints) void {
+        const values = result catch |err| {
+            self.err = err;
+            self.completions += 1;
+            return;
+        };
         self.values = values.*;
-        self.completions += 1;
-    }
-    pub fn setError(self: *@This(), err: anyerror) void {
-        self.err = err;
         self.completions += 1;
     }
     pub fn setStopped(self: *@This()) void {

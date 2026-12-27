@@ -60,7 +60,7 @@ fn JobImpl(comptime Spec: type) type {
                 pub fn start(self: *Op) void {
                     if (self.receiver.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     if (self.sender.worker) |worker| {
-                        worker.submit(&self.task) catch |err| return self.receiver.setError(err);
+                        worker.submit(&self.task) catch |err| return self.receiver.setValue(err);
                     } else self.run();
                 }
                 fn execute(task: *ScheduleTask) void {
@@ -73,7 +73,7 @@ fn JobImpl(comptime Spec: type) type {
                     if (self.sender.worker) |worker| worker.retire();
                     self.output = result catch |err| {
                         if (token.stopRequested() or err == error.Canceled) return self.receiver.setStopped();
-                        return self.receiver.setError(err);
+                        return self.receiver.setValue(err);
                     };
                     if (token.stopRequested()) {
                         if (@hasDecl(Spec, "discard")) self.sender.spec.discard(self.output);
@@ -125,7 +125,7 @@ fn Detached(comptime Spec: type) type {
                 pub fn start(self: *Op) void {
                     const token = self.receiver.getEnv().toDynamic().stop_token;
                     if (token.stopRequested()) return self.receiver.setStopped();
-                    const state = self.sender.worker.allocator.create(State) catch |err| return self.receiver.setError(err);
+                    const state = self.sender.worker.allocator.create(State) catch |err| return self.receiver.setValue(err);
                     state.* = .{ .sender = self.sender, .receiver = self.receiver };
                     state.stop.init(token, state, State.cancel);
                     self.sender.worker.submit(&state.task) catch |err| {
@@ -220,10 +220,7 @@ test "detached blocking job publishes cancellation before retiring its result" {
         pub fn getEnv(self: @This()) core.Env {
             return .{ .stop_token = self.token };
         }
-        pub fn setValue(_: @This(), _: *const Spec.Values) void {
-            unreachable;
-        }
-        pub fn setError(_: @This(), _: anyerror) void {
+        pub fn setValue(_: @This(), _: anyerror!*const Spec.Values) void {
             unreachable;
         }
         pub fn setStopped(self: @This()) void {
@@ -239,9 +236,9 @@ test "detached blocking job publishes cancellation before retiring its result" {
     var gate = try Semaphore.init(0, 1);
     var stopped = false;
     {
-        const pending_job = detachedJob(&worker, Spec{ .entered = &entered, .gate = &gate, .discarded = &discarded });
+        var pending_job = detachedJob(&worker, Spec{ .entered = &entered, .gate = &gate, .discarded = &discarded });
         var operation: Connection(@TypeOf(pending_job), Receiver) = undefined;
-        core.connectInto(&operation, pending_job, Receiver{ .token = stop.token(), .stopped = &stopped });
+        core.connectInto(&operation, &pending_job, Receiver{ .token = stop.token(), .stopped = &stopped });
         operation.start();
         entered.run();
         _ = stop.requestStop();

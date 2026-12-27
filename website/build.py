@@ -2,6 +2,7 @@
 import hashlib
 import html
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -19,10 +20,11 @@ ASSET_VERSION = {
 REPO = "https://github.com/Perdixky/zigexec"
 VERSION = "v" + re.search(r'\.version = "([^"]+)"', (ROOT / "build.zig.zon").read_text())[1]
 ZIG = (ROOT / ".zigversion").read_text().strip()
-SOURCE = f"{REPO}/blob/{VERSION}/"
+REVISION = os.environ.get("GITHUB_SHA", "main")
+SOURCE = f"{REPO}/blob/{REVISION}/"
 SITE = "https://perdixky.github.io/zigexec/"
 GROUPS = [
-    (("Learn", "入门"), ["README", "getting_started", "combinators", "pipelines"]),
+    (("Learn", "入门"), ["README", "getting_started", "combinators", "scopes"]),
     (("Build", "实战"), ["networking", "files", "coordination"]),
     (("Reference", "参考"), ["lifetimes", "io_uring", "reference", "migration"]),
 ]
@@ -93,7 +95,8 @@ def code_blocks(body, t):
 def homepage(t, root):
     cards = [
         ("flow", "combinators", t("Composable senders", "组合任务"),
-         t("Chain transformations with <code>then</code> and start new work with <code>letValue</code>.", "用 <code>then</code> 变换值，用 <code>letValue</code> 启动下一项工作。")),
+         t("Transform values with <code>then</code> and start the next operation with <code>letValue</code>.",
+           "用 <code>then</code> 变换结果，用 <code>letValue</code> 启动下一项异步操作。")),
         ("fork", "lifetimes", t("Structured concurrency", "结构化并发"),
          t("Group tasks in a scope, propagate cancellation and wait for cleanup.", "用作用域管理子任务，传递取消请求，等清理完成再退出。")),
         ("chip", "io_uring", t("Native Linux I/O", "原生 Linux I/O"),
@@ -105,12 +108,12 @@ def homepage(t, root):
     # Excerpts come from the same sources as the full examples.
     examples = []
     for file, start, end, name, text, target in [
-        ("examples/pipeline.zig", "const work =", "    std.debug.print", t("Parallel tasks", "并行计算"),
+        ("examples/when_all.zig", "const work =", "    std.debug.print", t("Parallel tasks", "并行计算"),
          t("Square three numbers on a thread pool. <code>whenAll</code> passes the results to <code>Sum</code> in the original order, even if the workers finish out of order.",
            "三个线程池任务分别计算平方。即使完成顺序不同，<code>whenAll</code> 也会按照输入顺序把结果交给 <code>Sum</code>。"), "combinators"),
-        ("docs/pipelines.md", "const input =", "// Success", t("Data pipeline", "数据流水线"),
-         t("Take five items and group them in threes. The sink counts two batches, including the last two items flushed at the end.",
-           "取前五项，每三项组成一个批次。最后两项在输入结束时一起交付，接收端共统计到两个批次。"), "pipelines"),
+        ("examples/async_echo.zig", "return ex.sequence(.{\n", "\n        }\n    };", t("Bounded sessions", "限制并发连接"),
+         t("Each accepted connection runs in a scope. A permit returns when the session finishes cleanup.",
+           "每个连接都在作用域内独立执行，会话清理结束后归还许可。"), "scopes"),
         ("examples/io_uring.zig", "var buffer:", "    std.debug.print", t("File I/O", "文件 I/O"),
          t("Write to an anonymous file. The next sender uses the byte count from the write to read back exactly that many bytes.",
            "写入匿名文件。下一步根据实际写入的字节数，读回长度恰好相同的数据。"), "files"),
@@ -129,7 +132,7 @@ def homepage(t, root):
     return f"""<main>
     <div class="hero wrap">
       <div class="intro">
-        <div class="meta"><a href="{REPO}/releases/tag/{VERSION}"><i></i>{VERSION}</a><span>Zig {ZIG}</span><b>/</b>Linux</div>
+        <div class="meta"><a href="{REPO}/releases/tag/{VERSION}"><i></i>{t('Release','发布版')} {VERSION}</a><span>Zig {ZIG}</span><b>/</b>Linux</div>
         <h1 id="content" tabindex="-1">{t('Async execution<br>for <em>Zig.</em>','为 <em>Zig</em> 而生的<br>异步执行库')}</h1>
         <p>{t('Compose parallel tasks, timers, and Linux I/O with a single sender/receiver API.', '用同一套 sender/receiver 接口组合并行任务、定时器和 Linux 异步 I/O。')}</p>
         <div class="actions">
@@ -175,8 +178,8 @@ def homepage(t, root):
       <div class="picker" hidden></div>
       <div class="samples">{''.join(examples)}</div>
     </section>
-    <div class="band"><div class="wrap onward"><div><h2>{t('Moving to 0.2?','准备升级到 0.2？')}</h2>
-      <p>{t('Learn when a queued message changes hands and how to reuse its storage.', '了解消息何时移交所有权，以及如何复用缓冲区。')}</p></div>
+    <div class="band"><div class="wrap onward"><div><h2>{t('Upgrading from v0.2.0?', '从 v0.2.0 升级？')}</h2>
+      <p>{t('Migrate pipelines, transfer sender ownership and handle errors in receivers.', '了解如何迁移流水线、转移 sender 所有权和在 receiver 中处理错误。')}</p></div>
       <a class="button" href="{route('migration')}">{t('Migration guide','升级指南')} {icon('arrow')}</a>
     </div></div>
     </main>"""
@@ -203,11 +206,11 @@ def docs(key, t, articles, base):
             if not (ROOT / target).exists():
                 raise ValueError(f"Missing repository file {path}")
             prefix = "tree" if target.endswith("/") else "blob"
-            dest = f"{REPO}/{prefix}/{VERSION}/{target}"
+            dest = f"{REPO}/{prefix}/{REVISION}/{target}"
         elif page in articles:
             dest = base + route(page)
         else:
-            dest = f"{REPO}/blob/main/docs/{path}"
+            dest = f"{SOURCE}docs/{path}"
         return f'href="{dest}{marker}{anchor}"'
 
     body = re.sub('href="([^"]+)"', convert_link, body)
@@ -240,13 +243,13 @@ def docs(key, t, articles, base):
         <div class="chapter-panel"><nav id="chapters" aria-label="{t('Chapters','文档目录')}">{sidebar}</nav></div>
       </div>
       <article>
-        <div class="eyebrow">zigexec {VERSION}</div>
+        <div class="eyebrow">zigexec · {VERSION}</div>
         <h1 id="content" tabindex="-1">{title}</h1>
         {body}
         <nav class="pager" aria-label="{t('Related chapters','相邻章节')}">{adjacent}</nav>
       </article>
       <aside><nav class="toc" aria-label="{t('On this page','本页目录')}"><h2>{t('On this page','本页目录')}</h2>{toc}</nav>
-      <a class="source" href="{REPO}/blob/main/docs/{key}{t('.md','.zh-CN.md')}">{t('View Markdown','查看 Markdown')} {icon('external')}</a></aside>
+      <a class="source" href="{SOURCE}docs/{key}{t('.md','.zh-CN.md')}">{t('View Markdown','查看 Markdown')} {icon('external')}</a></aside>
     </main>
     <dialog closedby="any" aria-label="{label}"><search><label for="term">{icon("search")}{label}</label>
       <input id="term" type="search" autocomplete="off" autofocus>
@@ -294,8 +297,8 @@ def render(key, t, articles):
   </div>
 </header>
 {homepage(t, root) if home else docs(key, t, articles, base)}
-<footer><div class="wrap">{brand}<a href="{REPO}/blob/{VERSION}/LICENSE">MPL 2.0</a>
-<a href="{REPO}/tree/{VERSION}/benchmarks">{t('Benchmarks','性能基准')} {icon('external')}</a>
+<footer><div class="wrap">{brand}<a href="{SOURCE}LICENSE">MPL 2.0</a>
+<a href="{REPO}/tree/{REVISION}/benchmarks">{t('Benchmarks','性能基准')} {icon('external')}</a>
 <a href="{REPO}/releases">{t('Releases','版本记录')} {icon('external')}</a></div></footer>
 <div id="notice" role="status"></div>
 </body></html>"""

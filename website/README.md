@@ -17,7 +17,7 @@ Visit [localhost](http://127.0.0.1:8000/). Rebuild after edits. The generator ch
 
 Edit the matching Markdown files in [docs](../docs). Keep a title, a blank line, the language links and another blank line above the chapter. Add new bilingual chapters to `GROUPS` in [build.py](build.py). English routes start at `/` and Chinese routes at `/zh/` relative to the project site.
 
-The generator takes release and compiler versions from `build.zig.zon` and `.zigversion`. Source links target the matching release tag. Update the versioned clone commands and migration notes when releasing. Keep the code excerpts in sync with the examples.
+The release and compiler versions come from `build.zig.zon` and `.zigversion`. Source links point to the commit used by GitHub Actions (`GITHUB_SHA`) and default to `main` in local previews. The homepage extracts excerpts from the runnable programs in `examples/`. Update the versioned clone commands and migration notes when releasing.
 
 ## Publish
 

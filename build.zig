@@ -1,4 +1,5 @@
 const std = @import("std");
+const workarounds = @import("src/detail/workarounds.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -7,8 +8,13 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption(bool, "tls", tls);
     const openssl = if (tls) blk: {
-        const dependency = b.lazyDependency("translate_c", .{ .optimize = .ReleaseFast }) orelse return;
-        const bindings: @import("translate_c").Translator = .init(dependency, .{
+        // Resolve the package by hash before asking for its build script.
+        const dependency = b.dependency("translate_c", .{
+            .target = target,
+            .optimize = .ReleaseFast,
+        });
+        const translate_c = workarounds.lazyImportWorkaround(b, @This(), "translate_c") orelse unreachable;
+        const bindings: translate_c.Translator = .init(b, dependency, .{
             .c_source_file = b.path("src/net/openssl.h"),
             .target = target,
             .optimize = optimize,
@@ -41,18 +47,28 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(internal_tests).step);
 
     const error_tests = b.step("test-errors", "Verify compile-time API diagnostics");
-    const let_value_operand_error = "zigexec.letValue: expected a function, a factory struct type declaring pub fn call(self, ...), a sender value (Values, Operation(R), connectInto), or an upstream() subchain";
+    const let_value_operand_error = "zigexec.letValue: expected a function, a factory struct type declaring pub fn call(self, ...), or a sender value (Values, Operation(R), connectInto)";
     const diagnostic_cases = .{
+        .{ "sequence_container", "zigexec.sequence: expected a tuple of senders" },
+        .{ "sequence_borrow", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
+        .{ "sequence_step", "zigexec.sequence: step 1 must be a sender, got bool" },
+        .{ "variant_untagged", "zigexec.variantSender: expected a tagged union of senders" },
+        .{ "variant_field", "zigexec.variantSender: field 'invalid' must be a sender, got bool" },
+        .{ "channel_endpoint_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
         .{ "when_any_empty", "zigexec.whenAny: requires at least one sender" },
         .{ "when_any_container", "zigexec.whenAny: expected a tuple or named struct of senders" },
         .{ "when_any_sender", "zigexec.whenAny: i64 must return a sender or !sender (Values, Operation(R), connectInto); got i64" },
+        .{ "when_all_empty", "zigexec.whenAll: requires at least two senders" },
+        .{ "when_all_single", "zigexec.whenAll: requires at least two senders" },
+        .{ "when_all_with_variant_empty", "zigexec.whenAllWithVariant: requires at least two senders" },
+        .{ "when_all_with_variant_single", "zigexec.whenAllWithVariant: requires at least two senders" },
         .{ "when_all_arity", "expects 1 upstream value(s), but upstream provides 2" },
         .{ "spawn_errors", "zigexec.spawn: sender may complete with error; handle errors with an infallible uponError or letError before spawning" },
+        .{ "spawn_unhandled_result", "zigexec.spawn: sender may complete with error; handle errors with an infallible uponError or letError before spawning" },
         .{ "spawn_fallible_handler", "zigexec.spawn: sender may complete with error; handle errors with an infallible uponError or letError before spawning" },
         .{ "spawn_schedule_error", "zigexec.spawn: sender may complete with error; handle errors with an infallible uponError or letError before spawning" },
         .{ "spawn_values", "zigexec.spawn: task must complete with no values; consume results with then first" },
         .{ "wrong_input", "upstream argument 0: expected []const u8, got i64" },
-        .{ "deferred_input", "upstream argument 0: expected []const u8, got i64" },
         .{ "wrong_arity", "expects 2 upstream value(s), but upstream provides 1" },
         .{ "missing_call", "must declare pub fn call(self, ...)" },
         .{ "wrong_self", ".call first parameter (self) must be Callback, *Callback, or *const Callback; got usize" },
@@ -63,38 +79,36 @@ pub fn build(b: *std.Build) void {
         .{ "not_sender", "must return a sender or !sender (Values, Operation(R), connectInto); got i64" },
         .{ "not_body", let_value_operand_error ++ "; got comptime_int" },
         .{ "legacy_sender_operand", let_value_operand_error ++ "; got legacy_sender_operand.Legacy" },
-        .{ "sender_captures", "zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks" },
-        .{ "expression_captures", "zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks" },
-        .{ "sender_invalid_args", "zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks" },
+        .{ "sender_captures", "zigexec.letValue: sender operands require .{} args; captures belong to factory callbacks" },
+        .{ "sender_invalid_args", "zigexec.letValue: sender operands require .{} args; captures belong to factory callbacks" },
         .{ "factory_instance", "zigexec.letValue: pass the factory type as the first argument and its captures as the second" },
-        .{ "sender_type", "zigexec.letValue: pass a constructed sender/subchain value; only a factory callback is passed as a type" },
-        .{ "pipeline_source", "source must declare pull() or Item and feed(consumer)" },
-        .{ "port_direction", "zigexec.sender: expected a pull port (source), got a push port (sink)" },
-        .{ "pipeline_sink", "sink.push must return a sender with empty success values" },
-        .{ "pipeline_pipe", "pipe must declare State(Input) and init(Input)" },
-        .{ "pipeline_borrowed_finish", "sink.finish success values must survive sink cleanup; take borrowed results in the sink" },
-        .{ "pipeline_chunk_borrow", "map borrowed inputs to independent values before batching" },
-        .{ "pipeline_owned_metadata", "messagesOwned requires metadata with independent value storage" },
-        .{ "channel_writer_borrow", "use independent or transferable items, or explicitly use borrowedWriter" },
+        .{ "sender_type", "zigexec.letValue: pass a constructed sender value; only a factory callback is passed as a type" },
         .{ "repeat_values", "zigexec.repeat: expected an empty completion tuple; use then to discard values" },
         .{ "repeat_condition", "zigexec.repeatUntil: expected one bool completion value; true finishes, false repeats" },
-        .{ "repeat_one_shot", "zigexec.repeat: cannot repeat a one-shot resource-owning sender" },
+        .{ "repeat_reset", "zigexec.repeat: expected pub fn reset(self: *Op) void" },
         .{ "invalid_scope_token", "must declare pub fn tryAssociate(self) Assoc" },
         .{ "invalid_scope_association", "must satisfy P3815 scope_association (default-initializable, isEngaged, tryAssociate, take, deinit)" },
+        .{ "connect_by_value", "zigexec.connectInto: pass &sender pointing to a mutable sender variable" },
+        .{ "connect_const", "zigexec.connectInto: pass &sender pointing to a mutable sender variable" },
         .{ "receiver_env", "zigexec.receiver: provide getEnv() returning an Env" },
-        .{ "receiver_value", "zigexec.receiver: setValue must accept *const Values; copy values.* only when retaining an owned result" },
+        .{ "receiver_value", "zigexec.receiver: incompatible setValue success payload" },
+        .{ "receiver_union", "zigexec.receiver: setValue must accept an error union" },
+        .{ "sender_error_query", "zigexec.meta.canError: pass @TypeOf(result) inside setValue instead of a sender type" },
         .{ "retire_borrowed", "zigexec.retire: completion values must survive cleanup; consume borrowed views before retiring" },
         .{ "listen_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
         .{ "accept_pending_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
         .{ "permit_ticket_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
-        .{ "nested_associate_clone", "zigexec.Associated.clone: cannot clone an associated one-shot or resource-owning sender" },
+        .{ "nested_associate_clone", "zigexec.Associated.clone: cannot clone a sender with pre-connect resources" },
         .{ "channel_lease_send", "zigexec.sync.Channel.send: use sendOwned(&item) for channel_owned types" },
         .{ "channel_nested_owned_send", "zigexec.sync.Channel.send: wrap nested unique handles in a channel_owned type and use sendOwned" },
+        .{ "scope_borrow", "zigexec.letAsyncScope: consume borrowed results inside the scope before joining" },
+        .{ "bulk_width", "zigexec.parallel: width must be positive" },
+        .{ "optional_arity", "zigexec.stoppedAsOptional: expected exactly one success value" },
+        .{ "owned_metadata", "OwnedMessage requires metadata with independent value storage" },
+        .{ "owned_const_result", "zigexec.receiver: owned results require ValueRef(Values) or a by-value receiver" },
         .{ "split_owned_receive", "zigexec.split: cannot share a unique owned result; consume it before split or share a one-shot ticket" },
         .{ "channel_owned_send", "zigexec.sync.Channel.send: use sendOwned(&item) for channel_owned types" },
-        .{ "channel_send_owned_repeat", "zigexec.repeat: cannot repeat a one-shot resource-owning sender" },
         .{ "sync_wait_borrowed_union", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
-        .{ "pipe_chunk_borrowed_struct", "map borrowed inputs to independent values before batching" },
     };
     inline for (diagnostic_cases) |case| {
         const check = b.addTest(.{ .root_module = b.createModule(.{
@@ -124,14 +138,14 @@ pub fn build(b: *std.Build) void {
     const example = b.addExecutable(.{
         .name = "zigexec-example",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/pipeline.zig"),
+            .root_source_file = b.path("examples/when_all.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "zigexec", .module = mod }},
         }),
     });
     b.installArtifact(example);
-    b.step("run", "Run the parallel pipeline example").dependOn(&b.addRunArtifact(example).step);
+    b.step("run", "Run the parallel whenAll example").dependOn(&b.addRunArtifact(example).step);
     const io_example = b.addExecutable(.{
         .name = "zigexec-io-uring",
         .root_module = b.createModule(.{
@@ -152,7 +166,6 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "zigexec", .module = mod }},
         }),
     });
-    if (optimize == .fast or optimize == .small) echo_example.use_llvm = true;
     b.installArtifact(echo_example);
     const run_echo = b.addRunArtifact(echo_example);
     run_echo.addPassthruArgs();
@@ -184,14 +197,10 @@ pub fn build(b: *std.Build) void {
         queued_echo_test.addArg(mode);
         test_echo.dependOn(&queued_echo_test.step);
     }
-    const pipe_echo_test = b.addSystemCommand(&.{ "python3", "tests/tcp_echo.py" });
-    pipe_echo_test.addArtifactArg(echo_example);
-    pipe_echo_test.addArg("--pipe-accept");
-    test_echo.dependOn(&pipe_echo_test.step);
     const test_provided = b.step("test-echo-multishot", "Test provided-buffer echo and buffer exhaustion on Linux 6.0+");
     const receive_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/recv_source.zig"),
+            .root_source_file = b.path("tests/recv_loop.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "zigexec", .module = mod }},
@@ -236,6 +245,9 @@ pub fn build(b: *std.Build) void {
 }
 
 fn enableNewElfLinker(artifact: *std.Build.Step.Compile) void {
+    // Keep every project artifact on LLVM so benchmark and test codegen use
+    // the same backend as the external Zig implementations we compare with.
+    artifact.use_llvm = true;
     if (artifact.root_module.resolved_target.?.result.ofmt == .elf) {
         artifact.use_lld = false;
         artifact.use_new_linker = true;

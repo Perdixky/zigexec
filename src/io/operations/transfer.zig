@@ -43,6 +43,10 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
                 pub fn getEnv(self: *Op) core.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
+                pub fn reset(self: *Op) void {
+                    self.output = .{0};
+                }
+
                 pub fn start(self: *Op) void {
                     self.started.begin();
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
@@ -53,7 +57,7 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
                     if (file and s.offset != io.current_offset) {
                         const max = std.math.maxInt(i64);
                         if (s.offset > max or s.buffer.len - 1 > max - s.offset)
-                            return self.receiver.setError(error.InvalidOffset);
+                            return self.receiver.setValue(error.InvalidOffset);
                     }
                     self.issue();
                 }
@@ -77,16 +81,14 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     self.issue();
                 }
-                pub fn setValue(self: *Op, values: *const Values) void {
+                pub fn setValue(self: *Op, result: anyerror!*const Values) void {
+                    const values = result catch |err| return self.receiver.setValue(err);
                     const count = values[0];
-                    if (count == 0) return self.receiver.setError(if (reading) error.UnexpectedEof else error.WriteZero);
+                    if (count == 0) return self.receiver.setValue(if (reading) error.UnexpectedEof else error.WriteZero);
                     std.debug.assert(count <= self.sender.buffer.len - self.output[0]);
                     self.output[0] += count;
                     if (self.output[0] == self.sender.buffer.len) return self.receiver.setValue(&self.output);
                     (TrampolineScheduler{}).submit(&self.resume_task);
-                }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    self.receiver.setError(err);
                 }
                 pub fn setStopped(self: *Op) void {
                     self.receiver.setStopped();

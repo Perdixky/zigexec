@@ -5,10 +5,17 @@ const fluent = @import("execution/sender.zig");
 const transform = @import("algorithms/transform.zig");
 const let_algo = @import("algorithms/let.zig");
 const cb = @import("callbacks/init.zig");
+const adaptors = @import("algorithms/adaptors.zig");
+const policy = @import("algorithms/bulk_policy.zig");
 const types = @import("types.zig");
 
 pub const meta = @import("meta.zig");
 pub const Values = meta.Values;
+pub const Timing = meta.Timing;
+pub const Affinity = meta.Affinity;
+pub const Topology = meta.Topology;
+pub const CompletionBehaviour = meta.CompletionBehaviour;
+pub const getCompletionBehaviour = meta.getCompletionBehaviour;
 pub const Sender = types.Sender;
 pub const Immediate = types.Immediate;
 pub const Just = types.Just;
@@ -16,13 +23,21 @@ pub const JustError = types.JustError;
 pub const JustStopped = types.JustStopped;
 pub const ReadEnv = types.ReadEnv;
 pub const ReadAllocator = types.ReadAllocator;
+pub const UnlessStopRequested = types.UnlessStopRequested;
+pub const VariantSender = types.VariantSender;
 pub const Then = types.Then;
 pub const UponError = types.UponError;
 pub const UponStopped = types.UponStopped;
+pub const AsyncScopeToken = @import("scopes/async_scope.zig").Token;
+pub const LetAsyncScope = types.LetAsyncScope;
 pub const LetValue = types.LetValue;
 pub const LetError = types.LetError;
 pub const LetStopped = types.LetStopped;
 pub const WhenAll = types.WhenAll;
+pub const SequenceLast = types.SequenceLast;
+pub const sequenceLast = @import("algorithms/sequence.zig").sequenceLast;
+pub const Sequence = types.Sequence;
+pub const sequence = @import("algorithms/sequence.zig").sequence;
 pub const WhenAny = types.WhenAny;
 pub const Bulk = types.Bulk;
 pub const Repeat = types.Repeat;
@@ -33,12 +48,24 @@ pub const FinishWith = types.FinishWith;
 pub const Schedule = types.Schedule;
 pub const StartsOn = types.StartsOn;
 pub const ContinuesOn = types.ContinuesOn;
+pub const WriteEnv = types.WriteEnv;
+pub const Unstoppable = types.Unstoppable;
+pub const On = types.On;
+pub const OnWith = types.OnWith;
+pub const getCompletionScheduler = @import("detail/scheduled.zig").getCompletionScheduler;
+pub const Affine = types.Affine;
+pub const ScheduleFrom = types.ScheduleFrom;
+pub const StoppedAsOptional = types.StoppedAsOptional;
+pub const StoppedAsError = types.StoppedAsError;
+pub const IntoVariant = types.IntoVariant;
+pub const WhenAllWithVariant = types.WhenAllWithVariant;
+
+pub const BulkChunked = types.BulkChunked;
+pub const BulkUnchunked = types.BulkUnchunked;
 pub const Shared = types.Shared;
 pub const Associated = types.Associated;
 pub const SpawnFuture = types.SpawnFuture;
 
-pub const Upstream = @import("expressions/upstream.zig").Upstream;
-pub const upstream = @import("expressions/upstream.zig").upstream;
 pub const asSender = fluent.asSender;
 
 pub const Env = core.Env;
@@ -58,17 +85,25 @@ pub const spawnFuture = @import("consumers/spawn_future.zig").spawnFuture;
 pub const StartScheduler = @import("schedulers/start_scheduler.zig");
 pub const ScheduleTask = @import("detail/task.zig").Task;
 pub const connectInto = core.connectInto;
+pub const ValueRef = core.ValueRef;
 pub const TypedReceiver = core.TypedReceiver;
 pub const start = core.start;
+pub const DeinitStorage = core.DeinitStorage;
+pub const DeinitKind = core.DeinitKind;
 pub const CleanupContinuation = core.CleanupContinuation;
 pub const cleanupOperation = core.cleanupOperation;
 pub const cleanupOperations = core.cleanupOperations;
 pub const CleanupSequence = @import("execution/cleanup.zig").CleanupSequence;
 pub const cleanupSequence = @import("execution/cleanup.zig").cleanupSequence;
+pub const moveValue = core.moveValue;
 pub const discardSender = core.discardSender;
 
 pub fn just(values: anytype) Just(@typeInfo(@import("detail/tuple.zig").ValueTuple(@TypeOf(values))).@"struct".field_types) {
     return asSender(@import("senders/immediate.zig").just(values));
+}
+/// Create a sender by transferring the value or tuple out of mutable storage.
+pub fn justMove(source: anytype) @TypeOf(just(source.*)) {
+    return just(moveValue(source));
 }
 pub fn justError(comptime ValueTuple: type, err: anyerror) JustError(@typeInfo(ValueTuple).@"struct".field_types) {
     return asSender(@import("senders/immediate.zig").justError(ValueTuple, err));
@@ -81,6 +116,14 @@ pub fn readAllocator() ReadAllocator {
 }
 pub fn readEnv() ReadEnv {
     return asSender(@import("senders/read_env.zig").readEnv());
+}
+/// Check the receiver's stop token once, when started.
+pub fn unlessStopRequested() UnlessStopRequested {
+    return just(.{}).unlessStopRequested();
+}
+/// Connect just the active member of a tagged union of senders.
+pub fn variantSender(choice: anytype) VariantSender(@TypeOf(choice)) {
+    return .{ .inner = .{ .choice = choice } };
 }
 pub fn withStopToken(input: anytype, token: StopToken) WithStopToken(@TypeOf(input)) {
     return asSender(@import("algorithms/with_stop_token.zig").withStopToken(input, token));
@@ -99,10 +142,9 @@ pub fn uponError(input: anytype, comptime callback: anytype, args: anytype) Upon
 pub fn uponStopped(input: anytype, comptime callback: anytype, args: anytype) UponStopped(@TypeOf(input), cb.Resolved(callback, @TypeOf(args)), .{}) {
     return asSender(transform.uponStopped(input, cb.init(callback, args)));
 }
-/// After success, call a factory type or function initialized with args, bind an
-/// upstream() subchain, or start an existing sender. Subchains and senders
-/// require .{} args; an existing sender ignores upstream values. Errors/stops
-/// bypass the target.
+/// After success, invoke a factory type or function with its captured arguments
+/// followed by the input completion values. An existing sender ignores the
+/// input values. Errors and stops bypass the target.
 pub fn letValue(
     input: anytype,
     target: anytype,
@@ -110,12 +152,17 @@ pub fn letValue(
 ) LetValue(@TypeOf(input), @TypeOf(@import("algorithms/let_value.zig").capture(target, args)), .{}) {
     return asSender(@import("algorithms/let_value.zig").letValue(input, target, args));
 }
-pub fn letError(input: anytype, comptime callback: anytype, args: anytype) LetError(@TypeOf(input), cb.Resolved(callback, @TypeOf(args)), .{}) {
-    return asSender(let_algo.letError(input, cb.init(callback, args)));
+/// Bind a scope token followed by the upstream values, and await all children.
+pub fn letAsyncScope(input: anytype, target: anytype, args: anytype) LetAsyncScope(@TypeOf(input), @TypeOf(@import("algorithms/let_value.zig").captureFor("letAsyncScope", target, args)), .{}) {
+    return .{ .inner = .{ .sender = input, .callback = @import("algorithms/let_value.zig").captureFor("letAsyncScope", target, args) } };
 }
-pub fn letStopped(input: anytype, comptime callback: anytype, args: anytype) LetStopped(@TypeOf(input), cb.Resolved(callback, @TypeOf(args)), .{}) {
-    return asSender(let_algo.letStopped(input, cb.init(callback, args)));
+pub fn letError(input: anytype, target: anytype, args: anytype) LetError(@TypeOf(input), @TypeOf(@import("algorithms/let_value.zig").captureFor("letError", target, args)), .{}) {
+    return asSender(let_algo.letError(input, @import("algorithms/let_value.zig").captureFor("letError", target, args)));
 }
+pub fn letStopped(input: anytype, target: anytype, args: anytype) LetStopped(@TypeOf(input), @TypeOf(@import("algorithms/let_value.zig").captureFor("letStopped", target, args)), .{}) {
+    return asSender(let_algo.letStopped(input, @import("algorithms/let_value.zig").captureFor("letStopped", target, args)));
+}
+/// Join at least two senders and concatenate their success tuples in input order.
 pub fn whenAll(senders_tuple: anytype) WhenAll(@typeInfo(@TypeOf(senders_tuple)).@"struct".field_types) {
     const Tuple = Values(@typeInfo(@TypeOf(senders_tuple)).@"struct".field_types);
     return asSender(@import("algorithms/when_all.zig").whenAll(@as(Tuple, senders_tuple)));
@@ -149,6 +196,21 @@ pub fn finishWith(input: anytype, output: anytype) FinishWith(@TypeOf(input), @T
         .output = output,
     });
 }
+pub const writeEnv = adaptors.writeEnv;
+pub const unstoppable = adaptors.unstoppable;
+pub const on = adaptors.on;
+pub const onWith = adaptors.onWith;
+pub const affine = adaptors.affine;
+pub const scheduleFrom = adaptors.scheduleFrom;
+pub const stoppedAsOptional = adaptors.stoppedAsOptional;
+pub const stoppedAsError = adaptors.stoppedAsError;
+pub const intoVariant = adaptors.intoVariant;
+pub const whenAllWithVariant = adaptors.whenAllWithVariant;
+pub const syncWaitWithVariant = adaptors.syncWaitWithVariant;
+pub const parallel = policy.parallel;
+pub const sequenced = policy.sequenced;
+pub const bulkChunked = policy.bulkChunked;
+pub const bulkUnchunked = policy.bulkUnchunked;
 pub const associate = @import("algorithms/associate.zig").associate;
 pub const split = @import("algorithms/split.zig").split;
 pub const splitWithScheduler = @import("algorithms/split.zig").splitWithScheduler;
@@ -169,21 +231,15 @@ pub const io = @import("io/root.zig");
 pub const IoUring = @import("backends/io_uring/context.zig");
 pub const net = @import("net/root.zig");
 pub const fs = @import("fs/root.zig");
-pub const Pipeline = @import("pipeline/root.zig").Sender;
-pub const Port = @import("pipeline/port.zig");
-pub const pipeline = @import("pipeline/root.zig").sender;
-/// Compatibility alias for `pipeline(source, pipe, sink)`.
-pub const sender = pipeline;
-pub const source = @import("pipeline/source.zig");
-pub const sink = @import("pipeline/sink.zig");
 pub const time = @import("time/root.zig");
-pub const pipe = @import("pipeline/pipe.zig");
 pub const sync = @import("sync/root.zig");
 
 test {
+    _ = @import("detail/workarounds.zig");
     _ = @import("net/address_lookup.zig");
     _ = @import("net/buffer_lease.zig");
     _ = @import("net/frame_cursor.zig");
     _ = @import("net/framing.zig");
     _ = @import("io/worker.zig");
+    _ = @import("sync/wait_queue.zig");
 }

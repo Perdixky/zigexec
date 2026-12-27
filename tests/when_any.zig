@@ -18,7 +18,7 @@ test "whenAll passes separate arguments and normal then tuple return stays one v
         }
     };
     try t.expectEqual(ex.Values(.{ex.Values(.{ i64, bool })}), @TypeOf(ex.just(.{}).then(Pair, .{})).Values);
-    try t.expectEqual(Empty, @TypeOf(ex.whenAll(.{})).Values);
+    try t.expectEqual(Empty, @TypeOf(ex.whenAll(.{ ex.just(.{}), ex.just(.{}) })).Values);
 }
 
 test "whenAny returns a named tagged union of each branch completion tuple" {
@@ -151,7 +151,7 @@ test "whenAny waits for all source completions and permits root destruction" {
                 output: Values = .{42},
                 pub fn start(self: *@This()) void {
                     const thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
-                        self.receiver.setError(err);
+                        self.receiver.setValue(err);
                         return;
                     };
                     thread.detach();
@@ -170,7 +170,7 @@ test "whenAny waits for all source completions and permits root destruction" {
     };
     var published: support.Event = .{};
     var proceed: support.Event = .{};
-    const task = ex.whenAny(.{
+    var task = ex.whenAny(.{
         .source = Source{ .published = &published, .proceed = &proceed },
         .pending = support.AwaitStop{},
     });
@@ -182,14 +182,14 @@ test "whenAny waits for all source completions and permits root destruction" {
         pub fn getEnv(_: *@This()) ex.Env {
             return .{};
         }
-        pub fn setValue(self: *@This(), value: *const @TypeOf(task).Values) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const @TypeOf(task).Values) void {
+            const value = result catch {
+                defer self.completeOwnership();
+                @panic("unexpected error");
+            };
             defer self.completeOwnership();
             std.debug.assert(value[0].source[0] == 42);
             self.called.store(true, .release);
-        }
-        pub fn setError(self: *@This(), _: anyerror) void {
-            defer self.completeOwnership();
-            @panic("unexpected error");
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
@@ -203,7 +203,7 @@ test "whenAny waits for all source completions and permits root destruction" {
     const Op = Capture.Op;
     const op = try t.allocator.create(Op);
     var capture: Capture = .{ .op = op };
-    ex.connectInto(op, task, &capture);
+    ex.connectInto(op, &task, &capture);
     op.start();
     published.wait();
     const early = capture.called.load(.acquire);

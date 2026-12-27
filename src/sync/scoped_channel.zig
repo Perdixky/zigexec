@@ -16,13 +16,41 @@ pub fn View(comptime Channel: type) type {
         channel: *Channel,
         const Self = @This();
 
+        pub const AsyncPush = Channel.AsyncPush;
+        pub const AsyncPop = Channel.AsyncPop;
         pub const Send = Channel.Send;
         pub const SendOwned = Channel.SendOwned;
         pub const Receive = Channel.Receive;
-        pub const Reader = Channel.Reader;
-        pub const Writer = Channel.Writer;
-        pub const BorrowedWriter = Channel.BorrowedWriter;
+        pub const Producer = Channel.Producer;
+        pub const Consumer = Channel.Consumer;
 
+        pub fn producer(self: Self) Producer {
+            return self.channel.producer();
+        }
+        pub fn consumer(self: Self) Consumer {
+            return self.channel.consumer();
+        }
+        pub fn tryPush(self: Self, item: Channel.PushInput) Channel.TryPushError!void {
+            return self.channel.tryPush(item);
+        }
+        pub fn tryPop(self: Self) Channel.TryPopError!Channel.Value {
+            return self.channel.tryPop();
+        }
+        pub fn asyncPush(self: Self, item: Channel.PushInput) AsyncPush {
+            return self.channel.asyncPush(item);
+        }
+        pub fn asyncPop(self: Self) AsyncPop {
+            return self.channel.asyncPop();
+        }
+        pub fn isClosed(self: Self) bool {
+            return self.channel.isClosed();
+        }
+        pub fn capacity(self: Self) usize {
+            return self.channel.capacity();
+        }
+        pub fn getAllocator(self: Self) std.mem.Allocator {
+            return self.channel.getAllocator();
+        }
         pub fn send(self: Self, value: anytype) Send {
             return self.channel.send(value);
         }
@@ -37,15 +65,6 @@ pub fn View(comptime Channel: type) type {
         }
         pub fn drain(self: Self) void {
             self.channel.drain();
-        }
-        pub fn reader(self: Self) Reader {
-            return self.channel.reader();
-        }
-        pub fn writer(self: Self) Writer {
-            return self.channel.writer();
-        }
-        pub fn borrowedWriter(self: Self) BorrowedWriter {
-            return self.channel.borrowedWriter();
         }
         pub fn setPeakOccupancy(self: Self, peak: ?*std.atomic.Value(usize)) void {
             self.channel.peak_occupancy = peak;
@@ -77,20 +96,20 @@ pub fn Open(comptime Channel: type) type {
                     self.started.begin();
                     const env = self.getEnv();
                     if (env.stop_token.stopRequested()) return self.receiver.setStopped();
-                    const allocator = self.options.allocator orelse env.getAllocator() catch |err| return self.receiver.setError(err);
-                    self.channel = Channel.init(allocator, self.options.capacity) catch |err| return self.receiver.setError(err);
+                    const allocator = self.options.allocator orelse (env.getAllocator() catch |err| return self.receiver.setValue(err));
+                    self.channel = Channel.init(allocator, self.options.capacity) catch |err| return self.receiver.setValue(err);
                     self.channel.peak_occupancy = self.options.peak_occupancy;
                     self.initialized = true;
                     self.output = .{.{ .channel = &self.channel }};
                     self.receiver.setValue(&self.output);
                 }
-                pub fn cleanup(self: *Op, continuation: anytype) void {
+                // Each start creates a fresh channel, including its buffer.
+                pub const reset = deinit;
+                pub fn deinit(self: *Op) void {
                     if (self.initialized) {
                         self.initialized = false;
-                        self.channel.drain();
                         self.channel.deinit();
                     }
-                    continuation.run();
                 }
             };
         }

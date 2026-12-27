@@ -1,6 +1,7 @@
 //! Uniform continuation dispatch. Factory identity is a comptime type or
-//! function; sender and expression operands retain their runtime captures
-//! without type erasure.
+//! function. Sender operands are already constructed and ignore predecessor
+//! values, while callbacks receive captured arguments followed by predecessor
+//! values.
 const Let = @import("let.zig").Let;
 const scope = @import("let_scope.zig");
 const cb = @import("../callbacks/init.zig");
@@ -9,11 +10,11 @@ const isSender = diagnostics.isSender;
 
 pub const Kind = enum { factory, body };
 pub fn kind(comptime T: type) Kind {
-    if (scope.isExpression(T) or isSender(T)) return .body;
+    if (isSender(T)) return .body;
     if (@typeInfo(T) == .@"struct") {
         if (@hasDecl(T, "call") or @hasDecl(T, "__zigexec_call_tuple")) return .factory;
     }
-    @compileError("zigexec.letValue: expected a function, a factory struct type declaring pub fn call(self, ...), a sender value (Values, Operation(R), connectInto), or an upstream() subchain; got " ++ @typeName(T));
+    @compileError("zigexec.letValue: expected a function, a factory struct type declaring pub fn call(self, ...), or a sender value (Values, Operation(R), connectInto); got " ++ @typeName(T));
 }
 
 pub fn LetValue(comptime S: type, comptime Target: anytype, comptime arg_types: anytype) type {
@@ -24,29 +25,34 @@ pub fn LetValue(comptime S: type, comptime Target: anytype, comptime arg_types: 
     };
 }
 
-/// A type or function operand is implicitly comptime in Zig, while a
-/// sender/expression operand can carry runtime state. args initializes only
-/// factory callbacks (or binds leading parameters on a function).
-/// Single canonical target normalization rule shared by `capture`, `letValue`,
-/// `Sender.letValue`, and `Expression.letValue`.
+/// A function or callback type is implicitly comptime in Zig. Its captures
+/// initialize the callback, while sender values must be passed with `.{}`.
 pub fn capture(
     target: anytype,
     args: anytype,
 ) if (@TypeOf(target) == type) target else if (@typeInfo(@TypeOf(target)) == .@"fn") cb.Resolved(target, @TypeOf(args)) else @TypeOf(target) {
+    return captureFor("letValue", target, args);
+}
+
+pub fn captureFor(
+    comptime stage: []const u8,
+    target: anytype,
+    args: anytype,
+) if (@TypeOf(target) == type) target else if (@typeInfo(@TypeOf(target)) == .@"fn") cb.Resolved(target, @TypeOf(args)) else @TypeOf(target) {
     if (@TypeOf(target) == type) {
-        if (comptime scope.isExpression(target) or isSender(target))
-            @compileError("zigexec.letValue: pass a constructed sender/subchain value; only a factory callback is passed as a type");
-        comptime diagnostics.requireCallback(target, "letValue");
+        if (comptime isSender(target))
+            @compileError("zigexec." ++ stage ++ ": pass a constructed sender value; only a factory callback is passed as a type");
+        comptime diagnostics.requireCallback(target, stage);
         return cb.init(target, args);
     }
     if (comptime @typeInfo(@TypeOf(target)) == .@"fn") {
         return cb.init(target, args);
     }
     if (comptime kind(@TypeOf(target)) == .factory)
-        @compileError("zigexec.letValue: pass the factory type as the first argument and its captures as the second");
+        @compileError("zigexec." ++ stage ++ ": pass the factory type as the first argument and its captures as the second");
     const A = @TypeOf(args);
     if (@typeInfo(A) != .@"struct" or @typeInfo(A).@"struct".field_names.len != 0)
-        @compileError("zigexec.letValue: sender/subchain operands require .{} as args; captures belong to factory callbacks");
+        @compileError("zigexec." ++ stage ++ ": sender operands require .{} args; captures belong to factory callbacks");
     return target;
 }
 

@@ -75,11 +75,12 @@ fn ResolveImpl(comptime C: type) type {
             return struct {
                 const Collect = Job.Then(SaveAddresses, .{});
                 const Timed = time.WithOptionalDeadline(C, Collect);
+                pub const deinit_children = .{"child"};
                 sender: Self,
                 receiver: core.TypedReceiver(Values, R),
                 slot: List.Slot = .{},
                 output: Values = undefined,
-                child: core.ConnectedChild(Timed, *Op) = .{},
+                child: core.DynamicChild(Timed, *Op) = .{},
                 addresses: ?[]Address = null,
                 const Op = @This();
                 pub fn getEnv(self: *Op) core.EnvOf(R) {
@@ -89,30 +90,30 @@ fn ResolveImpl(comptime C: type) type {
                     const s = self.sender;
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     if (s.options.deadline) |deadline| if (deadline.nanoseconds <= time.Instant.now().nanoseconds)
-                        return self.receiver.setError(error.TimedOut);
-                    switch (s.endpoint_value orelse return self.receiver.setError(error.MissingEndpoint)) {
+                        return self.receiver.setValue(error.TimedOut);
+                    switch (s.endpoint_value orelse return self.receiver.setValue(error.MissingEndpoint)) {
                         .address => |address| self.save(&.{address}),
                         .name => |host| {
-                            const worker = s.options.worker orelse return self.receiver.setError(error.MissingResolverWorker);
+                            const worker = s.options.worker orelse return self.receiver.setValue(error.MissingResolverWorker);
                             const job = io.Worker.detachedJob(worker, Lookup{ .host = host, .allocator = worker.allocator }).then(SaveAddresses, .{self});
                             self.child.connect(time.withOptionalDeadline(s.context, job, s.options.deadline), self);
                             self.child.start();
                         },
                     }
                 }
-                pub fn cleanup(self: *Op, continuation: anytype) void {
+                pub const reset = deinit;
+                pub fn deinit(self: *Op) void {
                     if (self.slot.available.swap(false, .acq_rel)) self.slot.value.deinit();
-                    self.child.cleanup(continuation);
                 }
                 fn save(self: *Op, addresses: []const Address) void {
                     const allocator = self.getEnv().getAllocator() catch |err| {
                         self.releaseAddresses();
-                        return self.receiver.setError(err);
+                        return self.receiver.setValue(err);
                     };
                     const items = allocator.dupe(Address, addresses);
                     self.releaseAddresses();
                     self.slot.value = .{
-                        .items = items catch |err| return self.receiver.setError(err),
+                        .items = items catch |err| return self.receiver.setValue(err),
                         .identity = self.sender.endpoint_value.?,
                         .allocator = allocator,
                     };
@@ -132,12 +133,13 @@ fn ResolveImpl(comptime C: type) type {
                         self.sender.options.worker.?.allocator.free(addresses);
                     }
                 }
-                pub fn setValue(self: *Op, _: *const Collect.Values) void {
+                pub fn setValue(self: *Op, result: anyerror!*const Collect.Values) void {
+                    _ = result catch |err| {
+                        self.releaseAddresses();
+                        self.receiver.setValue(err);
+                        return;
+                    };
                     self.save(self.addresses.?);
-                }
-                pub fn setError(self: *Op, err: anyerror) void {
-                    self.releaseAddresses();
-                    self.receiver.setError(err);
                 }
                 pub fn setStopped(self: *Op) void {
                     self.releaseAddresses();

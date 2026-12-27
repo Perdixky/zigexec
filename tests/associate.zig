@@ -8,12 +8,12 @@ const Capture = struct {
     pub fn getEnv(_: *@This()) ex.Env {
         return .{ .start_scheduler = ex.StartScheduler.init(&inline_scheduler) };
     }
-    pub fn setValue(self: *@This(), _: *const Empty) void {
+    pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+        _ = result catch {
+            defer self.completeOwnership();
+            @panic("unexpected error");
+        };
         defer self.completeOwnership();
-    }
-    pub fn setError(self: *@This(), _: anyerror) void {
-        defer self.completeOwnership();
-        @panic("unexpected error");
     }
     pub fn setStopped(self: *@This()) void {
         defer self.completeOwnership();
@@ -56,8 +56,9 @@ test "associate is eager association, lazy execution, and directly composable by
     unused.deinit();
 
     var capture: Capture = .{};
-    var join: ex.Connection(@TypeOf(scope.join()), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, scope.join(), &capture);
+    var join_sender = scope.join();
+    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+    ex.connectInto(&join, &join_sender, &capture);
     join.start();
     try t.expect(!capture.finished);
 
@@ -81,7 +82,6 @@ test "associate refusal skips connecting child and stops; pre-close association 
         connected: *usize,
         started: *usize,
         pub const Values = ex.Values(.{i64});
-        pub const can_error = false;
         pub fn Operation(comptime R: type) type {
             return struct {
                 started: *usize,
@@ -133,18 +133,16 @@ test "associated operation retains association across downstream scheduling unti
     defer scope.deinit();
     const associated = ex.associate(ex.just(.{}), scope.getToken());
     var loop: ex.RunLoop = .{};
-    const task = associated.continuesOn(loop.getScheduler());
+    var task = associated.continuesOn(loop.getScheduler());
     const CleanupRoot = struct {
         finished: bool = false,
         cleaned: bool = false,
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .start_scheduler = ex.StartScheduler.init(&inline_scheduler) };
         }
-        pub fn setValue(self: *@This(), _: *const Empty) void {
+        pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+            _ = result catch @panic("unexpected error");
             self.finished = true;
-        }
-        pub fn setError(_: *@This(), _: anyerror) void {
-            @panic("unexpected error");
         }
         pub fn setStopped(_: *@This()) void {
             @panic("unexpected stop");
@@ -152,11 +150,12 @@ test "associated operation retains association across downstream scheduling unti
     };
     var work_capture: CleanupRoot = .{};
     var work: ex.Connection(@TypeOf(task), @TypeOf(&work_capture)) = undefined;
-    ex.connectInto(&work, task, &work_capture);
+    ex.connectInto(&work, &task, &work_capture);
     work.start();
     var joined: Capture = .{};
-    var join: ex.Connection(@TypeOf(scope.join()), @TypeOf(&joined)) = undefined;
-    ex.connectInto(&join, scope.join(), &joined);
+    var join_sender = scope.join();
+    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&joined)) = undefined;
+    ex.connectInto(&join, &join_sender, &joined);
     join.start();
     try t.expect(!joined.finished);
     loop.finish();
@@ -173,12 +172,9 @@ test "associated operation retains association across downstream scheduling unti
     try t.expect(work_capture.cleaned and joined.finished);
 }
 
-test "associated sender preserves can_error=false and supports cancellation and errors" {
+test "associated sender supports direct spawn, cancellation and errors" {
     var scope: ex.CountingScope = .{};
     defer scope.deinit();
-    const Infallible = ex.Associated(ex.Just(.{}), ex.CountingScope.Token);
-    try t.expect(!Infallible.can_error);
-    try t.expect(Infallible.one_shot);
 
     // Direct spawn without needing a bogus uponError wrapper.
     try ex.spawn(ex.associate(ex.just(.{}), scope.getToken()), scope.getToken(), .{ .allocator = t.allocator });

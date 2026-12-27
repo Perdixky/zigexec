@@ -79,7 +79,7 @@ fn OpenImpl(comptime C: type) type {
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     var fds: [2]i32 = undefined;
                     _ = os.checked(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = self.sender.options.nonblocking })) catch |err| {
-                        return self.receiver.setError(err);
+                        return self.receiver.setValue(err);
                     };
                     self.reader.adopt(self.sender.context, fds[0]);
                     self.writer.adopt(self.sender.context, fds[1]);
@@ -90,7 +90,9 @@ fn OpenImpl(comptime C: type) type {
                     };
                     self.receiver.setValue(&self.output);
                 }
-                pub fn cleanup(self: *Op, continuation: anytype) void {
+                // Reset closes both ends before the next start creates a new pair.
+                pub const reset = deinitAsync;
+                pub fn deinitAsync(self: *Op, continuation: anytype) void {
                     if (!self.opened) return continuation.run();
                     self.opened = false;
                     self.close_after = core.CleanupContinuation.fromValue(continuation);
@@ -103,10 +105,7 @@ fn OpenImpl(comptime C: type) type {
                     pub fn getEnv(_: @This()) core.UnstoppableEnv {
                         return .{};
                     }
-                    pub fn setValue(self: @This(), _: *const Empty) void {
-                        self.advance();
-                    }
-                    pub fn setError(self: @This(), _: anyerror) void {
+                    pub fn setValue(self: @This(), _: anyerror!*const Empty) void {
                         self.advance();
                     }
                     pub fn setStopped(_: @This()) void {

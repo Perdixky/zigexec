@@ -13,7 +13,6 @@
   bulk、调度、取消包装、join、root 不再为延迟连接保留整棵上游 sender。
   `startsOn` 的任务也提前连接，真正执行仍等待调度完成。
 - `letValue` 的工厂依赖运行时输入，因此下一节点在完成回调中连接；表达式
-  `upstream()` 同样等待输入。现成 sender 形式在外层连接时构造，成功后才启动。
 - `repeat` 为再次连接保留 sender 描述。第一轮在 connect 时构造，后续轮次仍
   等上一轮执行入口全部退出后才复用存储，保留同步 trampoline 和跨线程保护。
 - scope join 与 shared 的异构等待队列只擦除队列通知入口，具体订阅 operation
@@ -55,11 +54,11 @@ guaranteed copy elision，而由显式原地构造建立地址稳定性。
 
 ```zig
 var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
-ex.connectInto(&operation, sender, &receiver);
+ex.connectInto(&operation, &sender, &receiver);
 operation.start();
 ```
 
-`ex.connect` 是相同三参数签名的别名，不再返回 operation 值。
+`sender` 必须为可变变量，连接时转移所有权。
 `meta.OperationOf(S, R)` 查询具体 raw operation；内建 sender 提供
 `Operation(R)` 与 `sender.connectInto(&child, receiver)`。
 连接后禁止移动或复制，即使尚未 start；连接不执行业务回调、不分配运行资源。

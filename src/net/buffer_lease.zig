@@ -198,14 +198,16 @@ pub const BufferLease = struct {
         return self.source != .none;
     }
 
-    pub fn take(self: *BufferLease) BufferLease {
+    pub const take = move;
+
+    pub fn move(self: *BufferLease) BufferLease {
         const moved = self.*;
         self.* = .{};
         return moved;
     }
 
     pub fn release(self: *BufferLease) void {
-        const moved = self.take();
+        const moved = self.move();
         switch (moved.source) {
             .none => {},
             .allocator => |allocator| allocator.free(moved.backing),

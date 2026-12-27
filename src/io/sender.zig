@@ -17,6 +17,7 @@ pub fn Sender(comptime ContextPointer: type, comptime kind: request.Kind) type {
         pub const Values = request.Values(kind);
         const Self = @This();
         pub fn Operation(comptime R: type) type {
+            const backend_cancel = @hasDecl(Context, "IoCancellation") and c.StopCallbackFor(R) == c.StopCallback;
             return struct {
                 context: ContextPointer,
                 receiver: c.TypedReceiver(Values, R),
@@ -24,14 +25,24 @@ pub fn Sender(comptime ContextPointer: type, comptime kind: request.Kind) type {
                 // Built once at connect (the final address); holds the only
                 // copy of the description, so start touches no extra storage.
                 node: Context.Request,
-                stop_callback: c.StopCallbackFor(R) = .{},
+                stop_callback: if (backend_cancel) Context.IoCancellation else c.StopCallbackFor(R) = if (backend_cancel) undefined else .{},
                 started: StartGuard = .{},
                 const Op = @This();
+                pub fn reset(self: *Op) void {
+                    // Completion has released the backend's intrusive links and
+                    // canceled requests. Keep the request description and wiring.
+                    self.node = .{ .description = self.node.description, .context = self, .complete = complete };
+                }
+
                 pub fn start(self: *Op) void {
                     self.started.begin();
-                    const stop_token = self.receiver.getEnv().stop_token;
-                    if (comptime @hasField(Context.Request, "cancellable")) self.node.cancellable = stop_token.stopPossible();
-                    self.stop_callback.init(stop_token, self, cancel);
+                    const env = self.receiver.getEnv();
+                    if (comptime backend_cancel) {
+                        if (!self.stop_callback.bind(self.context, &self.node, env, self, cancel)) return self.receiver.setStopped();
+                    } else {
+                        if (comptime @hasField(Context.Request, "cancellable")) self.node.cancellable = env.stop_token.stopPossible();
+                        if (!self.stop_callback.initIn(env, self, cancel)) return self.receiver.setStopped();
+                    }
                     self.context.submit(&self.node);
                 }
                 fn cancel(ctx: *anyopaque) void {
@@ -40,14 +51,14 @@ pub fn Sender(comptime ContextPointer: type, comptime kind: request.Kind) type {
                 }
                 fn complete(ctx: *anyopaque, result: request.Result) void {
                     const self: *Op = @ptrCast(@alignCast(ctx));
-                    self.stop_callback.deinit();
+                    if (comptime backend_cancel) self.stop_callback.detach(self.context, &self.node) else self.stop_callback.deinit();
                     const receiver = self.receiver;
                     switch (result) {
                         .value => |value| {
                             self.output = request.decodeValue(kind, value);
                             receiver.setValue(&self.output);
                         },
-                        .err => |err| receiver.setError(err),
+                        .err => |err| receiver.setValue(err),
                         .stopped => receiver.setStopped(),
                     }
                 }

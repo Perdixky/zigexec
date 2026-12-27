@@ -22,7 +22,7 @@ pub fn checkCall(comptime F: type, comptime Args: type, comptime stage: []const 
     if (@hasDecl(F, "__zigexec_function")) {
         const prefix_types = @typeInfo(F.__zigexec_prefix).@"struct".field_types;
         checkFunctionParameters(@TypeOf(F.__zigexec_function), prefix_types, Args, @typeName(F), stage);
-    } else {
+    } else if (!@hasDecl(F, "__zigexec_call_tuple")) {
         checkParameters(@TypeOf(F.call), Args, 1, @typeName(F) ++ ".call", stage);
     }
 }
@@ -102,7 +102,6 @@ pub fn requireSender(comptime S: type, comptime F: type, comptime stage: []const
 
 const ScopeProbeSender = struct {
     pub const Values = @Tuple(&.{i64});
-    pub const can_error = false;
     pub fn Operation(comptime R: type) type {
         _ = R;
         return struct {

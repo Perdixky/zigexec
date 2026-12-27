@@ -6,6 +6,9 @@ pub const io = std.Io.Threaded.global_single_threaded.io();
 pub const Mutex = struct {
     inner: std.Io.Mutex = .init,
 
+    pub fn tryLock(self: *Mutex) bool {
+        return self.inner.tryLock();
+    }
     pub fn lock(self: *Mutex) void {
         self.inner.lockUncancelable(io);
     }

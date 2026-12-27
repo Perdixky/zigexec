@@ -4,18 +4,20 @@ const std = @import("std");
 const c = @import("../execution/protocol.zig");
 const retainUnlessDone = @import("lifetime.zig").retainUnlessDone;
 
-pub fn StopBridge(comptime R: type, comptime initial_count: usize) type {
+/// A null count leaves delivery to the start frame. Its owner must detach
+/// the parent callback before delivering, even when all children are inline.
+pub fn StopBridge(comptime R: type, comptime initial_count: ?usize) type {
     return struct {
         stop: c.StopSource = .{},
         parent: c.StopCallbackFor(R) = .{},
-        remaining: std.atomic.Value(usize) = .init(initial_count),
+        remaining: if (initial_count == null) void else std.atomic.Value(usize) = if (initial_count) |n| .init(n) else {},
         const Self = @This();
 
         pub fn token(self: *Self) c.StopToken {
             return self.stop.token();
         }
-        pub fn bindParent(self: *Self, parent_token: anytype, context: *anyopaque, on_stop: *const fn (*anyopaque) void) void {
-            self.parent.init(parent_token, context, on_stop);
+        pub fn bindParent(self: *Self, env: c.EnvOf(R), context: *anyopaque, on_stop: *const fn (*anyopaque) void) void {
+            if (!self.parent.initIn(env, context, on_stop)) on_stop(context);
         }
         pub fn requestStop(self: *Self) void {
             _ = self.stop.requestStop();

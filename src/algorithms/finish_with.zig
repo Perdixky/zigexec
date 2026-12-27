@@ -1,7 +1,6 @@
 //! Join a producer and a consumer, allowing the consumer to finish early.
 const std = @import("std");
 const core = @import("../execution/protocol.zig");
-const traits = @import("../detail/completion_traits.zig");
 const StopBridge = @import("../detail/stop_bridge.zig").StopBridge;
 
 pub fn FinishWith(comptime Input: type, comptime Output: type) type {
@@ -11,35 +10,31 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
         input: Input,
         output: Output,
         pub const Values = Output.Values;
-        pub const can_error = traits.canError(Input) or traits.canError(Output);
-        pub const one_shot = traits.isOneShot(Input) or traits.isOneShot(Output);
 
         pub fn Operation(comptime R: type) type {
             return struct {
+                pub const deinit_children = .{ "input", "output" };
+                deinit_state: core.DeinitStorage(.{ core.RetiringChild(Input, Child(true)), core.RetiringChild(Output, Child(false)) }) = .{},
                 receiver: core.TypedReceiver(Values, R),
-                input: core.ConnectedChild(Input, Child(true)) = .{},
-                output: core.ConnectedChild(Output, Child(false)) = .{},
-                cleanup_pair: core.PairCleanup(
-                    core.ConnectedChild(Input, Child(true)),
-                    core.ConnectedChild(Output, Child(false)),
-                ) = .{},
+                input: core.RetiringChild(Input, Child(true)) = .{},
+                output: core.RetiringChild(Output, Child(false)) = .{},
                 bridge: StopBridge(R, 3) = .{},
                 winner: std.atomic.Value(bool) = .init(false),
-                result: core.Completion(Values) = undefined,
+                result: core.TypedReceiver(Values, R).Pending(false) = undefined,
                 const Op = @This();
-                pub const needs_cleanup = @TypeOf(@as(Op, undefined).cleanup_pair).needs_cleanup;
 
-                pub fn cleanup(self: *Op, continuation: anytype) void {
-                    self.cleanup_pair.run(self, "cleanup_pair", "input", "output", continuation);
+                pub fn reset(self: *Op) void {
+                    self.bridge = .{};
+                    self.winner.store(false, .monotonic);
                 }
 
                 pub fn start(self: *Op) void {
-                    self.bridge.bindParent(self.receiver.getEnv().stop_token, self, cancel);
+                    self.bridge.bindParent(self.receiver.getEnv(), self, cancel);
                     if (self.bridge.token().stopRequested()) {
                         self.result = .stopped;
                         const done = core.CleanupContinuation.init(self, finishOne);
-                        self.input.cleanup(done);
-                        self.output.cleanup(done);
+                        self.input.retire(done);
+                        self.output.retire(done);
                     } else {
                         self.input.start();
                         self.output.start();
@@ -48,23 +43,21 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
                 }
 
                 fn Child(comptime is_input: bool) type {
-                    const V = if (is_input) Input.Values else Values;
                     return struct {
+                        pub const __zigexec_repeated = core.isRepeated(R);
                         op: *Op,
                         pub fn getEnv(self: @This()) core.Env {
                             return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
                         }
-                        pub fn setValue(self: @This(), values: *const V) void {
+                        pub fn setValue(self: @This(), result: anytype) void {
+                            const values = result catch |err| return self.retire(.{ .err = .init(err) });
                             if (is_input) core.discardOwned(values);
-                            self.retire(if (is_input) null else .{ .value = values.* });
-                        }
-                        pub fn setError(self: @This(), err: anyerror) void {
-                            self.retire(.{ .err = err });
+                            self.retire(if (is_input) null else .{ .value = core.moveValue(values) });
                         }
                         pub fn setStopped(self: @This()) void {
                             self.retire(.stopped);
                         }
-                        fn retire(self: @This(), completion: ?core.Completion(Values)) void {
+                        fn retire(self: @This(), completion: ?core.TypedReceiver(Values, R).Pending(false)) void {
                             const op = self.op;
                             // Signal the other branch before cleanup, which may
                             // be waiting for cancellation of that branch.
@@ -73,11 +66,12 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
                                     op.result = result;
                                     op.bridge.requestStop();
                                 } else {
-                                    result.discardValue();
+                                    var loser = result;
+                                    loser.discardValue();
                                 }
                             }
                             const retired = core.CleanupContinuation.init(op, finishOne);
-                            if (is_input) op.input.cleanup(retired) else op.output.cleanup(retired);
+                            if (is_input) op.input.retire(retired) else op.output.retire(retired);
                         }
                     };
                 }
@@ -94,7 +88,7 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
                         self.result.discardValue();
                         return self.receiver.setStopped();
                     }
-                    self.receiver.complete(&self.result);
+                    self.result.deliver(self.receiver);
                 }
             };
         }

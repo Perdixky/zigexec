@@ -2,7 +2,6 @@
 //! return a directly composable value-owning one-shot Sender to observe its result.
 const std = @import("std");
 const blocking = @import("../detail/blocking.zig");
-const traits = @import("../detail/completion_traits.zig");
 const diagnostics = @import("../detail/diagnostics.zig");
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const c = @import("../execution/protocol.zig");
@@ -21,12 +20,12 @@ pub fn SpawnFuture(comptime S: type, comptime Token: type) type {
         const Self = @This();
         const Phase = enum { running, consumer_waiting, ready, consumed, abandoned };
 
-        allocator: std.mem.Allocator,
         stop_source: c.StopSource = .{},
         mutex: blocking.Mutex = .{},
         refs: usize = 2,
         phase: Phase = .running,
         result: c.Completion(ResultValues) = undefined,
+        cancel_pending: bool = false,
         waiter_ctx: ?*anyopaque = null,
         waiter_notify: ?*const fn (*anyopaque) void = null,
         destroy_fn: *const fn (*Self) void,
@@ -50,17 +49,35 @@ pub fn SpawnFuture(comptime S: type, comptime Token: type) type {
             return self.refs == 0;
         }
 
-        fn requestStop(self: *Self) void {
+        // LWG 4540. The stop request can synchronously publish a result,
+        // remove the callback and destroy the observing operation. Keep a
+        // separate reference and arbitrate with publication under the mutex.
+        fn cancel(self: *Self) void {
             self.retainRef();
+            defer self.releaseRef();
             _ = self.stop_source.requestStop();
-            self.releaseRef();
+            self.mutex.lock();
+            switch (self.phase) {
+                .running => self.cancel_pending = true,
+                .consumer_waiting => {
+                    const wake = self.waiter_notify.?;
+                    const ctx = self.waiter_ctx.?;
+                    self.phase = .abandoned;
+                    self.mutex.unlock();
+                    return wake(ctx);
+                },
+                else => {},
+            }
+            self.mutex.unlock();
         }
 
         fn abandon(self: *Self) void {
             self.mutex.lock();
-            if (self.phase == .running) self.phase = .abandoned;
+            const pending = self.phase == .running;
+            if (pending) self.phase = .abandoned;
             self.mutex.unlock();
-            self.requestStop();
+            // The observer still owns its reference throughout dispatch.
+            if (pending) _ = self.stop_source.requestStop();
             self.releaseRef();
         }
     };
@@ -69,8 +86,6 @@ pub fn SpawnFuture(comptime S: type, comptime Token: type) type {
         control: ?*Control = null,
         const Impl = @This();
         pub const Values = Wrapped.Values;
-        pub const can_error = traits.canError(Wrapped);
-        pub const one_shot = true;
         pub const SharedControl = Control;
 
         /// Abandon an unconnected future: requests cancellation of the background
@@ -112,6 +127,12 @@ pub fn SpawnFuture(comptime S: type, comptime Token: type) type {
                         self.finish(ctrl);
                         return;
                     }
+                    if (ctrl.cancel_pending) {
+                        ctrl.phase = .abandoned;
+                        ctrl.mutex.unlock();
+                        self.result = .stopped;
+                        return self.finish(ctrl);
+                    }
                     ctrl.phase = .consumer_waiting;
                     ctrl.waiter_ctx = self;
                     ctrl.waiter_notify = notifyReady;
@@ -120,13 +141,13 @@ pub fn SpawnFuture(comptime S: type, comptime Token: type) type {
 
                 fn onStop(ctx: *anyopaque) void {
                     const self: *Op = @ptrCast(@alignCast(ctx));
-                    if (self.control) |ctrl| ctrl.requestStop();
+                    if (self.control) |ctrl| ctrl.cancel();
                 }
 
                 fn notifyReady(ctx: *anyopaque) void {
                     const self: *Op = @ptrCast(@alignCast(ctx));
                     const ctrl = self.control.?;
-                    self.result = ctrl.result;
+                    self.result = if (ctrl.phase == .abandoned) .stopped else ctrl.result;
                     self.finish(ctrl);
                 }
 
@@ -137,12 +158,11 @@ pub fn SpawnFuture(comptime S: type, comptime Token: type) type {
                     self.receiver.complete(&self.result);
                 }
 
-                pub fn cleanup(self: *Op, continuation: anytype) void {
+                pub fn deinit(self: *Op) void {
                     if (self.control) |ctrl| {
                         self.control = null;
                         ctrl.abandon();
                     }
-                    continuation.run();
                 }
             };
         }
@@ -184,19 +204,17 @@ pub fn spawnFuture(sender: anytype, token: anytype, env: anytype) !SpawnFuture(@
 
     const Node = struct {
         control: Control,
-        env: E,
+        env: @TypeOf(env),
         association: Association,
         operation: Connection(Inner, *@This()) = undefined,
         const Self = @This();
 
         pub fn getEnv(self: *Self) E {
-            return self.env;
+            return @import("../execution/environment.zig").normalize(self.env);
         }
-        pub fn setValue(self: *Self, values: *const Wrapped.Values) void {
-            self.completeBackground(.{ .value = values.* });
-        }
-        pub fn setError(self: *Self, err: anyerror) void {
-            self.completeBackground(.{ .err = err });
+        pub fn setValue(self: *Self, result: anyerror!c.ValueRef(Wrapped.Values)) void {
+            const values = result catch |err| return self.completeBackground(.{ .err = err });
+            self.completeBackground(.{ .value = c.moveValue(values) });
         }
         pub fn setStopped(self: *Self) void {
             self.completeBackground(.stopped);
@@ -235,7 +253,7 @@ pub fn spawnFuture(sender: anytype, token: anytype, env: anytype) !SpawnFuture(@
         fn destroy(ctrl: *Control) void {
             const node: *Self = @fieldParentPtr("control", ctrl);
             var assoc = node.association.take();
-            const alloc = ctrl.allocator;
+            const alloc = node.getEnv().allocator.?;
             // The last reference implies the background completion is published.
             // A ready or abandoned result was never handed to a receiver.
             if (ctrl.phase != .consumed) ctrl.result.discardValue();
@@ -248,14 +266,13 @@ pub fn spawnFuture(sender: anytype, token: anytype, env: anytype) !SpawnFuture(@
     const node = try allocator.create(Node);
     node.* = .{
         .control = .{
-            .allocator = allocator,
             .destroy_fn = Node.destroy,
         },
-        .env = normalized,
+        .env = env,
         .association = association.take(),
     };
-    const inner = fluent.asSender(with_stop_token.withStopToken(wrapped, node.control.stop_source.token()));
-    c.connectInto(&node.operation, inner, node);
+    var inner = fluent.asSender(with_stop_token.withStopToken(wrapped, node.control.stop_source.token()));
+    c.connectInto(&node.operation, &inner, node);
     node.operation.start(); // May complete inline; consumer ref (refs >= 1) keeps node alive.
     return .{ .inner = .{ .control = &node.control } };
 }

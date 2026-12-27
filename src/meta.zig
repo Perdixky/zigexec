@@ -2,8 +2,14 @@
 const c = @import("detail/callable.zig");
 const diagnostics = @import("detail/diagnostics.zig");
 const value_traits = @import("execution/value_traits.zig");
-const completion_traits = @import("detail/completion_traits.zig");
 
+const behaviour = @import("detail/completion_behaviour.zig");
+pub const Timing = behaviour.Timing;
+pub const Affinity = behaviour.Affinity;
+pub const Topology = behaviour.Topology;
+pub const CompletionBehaviour = behaviour.CompletionBehaviour;
+pub const getCompletionBehaviour = behaviour.getCompletionBehaviour;
+pub const deinitKind = @import("execution/cleanup.zig").deinitKind;
 pub const isSender = diagnostics.isSender;
 pub const isScopeAssociation = diagnostics.isScopeAssociation;
 pub const isScopeToken = diagnostics.isScopeToken;
@@ -12,10 +18,36 @@ pub const borrowsOperation = value_traits.borrowsOperation;
 pub const isIndependent = value_traits.isIndependent;
 pub const isTransferable = value_traits.isTransferable;
 pub const isChannelOwned = value_traits.isChannelOwned;
+pub const isOwnedValue = value_traits.isOwnedValue;
 pub const containsOwned = value_traits.containsOwned;
-pub const canError = completion_traits.canError;
-pub const isOneShot = completion_traits.isOneShot;
-pub const isCloneable = completion_traits.isCloneable;
+
+/// The outer error set of a completion or callback result. A tuple can
+/// carry error unions as ordinary data without making the operation fail.
+pub fn ErrorSet(comptime Result: type) type {
+    return switch (@typeInfo(Result)) {
+        .error_union => |info| info.error_set,
+        .error_set => Result,
+        else => error{},
+    };
+}
+
+/// Query the actual result type at the delivery site, e.g. @TypeOf(result)
+/// inside setValue. A generic receiver can see a different set on each call.
+pub fn canError(comptime Result: type) bool {
+    if (comptime isSender(Result))
+        @compileError("zigexec.meta.canError: pass @TypeOf(result) inside setValue instead of a sender type");
+    const names = @typeInfo(ErrorSet(Result)).error_set.error_names orelse return true;
+    return names.len != 0;
+}
+
+/// True when `S` genuinely supports `.clone()` (checking the underlying
+/// implementation rather than the fluent facade's forwarding method).
+pub fn isCloneable(comptime S: type) bool {
+    const Impl = if (@typeInfo(S) == .@"struct" and @hasDecl(S, "__zigexec_facade")) S.Implementation else S;
+    if (@typeInfo(Impl) != .@"struct") return false;
+    if (@hasDecl(Impl, "can_clone")) return Impl.can_clone;
+    return @hasDecl(Impl, "clone");
+}
 
 /// Build a success/argument tuple from a list of types: Values(.{i64, bool}).
 pub fn Values(comptime types: anytype) type {

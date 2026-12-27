@@ -1,8 +1,8 @@
 //! P3149 + P3815 `associate`: eagerly associates a sender with a scope token
-//! and returns a directly composable value-owning one-shot Sender.
+//! and holds that association until operation cleanup.
 const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const traits = @import("../detail/completion_traits.zig");
 const diagnostics = @import("../detail/diagnostics.zig");
+const behaviour = @import("../detail/completion_behaviour.zig");
 const c = @import("../execution/protocol.zig");
 const fluent = @import("../execution/sender.zig");
 
@@ -15,9 +15,11 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
         association: Association,
         const Impl = @This();
         pub const Values = Wrapped.Values;
-        pub const can_error = traits.canError(Wrapped);
-        pub const one_shot = true;
-        pub const can_clone = !traits.isOneShot(Wrapped) and !c.senderNeedsDiscard(Wrapped);
+        pub fn getCompletionBehaviour(comptime E: type) behaviour.CompletionBehaviour {
+            // A rejected association stops immediately.
+            return behaviour.getCompletionBehaviour(Wrapped, E).common(.inline_completion);
+        }
+        pub const can_clone = !c.senderNeedsDiscard(Wrapped);
 
         /// Release an unconnected association (for example in `defer`/`errdefer`),
         /// together with any pre-connect resources owned by the wrapped sender.
@@ -38,10 +40,10 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
         }
         /// Acquire an independent association on the same scope, mirroring
         /// C++ P3149 copy construction of an associated sender. Rejected at
-        /// compile time when the wrapped sender is one-shot or owns resources.
+        /// compile time when the wrapped sender owns pre-connect resources.
         pub fn clone(self: *const Impl) Impl {
             if (comptime !can_clone)
-                @compileError("zigexec.Associated.clone: cannot clone an associated one-shot or resource-owning sender");
+                @compileError("zigexec.Associated.clone: cannot clone a sender with pre-connect resources");
             return .{ .wrapped = self.wrapped, .association = self.association.tryAssociate() };
         }
 
@@ -64,7 +66,7 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
                     after.run();
                 }
 
-                pub fn cleanup(self: *Op, continuation: anytype) void {
+                pub fn deinitAsync(self: *Op, continuation: anytype) void {
                     if (!self.association.isEngaged()) return continuation.run();
                     if (comptime child_needs_cleanup) {
                         self.cleanup_after = c.CleanupContinuation.fromValue(continuation);
@@ -74,6 +76,10 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
                         assoc.deinit();
                         continuation.run();
                     }
+                }
+                pub fn reset(self: *Op, after: c.CleanupContinuation) void {
+                    if (!self.association.isEngaged()) return after.run();
+                    c.resetOperation(&self.child, after);
                 }
                 pub fn start(self: *Op) void {
                     self.started.begin();
@@ -96,7 +102,7 @@ pub fn Associated(comptime S: type, comptime Token: type) type {
 }
 
 /// P3149 + P3815 `associate`: eagerly acquire a scope association without
-/// allocating or starting, returning a directly composable one-shot sender.
+/// allocating or starting the wrapped sender.
 pub fn associate(sender: anytype, token: anytype) Associated(@TypeOf(sender), @TypeOf(token)) {
     comptime diagnostics.requireScopeToken(@TypeOf(token), "associate");
     var wrapped = token.wrap(sender);

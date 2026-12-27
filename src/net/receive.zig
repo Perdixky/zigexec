@@ -1,14 +1,14 @@
 //! Network connection receive scheduling operations, separated from
 //! connection ownership and framing cursor logic.
 const std = @import("std");
+const IoUring = @import("../backends/io_uring/context.zig");
+const stopRequested = @import("../io/resource.zig").stopRequested;
 const fluent = @import("../execution/sender.zig");
 const io = @import("../io/root.zig");
 const core = @import("../execution/protocol.zig");
 const message = @import("message.zig");
 const framing = @import("framing.zig");
 const tls = @import("tls.zig");
-const frame_cursor = @import("frame_cursor.zig");
-const PooledSource = @import("pooled_source.zig").PooledSource;
 const Address = @import("endpoint.zig").Address;
 const linux = std.os.linux;
 const Count = @Tuple(&.{usize});
@@ -19,11 +19,8 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
     const Frame = message.Message(F.Metadata);
     const Received = message.Received(F.Metadata);
     const Frames = @Tuple(&.{?Frame});
-    const Cursor = if (stream) frame_cursor.FrameCursor(F) else void;
 
     return struct {
-        pub const Consumed = if (stream) Cursor.CommitToken else void;
-
         pub const ReadBytes = struct {
             owner: *Owner,
             buffer: []u8,
@@ -35,6 +32,9 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                     child: core.OperationOf(fluent.Sender(Read), *@This()) = undefined,
                     result: Count = undefined,
                     const Op = @This();
+                    pub fn ioReactor(self: *const Op) ?*IoUring {
+                        return self.sender.owner.ioReactor();
+                    }
                     pub fn getEnv(self: *Op) core.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
@@ -43,12 +43,10 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                         core.connectChild(&self.child, fluent.asSender(Read{ .owner = self.sender.owner, .options = .{}, .storage = self.sender.buffer }), self);
                         self.child.start();
                     }
-                    pub fn setValue(self: *Op, values: *const Frames) void {
+                    pub fn setValue(self: *Op, outcome: anyerror!*const Frames) void {
+                        const values = outcome catch |err| return self.receiver.setValue(err);
                         self.result = .{if (values[0]) |frame| frame.payload.len else 0};
                         self.receiver.setValue(&self.result);
-                    }
-                    pub fn setError(self: *Op, err: anyerror) void {
-                        self.receiver.setError(err);
                     }
                     pub fn setStopped(self: *Op) void {
                         self.receiver.setStopped();
@@ -59,26 +57,6 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                 out.* = .{ .sender = self, .receiver = .init(receiver) };
             }
         };
-
-        pub const Producer = struct {
-            owner: *Owner,
-            options: message.ReceiveOptions,
-            active: bool = false,
-            pending: ?Consumed = null,
-            pub fn pull(self: *@This()) fluent.Sender(Read) {
-                return fluent.asSender(Read{ .owner = self.owner, .held = &self.active, .options = self.options, .pending = &self.pending });
-            }
-            pub fn commitItem(self: *@This()) void {
-                const data = &self.owner.slot.data;
-                if (stream) data.receive.commit(self.pending.?, null) else data.pending_datagram = null;
-                self.pending = null;
-            }
-            pub fn finish(self: *@This()) void {
-                if (self.active) self.owner.slot.data.reader.store(false, .release);
-            }
-        };
-
-        pub const Source = PooledSource(Owner, Producer, Read, Consumed);
 
         pub const ReceiveInto = struct {
             owner: *Owner,
@@ -92,6 +70,9 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                     child: core.OperationOf(fluent.Sender(Read), *@This()) = undefined,
                     result: Values = undefined,
                     const Op = @This();
+                    pub fn ioReactor(self: *const Op) ?*IoUring {
+                        return self.sender.owner.ioReactor();
+                    }
                     pub fn getEnv(self: *Op) core.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
@@ -100,15 +81,10 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                         core.connectChild(&self.child, fluent.asSender(Read{ .owner = s.owner, .storage = s.storage, .options = s.options }), self);
                         self.child.start();
                     }
-                    pub fn setValue(self: *Op, value: *const Frames) void {
-                        self.result = .{if (value[0]) |frame|
-                            if (frame.context.end_of_message and frame.context.message_id == null) .{ .message = frame } else .{ .fragment = frame }
-                        else
-                            .eof};
+                    pub fn setValue(self: *Op, outcome: anyerror!*const Frames) void {
+                        const value = outcome catch |err| return self.receiver.setValue(err);
+                        self.result = .{Received.fromFrame(value[0])};
                         self.receiver.setValue(&self.result);
-                    }
-                    pub fn setError(self: *Op, err: anyerror) void {
-                        self.receiver.setError(err);
                     }
                     pub fn setStopped(self: *Op) void {
                         self.receiver.setStopped();
@@ -124,9 +100,7 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
             owner: *Owner,
             options: message.ReceiveOptions,
             storage: ?[]u8 = null,
-            held: ?*bool = null,
             chunk: ?*[]const u8 = null,
-            pending: ?*?Consumed = null,
             pub const Values = Frames;
             pub fn Operation(comptime R: type) type {
                 return struct {
@@ -146,24 +120,33 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                         datagram: core.OperationOf(io.RecvMsg(C), *Op),
                     } = undefined,
                     const Op = @This();
+                    pub fn ioReactor(self: *const Op) ?*IoUring {
+                        return self.sender.owner.ioReactor();
+                    }
                     pub fn getEnv(self: *Op) core.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
+                    pub fn reset(self: *Op) void {
+                        self.acquired = false;
+                        if (comptime !stream) self.address = .{};
+                    }
+
                     pub fn start(self: *Op) void {
                         const data = &self.sender.owner.slot.data;
-                        const already = self.sender.chunk != null or if (self.sender.held) |held| held.* else false;
-                        if (!already) {
-                            if (data.reader.swap(true, .acq_rel)) return self.receiver.setError(error.ResourceBusy);
-                            if (self.sender.held) |held| held.* = true else self.acquired = true;
+                        // Borrowed reads hold the reader lock through downstream
+                        // cleanup. Caller-owned storage only needs it during I/O.
+                        if (self.sender.storage != null) {
+                            if (data.reader.swap(true, .acq_rel)) return self.receiver.setValue(error.ResourceBusy);
+                            self.acquired = true;
                         }
                         self.next();
                     }
                     fn next(self: *Op) void {
                         while (true) {
-                            if (self.getEnv().stop_token.stopRequested()) return self.finish(.stopped);
+                            if (stopRequested(self.getEnv())) return self.finish(.stopped);
                             const slot = &self.sender.owner.slot;
                             const data = &slot.data;
-                            if (data.terminal.load(.acquire)) return self.finish(.{ .err = error.ConnectionTerminated });
+                            if (data.terminal.load(.acquire)) return self.finish(.{ .err = data.receive_failure orelse error.ConnectionTerminated });
                             if (comptime !stream) return self.datagram(slot.context(), slot.fd());
                             const cursor = &data.receive;
                             const step = cursor.step(
@@ -177,10 +160,7 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                             };
                             switch (step) {
                                 .frame => |decoded| {
-                                    if (self.sender.pending) |pending_item|
-                                        pending_item.* = decoded.commit
-                                    else
-                                        cursor.commit(decoded.commit, self.sender.chunk);
+                                    cursor.commit(decoded.commit, self.sender.chunk);
                                     return self.finish(.{ .value = .{decoded.message} });
                                 },
                                 .eof => return self.finish(.{ .value = .{null} }),
@@ -224,17 +204,6 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                         if (comptime stream) unreachable;
                         if (self.sender.options.partial) return self.finish(.{ .err = error.PartialDatagramUnsupported });
                         const data = &self.sender.owner.slot.data;
-                        if (data.pending_datagram) |retained| {
-                            var frame = retained;
-                            if (self.sender.storage) |storage| {
-                                const count = @min(storage.len, retained.payload.len);
-                                @memcpy(storage[0..count], retained.payload[0..count]);
-                                frame.payload = storage[0..count];
-                                frame.context.truncated = retained.context.truncated or count != retained.payload.len;
-                                data.pending_datagram = null;
-                            }
-                            return self.finish(.{ .value = .{frame} });
-                        }
                         self.target = if (self.sender.storage) |storage| storage[0..@min(storage.len, data.config.max_message_bytes)] else blk: {
                             data.receive.resize(data.allocator, data.config.max_message_bytes) catch |err| return self.finish(.{ .err = err });
                             break :blk data.receive.items;
@@ -245,7 +214,11 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                         core.connectChild(&self.child.datagram, io.recvmsg(ctx, fd, &self.header), self);
                         self.child.datagram.start();
                     }
-                    pub fn setValue(self: *Op, values: *const Count) void {
+                    pub fn setValue(self: *Op, result: anyerror!*const Count) void {
+                        const values = result catch |err| {
+                            if (stream) self.failStream(err) else self.finish(.{ .err = err });
+                            return;
+                        };
                         const count = values[0];
                         if (stream) {
                             const cursor = &self.sender.owner.slot.data.receive;
@@ -265,16 +238,12 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                         self.address.len = self.header.namelen;
                         const peer = if (self.address.len == 0) null else Address.decode(&self.address) catch |err| return self.finish(.{ .err = err });
                         const frame: Frame = .{ .payload = self.target[0..@min(count, self.target.len)], .context = .{ .peer = peer, .truncated = self.header.flags & linux.MSG.TRUNC != 0 } };
-                        if (self.sender.storage == null) self.sender.owner.slot.data.pending_datagram = frame;
                         self.finish(.{ .value = .{frame} });
                     }
                     fn failStream(self: *Op, err: anyerror) void {
                         const slot = &self.sender.owner.slot;
                         slot.data.poison(slot.fd());
                         self.finish(.{ .err = err });
-                    }
-                    pub fn setError(self: *Op, err: anyerror) void {
-                        if (stream) self.failStream(err) else self.finish(.{ .err = err });
                     }
                     pub fn setStopped(self: *Op) void {
                         self.finish(.stopped);

@@ -181,13 +181,13 @@ pub fn Preconnection(comptime F: type) type {
                             if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                             const s = self.sender;
                             const options = s.config.options;
-                            self.target = (if (listening) options.local else options.remote) orelse return self.receiver.setError(error.MissingEndpoint);
-                            s.config.validate(listening, self.target) catch |err| return self.receiver.setError(err);
+                            self.target = (if (listening) options.local else options.remote) orelse return self.receiver.setValue(error.MissingEndpoint);
+                            s.config.validate(listening, self.target) catch |err| return self.receiver.setValue(err);
                             if (comptime !owned) {
                                 if (comptime listening) {
-                                    listener.reserveSlot(s.output) catch |err| return self.receiver.setError(err);
+                                    listener.reserveSlot(s.output) catch |err| return self.receiver.setValue(err);
                                 } else {
-                                    connection.reserveSlot(s.output) catch |err| return self.receiver.setError(err);
+                                    connection.reserveSlot(s.output) catch |err| return self.receiver.setValue(err);
                                 }
                             }
                             if (self.expired()) return self.finish(.{ .err = error.TimedOut });
@@ -205,7 +205,25 @@ pub fn Preconnection(comptime F: type) type {
                             };
                             self.remoteReady();
                         }
-                        pub fn cleanup(self: *Op, continuation: anytype) void {
+                        // Only a locally owned socket requires an asynchronous close.
+                        pub const needs_cleanup = owned;
+                        pub const reset = if (owned) resetOwned else rewind;
+                        fn rewind(self: *Op) void {
+                            self.* = .{ .sender = self.sender, .receiver = self.receiver };
+                        }
+                        fn resetOwned(self: *Op, after: core.CleanupContinuation) void {
+                            self.index = 0;
+                            self.eligible = false;
+                            self.list = null;
+                            if (comptime !listening) {
+                                self.local_list = null;
+                                self.binding_index = 0;
+                                self.resolving_local = false;
+                            }
+                            if (comptime has_tls) self.secure = null;
+                            self.deinitAsync(after);
+                        }
+                        pub fn deinitAsync(self: *Op, continuation: anytype) void {
                             if (comptime !owned) return continuation.run();
                             if (!self.opened) return continuation.run();
                             self.opened = false;
@@ -377,11 +395,7 @@ pub fn Preconnection(comptime F: type) type {
                             pub fn getEnv(_: @This()) core.UnstoppableEnv {
                                 return .{};
                             }
-                            pub fn setValue(self: @This(), _: *const Empty) void {
-                                const after = self.op.close_after;
-                                after.run();
-                            }
-                            pub fn setError(self: @This(), _: anyerror) void {
+                            pub fn setValue(self: @This(), _: anyerror!*const Empty) void {
                                 const after = self.op.close_after;
                                 after.run();
                             }
@@ -394,7 +408,12 @@ pub fn Preconnection(comptime F: type) type {
                             pub fn getEnv(self: @This()) core.EnvOf(R) {
                                 return self.op.getEnv();
                             }
-                            pub fn setValue(self: @This(), values: *const ResolveOp.Values) void {
+                            pub fn setValue(self: @This(), result: anyerror!*const ResolveOp.Values) void {
+                                const values = result catch |err| {
+                                    self.op.pending_result = .{ .err = err };
+                                    core.cleanupOperation(&self.op.child.resolver, core.CleanupContinuation.init(self.op, onResolved));
+                                    return;
+                                };
                                 const addresses = values[0].take() catch unreachable;
                                 if (comptime !listening) {
                                     if (self.op.resolving_local) self.op.local_list = addresses else self.op.list = addresses;
@@ -402,10 +421,6 @@ pub fn Preconnection(comptime F: type) type {
                                     self.op.list = addresses;
                                 }
                                 self.op.pending_result = .{ .value = .{} };
-                                core.cleanupOperation(&self.op.child.resolver, core.CleanupContinuation.init(self.op, onResolved));
-                            }
-                            pub fn setError(self: @This(), err: anyerror) void {
-                                self.op.pending_result = .{ .err = err };
                                 core.cleanupOperation(&self.op.child.resolver, core.CleanupContinuation.init(self.op, onResolved));
                             }
                             pub fn setStopped(self: @This()) void {
@@ -430,11 +445,9 @@ pub fn Preconnection(comptime F: type) type {
                             pub fn getEnv(self: @This()) core.EnvOf(R) {
                                 return self.op.getEnv();
                             }
-                            pub fn setValue(self: @This(), _: *const Empty) void {
+                            pub fn setValue(self: @This(), result: anyerror!*const Empty) void {
+                                _ = result catch |err| return self.retire(.{ .err = err });
                                 self.retire(.{ .value = .{} });
-                            }
-                            pub fn setError(self: @This(), err: anyerror) void {
-                                self.retire(.{ .err = err });
                             }
                             pub fn setStopped(self: @This()) void {
                                 self.retire(.stopped);
@@ -460,11 +473,9 @@ pub fn Preconnection(comptime F: type) type {
                             pub fn getEnv(self: @This()) core.EnvOf(R) {
                                 return self.op.getEnv();
                             }
-                            pub fn setValue(self: @This(), _: *const tls.Drive(C).Values) void {
+                            pub fn setValue(self: @This(), result: anyerror!*const tls.Drive(C).Values) void {
+                                _ = result catch |err| return self.retire(.{ .err = err });
                                 self.retire(.{ .value = .{} });
-                            }
-                            pub fn setError(self: @This(), err: anyerror) void {
-                                self.retire(.{ .err = err });
                             }
                             pub fn setStopped(self: @This()) void {
                                 self.retire(.stopped);

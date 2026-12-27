@@ -7,6 +7,7 @@ pub const Control = control.Control;
 pub const Owner = control.Owner;
 pub const Guard = guard_mod.Guard;
 pub const guard = guard_mod.guard;
+pub const stopRequested = guard_mod.stopRequested;
 pub const Acquired = scoped_mod.Acquired;
 pub const Ticket = scoped_mod.Ticket;
 pub const Expose = scoped_mod.Expose;

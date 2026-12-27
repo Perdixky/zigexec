@@ -27,66 +27,46 @@ const P = @TypeOf(pc);
 const Listener = P.ListenerView(*ex.IoUring);
 const Stream = P.ConnectionView(*ex.IoUring);
 
-fn payload(frame: Stream.Message) []const u8 {
-    return frame.payload;
+fn more() bool {
+    return false;
 }
-fn echo(stream: Stream) ex.Pipeline(Stream.Messages, ex.pipe.Map(payload, .{}), Stream.MessageSink)
-    .LetValue(Stream.ShutdownWrite, .{})
-{
-    return ex.pipeline(stream.messages(.{}), ex.pipe.map(payload, .{}), stream.messageSink())
+
+const Step = union(enum) {
+    eof: ex.Just(.{bool}),
+    send: Stream.Send.Then(more, .{}),
+};
+
+fn reply(stream: Stream, item: Stream.Borrowed) ex.VariantSender(Step) {
+    const frame = item.frame() orelse return ex.variantSender(Step{ .eof = ex.just(true) });
+    return ex.variantSender(Step{ .send = stream.send(frame.payload, .{}).then(more, .{}) });
+}
+
+const Echo = Stream.Receive.LetValue(reply, .{Stream}).RepeatUntil;
+fn echo(stream: Stream) Echo.LetValue(Stream.ShutdownWrite, .{}) {
+    return stream.receive(.{})
+        .letValue(reply, .{stream})
+        .repeatUntil()
         .letValue(stream.shutdownWrite(), .{});
 }
-fn printError(err: anyerror) void {
+
+fn logError(err: anyerror) void {
     std.debug.print("session error: {s}\n", .{@errorName(err)});
 }
 
-fn spawnOne(sessions: *ex.CountingScope, env: ex.Env, ticket: Listener.PendingTicket) !void {
+fn spawnOne(sessions: ex.AsyncScopeToken, ticket: Listener.PendingTicket) !void {
     var pending = try ticket.take();
     errdefer pending.deinit();
-
-    const session = pending.open()
-        .letValue(echo, .{})
-        .uponError(printError, .{});
-
-    try ex.spawn(session, sessions.getToken(), env);
+    try sessions.spawn(pending.open().letValue(echo, .{}).uponError(logError, .{}));
 }
 
-fn closeAndJoin(sessions: *ex.CountingScope) ex.CountingScope.Join {
-    sessions.close();
-    return sessions.join();
-}
-fn swallowJoinStopped() void {}
-fn cancelAndJoinError(sessions: *ex.CountingScope, err: anyerror) ex.CountingScope.Join
-    .UponStopped(swallowJoinStopped, .{})
-    .LetValue(ex.JustError(.{}), .{})
+fn acceptLoop(sessions: ex.AsyncScopeToken, listener: Listener)
+    Listener.AcceptPending.Then(spawnOne, .{ex.AsyncScopeToken}).Repeat
 {
-    sessions.close();
-    sessions.requestStop();
-    return sessions.join().uponStopped(swallowJoinStopped, .{}).letValue(ex.justError(ex.Values(.{}), err), .{});
-}
-fn cancelAndJoinStopped(sessions: *ex.CountingScope) ex.CountingScope.Join
-    .LetValue(ex.JustStopped(.{}), .{})
-{
-    sessions.close();
-    sessions.requestStop();
-    return sessions.join().letValue(ex.justStopped(ex.Values(.{})), .{});
+    return listener.acceptPending().then(spawnOne, .{sessions}).repeat();
 }
 
 fn run(ctx: *ex.IoUring, env: ex.Env) !void {
-    var sessions: ex.CountingScope = .{};
-    defer sessions.deinit();
-
-    const accepting = ex.upstream()
-        .letValue(Listener.acceptPending, .{})
-        .then(spawnOne, .{ &sessions, env })
-        .repeat()
-        .letValue(closeAndJoin, .{&sessions})
-        .letError(cancelAndJoinError, .{&sessions})
-        .letStopped(cancelAndJoinStopped, .{&sessions});
-
-    _ = try pc.listen(ctx, .{})
-        .letValue(accepting, .{})
-        .syncWait(env);
+    _ = try pc.listen(ctx, .{}).letAsyncScope(acceptLoop, .{}).syncWait(env);
 }
 ```
 
@@ -96,7 +76,7 @@ Set the port to `0` and read `listener.localEndpoint()` in a `.then(...)` stage 
 
 1. **Accept.** Use `listener.acceptPending()` for a one-shot ticket. Call `ticket.take()` in `then` and spawn `pending.open()` so a slow handshake stays off the accept loop.
 2. **Limit concurrency.** If needed, call `permits.acquirePermit()` before accepting. Transfer with `permit_ticket.take()` and wrap the session in `permit.hold().letValue(pending.open(), .{}).letValue(...)` so the socket closes before the permit returns.
-3. **Shut down.** Close admission with `sessions.close()`. On failure or cancellation, call `sessions.requestStop()`. Wait for every session with `sessions.join()`.
+3. **Shutdown.** The scope waits for accepted sessions on success. Error or cancellation requests stop and waits for cleanup. The executable supports `--max-connections 128` to cap active sessions and `--sessions N` to end admission.
 
 ## Choose a buffer strategy
 
@@ -108,7 +88,7 @@ Set the port to `0` and read `listener.localEndpoint()` in a `.then(...)` stage 
 | `--queue-capacity N` | Set the item limit in either queued mode. |
 | `--provided-single` or `--multishot` | Use io_uring provided buffers on receive. |
 
-`view.messagesOwned(.{})` allocates per message. `view.messagesOwnedWithPool(.{}, &pool)` copies the payload into reusable storage from an `ex.net.BufferPool`. Keep the pool and allocator alive until queues drain and all leases return. Power-of-two size classes span 64 B through 64 KiB. Larger messages go directly to the allocator. `max_per_class` limits idle blocks per class and `max_cached_bytes` caps their combined capacity. Active leases and allocator overhead are outside the budget.
+`Stream.OwnedMessage.init(allocator, frame)` copies a frame into independent storage. `initFromPool(pool, frame)` reuses buffers. Call `hold()` to retain a lease through asynchronous cleanup. Keep the pool alive until all leases return.
 
 `preferReceivePool` hints that the connection should use an io_uring provided buffer pool for plaintext reads. TLS falls back to ordinary reads. This kernel receive pool is independent of the message pool. `setReceivePool` remains an alias. If `Connection.adopt` rejects the framing configuration, the caller still owns the descriptor.
 
@@ -128,13 +108,18 @@ Each owner stays at one address until its close sender finishes. Close cancels a
 | `framing.byteStream` | Bounded fragments of an unframed stream. `view.reader()` and `view.writer()` also support `ex.io.copy`. |
 | `framing.datagram` | One native datagram per message, including empty packets. A truncated packet carries `context.truncated` and is consumed. |
 
-`view.send(payload, message_context)` completes after the whole message is submitted to the local transport. `view.receive(&buffer, .{})` copies into `buffer` and yields a `Received` union (`.message`, `.fragment`, or `.eof`) on the value channel. With length-prefixed framing, `MessageBufferTooSmall` keeps the frame pending so you can retry with a larger buffer. `view.messages(.{})` borrows a message until its processing sender and cleanup complete. One receive or message source and one write can be active on the same connection. A second operation in either direction reports `ResourceBusy`.
+`view.send(payload, message_context)` completes after the whole message is submitted to the local transport. One read and one write can run concurrently. Another operation in the same direction reports `ResourceBusy`.
 
-`messages(.{})` returns a source and `messageSink()` accepts outgoing stream payloads. For datagrams, the sink accepts a complete `Message` with its peer metadata. Use `ex.pipe.identity()` to connect a datagram listener's messages directly to its sink. Serial delivery waits for send cleanup before handing out another message. After early success with `ex.pipe.take(n)`, the same connection can read any pending suffix.
+Each receive yields one `.message`, `.fragment`, or `.eof`. Use `item.frame()` to handle messages and fragments together. Only EOF yields `null`, so an empty message or datagram is still a valid frame.
 
-For independent read and write progress, use `messagesOwned(.{})` and a session-local `ex.sync.channel(Stream.OwnedMessage, .{ .capacity = 64 })` chained with `.letValue(...)`. Feed `q.writer()` on the read branch and map `item.frame.payload` from `q.reader()` on the write branch. Ownership transfers on successful enqueue. Use `ex.whenAll(.{ read, write })` to wait for EOF to close the queue and for the writer to drain it. Use `read.finishWith(write)` (or `ex.finishWith(read, write)`) when the consumer can finish early and the reader must be canceled. The channel is automatically drained and destroyed during cleanup. Owned messages copy the payload and require independently stored metadata. See the [pipeline contracts](pipelines.md).
+- `view.receive(.{})` yields a `Stream.Borrowed`. The connection saves `Env.allocator` when it opens and reuses receive storage allocated on demand. An adopted socket uses the allocator passed to `adopt`. Keep the allocator alive through connection close. The frame stays valid during downstream processing and cleanup. It expires when the receive operation resets or retires. Process it in `then` or `letValue` and copy any data needed beyond the round.
+- `view.receiveInto(&buffer, .{})` writes into caller-owned storage and yields a `Stream.Received` that can be returned by `syncWait`. For length-prefixed messages, retry `MessageBufferTooSmall` with a larger buffer.
 
-`receive` and `messages` share decoder state and pending input. `partial = true` allows partial frames with a stable `context.message_id` and `context.end_of_message` on the last fragment. To send a length-prefixed frame in parts, provide the same `message_id` for each send, `total_bytes` on the first part, and `end_of_message` on the last. A canceled stream write that may already have emitted bytes terminates the transport.
+A successful receive consumes the frame even if the next sender fails or stops. In the example, each successful send yields `false` and EOF yields `true` to end `repeatUntil()`. Use `retire()` to release the borrow before starting a separate read in the same chain.
+
+The queued example uses `whenAll` for two branches. The reader calls `queue.asyncPush(&item)` and closes the channel at EOF. The writer repeats `queue.asyncPop()` and treats `ChannelClosed` as a normal end. Both branches use an inline scheduler. See [queued echo](../examples/async_echo.zig).
+
+`receive` and `receiveInto` share decoder state and pending input. `partial = true` allows partial frames with a stable `context.message_id` and `context.end_of_message` on the last fragment. To send a length-prefixed frame in parts, provide the same `message_id` for each send, `total_bytes` on the first part, and `end_of_message` on the last. A canceled stream write that may already have emitted bytes terminates the transport.
 
 Use `.transport = .datagram` with `framing.datagram` for UDP or Unix datagrams. A bound listener's receive returns `event.message.context.peer`. Pass this address in `.peer` when replying. For streams, `view.shutdownWrite()` half-closes the write direction and sends TLS `close_notify` when secure. Reads can continue until the peer closes.
 

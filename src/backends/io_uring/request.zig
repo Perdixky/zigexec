@@ -9,7 +9,7 @@ context: *anyopaque,
 complete: *const fn (*anyopaque, io.Result) void,
 /// Set by the submitter when a stop callback may call cancel().
 cancellable: bool = false,
-cancel_state: std.atomic.Value(u8) = .init(@intFromEnum(CancelState.idle)),
+cancel_state: std.atomic.Value(u8) = .init(@backingInt(CancelState.idle)),
 queue_link: std.SinglyLinkedList.Node = .{},
 cancel_link: std.DoublyLinkedList.Node = .{},
 // Protected by Context.mutex (only touched when canceled from another thread).

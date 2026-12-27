@@ -203,7 +203,7 @@ pub const ThreadPool = struct {
         const workers = try allocator.alignedAlloc(Worker, .fromByteUnits(std.atomic.cache_line), thread_count);
         errdefer allocator.free(workers);
         self.* = .{ .allocator = allocator, .threads = threads, .workers = workers };
-        for (workers, 0..) |*worker, i| worker.* = .{ .pool = self, .random = @as(u32, @intCast(i)) *% 0x9E3779B9 | 1 };
+        for (workers, 0..) |*worker, i| worker.* = .{ .pool = self, .random = (@as(u32, @intCast(i)) *% 0x9E3779B9) | 1 };
         var spawned: usize = 0;
         errdefer {
             self.close();

@@ -2,22 +2,21 @@
 
 **English** · [简体中文](getting_started.zh-CN.md) · [Documentation](README.md)
 
-Run the parallel example, then add zigexec to your own application. This guide uses Linux, Zig 0.17.1 and zigexec 0.2.0.
+This guide uses Linux, Zig 0.18.0-dev.2015+515fccac4 and zigexec v0.3.0. If you use v0.2.0, read the [migration guide](migration.md) first.
 
 ## Build this checkout
 
 Leave TLS off for the first run. This example uses a thread pool and does not need an io_uring context.
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/Perdixky/zigexec.git
+git clone --depth 1 --branch v0.3.0 https://github.com/Perdixky/zigexec.git
 cd zigexec
-zig build --fetch=all
 zig build run -Dtls=false
 ```
 
-The build script imports `translate_c` during configuration, even with TLS disabled. Fetch all dependencies once per project to avoid a missing module error.
+With TLS disabled, the example builds without fetching dependencies. Enabling TLS loads the pinned `translate_c` dependency on demand.
 
-Expect `3² + 4² + 5² = 50`. Open [pipeline.zig](../examples/pipeline.zig) and follow three calls.
+Expect `3² + 4² + 5² = 50`. Open [when_all.zig](../examples/when_all.zig) and follow three calls.
 
 1. `startsOn(cpu)` sends each square to the thread pool.
 2. `whenAll` waits for the branches and passes the results to `Sum` in argument order.
@@ -46,7 +45,7 @@ For TLS, remove `.tls = false` and install OpenSSL development headers. The buil
 
 ## Run a sender
 
-Use this program as the application entry point. Run `zig build --fetch=all` once in the app directory, then `zig build run` and expect `42`.
+Use this program as the application entry point. Run `zig build run` in the app directory and expect `42`.
 
 ```zig
 const std = @import("std");

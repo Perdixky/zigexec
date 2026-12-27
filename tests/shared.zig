@@ -112,17 +112,15 @@ test "shared cancellation notifies all subscribers and started operations own th
     var source: ex.StopSource = .{};
     defer source.deinit();
     var shared = try ex.asSender(AwaitStop{}).split(testing.allocator);
-    const sender = ex.whenAll(.{ shared.sender(), shared.sender() }).withStopToken(source.token());
+    var sender = ex.whenAll(.{ shared.sender(), shared.sender() }).withStopToken(source.token());
     const Receiver = struct {
         stopped: bool = false,
         pub fn getEnv(_: *@This()) ex.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(_: *@This(), _: *const @Tuple(&.{})) void {
+        pub fn setValue(_: *@This(), result: anyerror!*const @Tuple(&.{})) void {
+            _ = result catch @panic("unexpected error");
             @panic("unexpected value");
-        }
-        pub fn setError(_: *@This(), _: anyerror) void {
-            @panic("unexpected error");
         }
         pub fn setStopped(self: *@This()) void {
             self.stopped = true;
@@ -130,7 +128,7 @@ test "shared cancellation notifies all subscribers and started operations own th
     };
     var receiver: Receiver = .{};
     var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&operation, sender, &receiver);
+    ex.connectInto(&operation, &sender, &receiver);
     operation.start();
     shared.deinit(); // The active operations now own all references.
     _ = source.requestStop();

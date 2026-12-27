@@ -2,12 +2,10 @@
 const std = @import("std");
 const fluent = @import("../execution/sender.zig");
 const io = @import("../io/root.zig");
-const FromPull = @import("../pipeline/source.zig").FromPull;
 const linux = std.os.linux;
 const os = @import("../os/linux.zig");
 const res = @import("../io/resource.zig");
 const prep = @import("../io/prepared.zig");
-const Guarded = @import("../io/guarded_source.zig").Guarded;
 pub const cwd = linux.AT.FDCWD;
 
 pub const OpenOptions = struct { flags: linux.O = .{}, mode: linux.mode_t = 0 };
@@ -151,7 +149,7 @@ pub const EntriesOptions = struct {
     scratch: []u8,
 };
 
-fn Directory(comptime C: type) type {
+pub fn Directory(comptime C: type) type {
     return struct {
         dir: DirView(C),
         options: EntriesOptions,
@@ -191,9 +189,10 @@ fn Directory(comptime C: type) type {
             }
         };
 
-        pub fn pull(self: *Self) io.Worker.Job(Next) {
+        pub const NextEntry = fluent.Sender(res.Guard(io.Worker.Job(Next)));
+        pub fn next(self: *Self) NextEntry {
             const worker = if (self.cursor == self.count) self.options.worker else null;
-            return io.Worker.job(worker, Next{ .producer = self });
+            return res.guard(self.dir.control, io.Worker.job(worker, Next{ .producer = self }));
         }
     };
 }
@@ -210,7 +209,7 @@ pub fn DirView(comptime C: type) type {
         pub const RenameAt = fluent.Sender(res.Guard(fluent.Sender(res.Guard(io.RenameAt(C)))));
         pub const UnlinkAt = fluent.Sender(res.Guard(io.UnlinkAt(C)));
         pub const Fsync = FileView(C).Fsync;
-        pub const Entries = Guarded(FromPull(Directory(C)));
+        pub const Entries = Directory(C);
 
         pub fn statAt(self: Self, path: [:0]const u8, options: StatOptions) StatAt {
             return res.guard(self.control, prep.make(.statx, self.context, Stat{ .fd = self.fd, .path = path, .options = options }));
@@ -226,7 +225,7 @@ pub fn DirView(comptime C: type) type {
             return res.guard(self.control, io.fsync(self.context, self.fd));
         }
         pub fn entries(self: Self, options: EntriesOptions) Entries {
-            return .{ .source = .{ .producer = .{ .dir = self, .options = options } }, .control = self.control };
+            return .{ .dir = self, .options = options };
         }
     };
 }
