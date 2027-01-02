@@ -1,5 +1,7 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const tokens = ex.protocol.stop_token;
 const t = std.testing;
 const support = @import("support.zig");
 const Empty = support.Empty;
@@ -27,12 +29,12 @@ test "sequence is lazy, ordered and concatenates successful tuples" {
     try t.expectEqual(12, log);
 }
 
-fn cancel(stop: *ex.StopSource) void {
+fn cancel(stop: *tokens.StopSource) void {
     _ = stop.requestStop();
 }
 
 test "unlessStopRequested observes the token at the step boundary" {
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     const env = .{ .stop_token = stop.token() };
     const check: ex.UnlessStopRequested = ex.unlessStopRequested();
@@ -102,16 +104,16 @@ test "variantSender uses whenAny success tags even with nonconsecutive input tag
     try t.expectEqual(null, try ex.variantSender(Choice{ .stop = ex.justStopped(ex.Values(.{bool})) }).syncWait(.{}));
 }
 
-test "sequenceLast releases intermediate permits and keeps the final ticket alive" {
-    const Use = struct {
-        fn ticket(tk: ex.sync.Semaphore.PermitTicket) !void {
-            var permit = try tk.take();
+test "sequenceLast releases intermediate permits and transfers the final permit" {
+    const Finish = struct {
+        fn release(value: ex.sync.Semaphore.Permit) void {
+            var permit = value;
             permit.release();
         }
     };
     var sem = try ex.sync.Semaphore.init(1, 1);
     const work = ex.sequenceLast(.{ sem.acquirePermit(), sem.acquirePermit() });
-    _ = (try work.then(Use.ticket, .{}).syncWait(.{})).?;
+    _ = (try work.then(Finish.release, .{}).syncWait(.{})).?;
     try t.expectEqual(1, sem.available);
 }
 
@@ -127,6 +129,7 @@ test "sequenceLast disposes intermediate unique values but transfers the last" {
     var count: usize = 0;
     const item = ex.variantSender(Choice{ .item = ex.just(Handle{ .releases = &count }) });
     const work = ex.sequenceLast(.{ item, ex.just(Handle{ .releases = &count }) });
+    try t.expect(ex.protocol.completion_behavior.isInline(@TypeOf(work), environment.Env));
     var final = (try work.syncWait(.{})).?[0];
     try t.expectEqual(1, count);
     final.deinit();
@@ -139,10 +142,10 @@ test "sequence and variantSender reuse storage for large mutually exclusive oper
         pub fn Operation(comptime R: type) type {
             return struct {
                 scratch: [1024]u8 = undefined,
-                receiver: ex.TypedReceiver(Ints, R),
+                receiver: ex.execution.receiver.Receiver(Ints, R),
                 output: Ints = .{42},
                 pub fn start(self: *@This()) void {
-                    self.receiver.setValue(&self.output);
+                    self.receiver.setValue(self.output);
                 }
             };
         }
@@ -154,7 +157,7 @@ test "sequence and variantSender reuse storage for large mutually exclusive oper
     const pick = ex.variantSender(Choice{ .a = .{} });
     const work = ex.sequence(.{ Large{}, pick, Large{} });
     const R = *support.IntCapture;
-    try t.expect(@sizeOf(ex.meta.OperationOf(@TypeOf(work), R)) < 2 * @sizeOf(Large.Operation(R)));
+    try t.expect(@sizeOf(ex.protocol.operation.OperationOf(@TypeOf(work), R)) < 2 * @sizeOf(Large.Operation(R)));
     try t.expectEqual(42, (try work.syncWait(.{})).?[0]);
 }
 
@@ -210,7 +213,7 @@ test "sequence transfers saved handles on success and releases just the initiali
 }
 
 test "whenAll still starts unguarded children with a pre-stopped parent" {
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
     const env = .{ .stop_token = stop.token() };
@@ -237,17 +240,17 @@ test "sequence uses the preceding completion scheduler and preserves it over inl
 
 test "continuesOn hides an unknown start location on the delivery hop only" {
     const Probe = struct {
-        seen: *?ex.Env,
+        seen: *?environment.Env,
 
-        fn capture(seen: *?ex.Env, env: ex.Env) void {
+        fn capture(seen: *?environment.Env, env: environment.Env) void {
             seen.* = env;
         }
-        pub fn schedule(self: @This()) ex.ReadEnv.Then(capture, .{*?ex.Env}) {
+        pub fn schedule(self: @This()) ex.ReadEnv.Then(capture, .{*?environment.Env}) {
             return ex.readEnv().then(capture, .{self.seen});
         }
     };
-    var seen: ?ex.Env = null;
-    var source: ex.StopSource = .{};
+    var seen: ?environment.Env = null;
+    var source: tokens.StopSource = .{};
     defer source.deinit();
     const outer = ex.StartScheduler.init(ex.InlineScheduler{});
     const result = (try ex.readEnv().continuesOn(Probe{ .seen = &seen }).syncWait(.{

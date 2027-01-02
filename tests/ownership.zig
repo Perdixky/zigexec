@@ -1,15 +1,24 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const operation_contract = ex.protocol.operation;
+const traits = ex.protocol.ownership;
+const tokens = ex.protocol.stop_token;
+const lifetime = ex.execution.cleanup;
+const connections = ex.execution.connect;
+const receivers = ex.execution.receiver;
+const fluent = ex.execution.sender;
+const HookSender = @import("support.zig").HookSender;
 const t = std.testing;
 const Empty = ex.Values(.{});
 
 const Observer = struct {
     inner: *ex.SimpleCountingScope,
     at_join: ?usize = null,
-    pub fn getEnv(_: *@This()) ex.Env {
+    pub fn getEnv(_: *@This()) environment.Env {
         return .{ .start_scheduler = ex.StartScheduler.init(ex.InlineScheduler{}) };
     }
-    pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+    pub fn setValue(self: *@This(), result: anyerror!Empty) void {
         _ = result catch unreachable;
         self.at_join = self.inner.core.count;
     }
@@ -26,12 +35,12 @@ test "outer join sees wrapped release on unconnected deinit" {
     var nested = ex.associate(ex.associate(ex.just(.{}), inner.getToken()), outer.getToken());
     var r: Observer = .{ .inner = &inner };
     var join = outer.join();
-    var o: ex.Connection(@TypeOf(join), *Observer) = undefined;
-    ex.connectInto(&o, &join, &r);
+    var o: connections.Connection(@TypeOf(join), *Observer) = undefined;
+    connections.connectInto(&o, &join, &r);
     o.start();
     try t.expectEqual(null, r.at_join);
     nested.deinit();
-    ex.cleanupOperation(&o, ex.CleanupContinuation.noop);
+    lifetime.cleanupOperation(&o);
     try t.expectEqual(0, inner.core.count);
     _ = try inner.join().syncWait(.{});
     try t.expectEqual(@as(?usize, 0), r.at_join);
@@ -56,11 +65,10 @@ const UnionSender = struct {
         return union(enum) {
             active: struct { r: R, cleaned: *bool },
             pub fn start(self: *@This()) void {
-                self.active.r.setValue(&.{});
+                self.active.r.setValue(.{});
             }
-            pub fn cleanup(self: *@This(), next: anytype) void {
+            pub fn deinit(self: *@This()) void {
                 self.active.cleaned.* = true;
-                next.run();
             }
         };
     }
@@ -71,37 +79,33 @@ const UnionSender = struct {
 
 test "tagged union operation still gets cleanup" {
     var cleaned = false;
-    _ = try ex.asSender(UnionSender{ .cleaned = &cleaned }).syncWait(.{});
+    _ = try fluent.asSender(UnionSender{ .cleaned = &cleaned }).syncWait(.{});
     try t.expect(cleaned);
 }
 
 const Receiver = struct {
-    pub fn getEnv(_: *@This()) ex.Env {
+    pub fn getEnv(_: *@This()) environment.Env {
         return .{};
     }
-    pub fn setValue(_: *@This(), _: anyerror!*const Empty) void {}
+    pub fn setValue(_: *@This(), _: anyerror!Empty) void {}
     pub fn setStopped(_: *@This()) void {}
 };
-const Noop = struct {
-    pub fn run(_: @This()) void {}
-};
-
 test "public cleanupOperations with two synchronous connections" {
     var scope: ex.SimpleCountingScope = .{};
     var r: Receiver = .{};
     var s = ex.associate(ex.just(.{}), scope.getToken());
     var s2 = s.clone();
-    var a: ex.Connection(@TypeOf(s), *Receiver) = undefined;
+    var a: connections.Connection(@TypeOf(s), *Receiver) = undefined;
     var b: @TypeOf(a) = undefined;
-    ex.connectInto(&a, &s, &r);
-    ex.connectInto(&b, &s2, &r);
+    connections.connectInto(&a, &s, &r);
+    connections.connectInto(&b, &s2, &r);
     try t.expect(!s.isEngaged() and !s2.isEngaged());
     s.deinit();
     s2.deinit();
     try t.expectEqual(2, scope.core.count);
     a.start();
     b.start();
-    ex.cleanupOperations(.{ &a, &b }, Noop{});
+    lifetime.cleanupOperations(.{ &a, &b });
     try t.expectEqual(0, scope.core.count);
     _ = try scope.join().syncWait(.{});
     scope.deinit();
@@ -125,11 +129,11 @@ test "connect consumes a sender once, including through a facade and repeat" {
         pub fn Operation(comptime R: type) type {
             return struct {
                 counts: *Counts,
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 pub fn start(self: *@This()) void {
                     self.counts.starts += 1;
                     if (self.counts.starts == 3) return self.receiver.setStopped();
-                    self.receiver.setValue(&.{});
+                    self.receiver.setValue(.{});
                 }
                 pub fn deinit(self: *@This()) void {
                     self.counts.drops += 1;
@@ -143,8 +147,8 @@ test "connect consumes a sender once, including through a facade and repeat" {
     var r: Receiver = .{};
     var first: Counts = .{};
     var source = Probe{ .counts = &first };
-    var op: ex.Connection(Probe, *Receiver) = undefined;
-    ex.connectInto(&op, &source, &r);
+    var op: connections.Connection(Probe, *Receiver) = undefined;
+    connections.connectInto(&op, &source, &r);
     try t.expectEqual(null, source.counts);
     source.deinit();
     try t.expectEqualDeep(Counts{ .moves = 1 }, first);
@@ -152,8 +156,8 @@ test "connect consumes a sender once, including through a facade and repeat" {
     try t.expectEqualDeep(Counts{ .moves = 1, .drops = 1 }, first);
 
     var second: Counts = .{};
-    var wrapped = ex.asSender(Probe{ .counts = &second });
-    var raw: ex.meta.OperationOf(@TypeOf(wrapped), *Receiver) = undefined;
+    var wrapped = fluent.asSender(Probe{ .counts = &second });
+    var raw: operation_contract.OperationOf(@TypeOf(wrapped), *Receiver) = undefined;
     wrapped.connectInto(&raw, &r);
     try t.expectEqual(null, wrapped.inner.counts);
     wrapped.deinit();
@@ -162,12 +166,12 @@ test "connect consumes a sender once, including through a facade and repeat" {
     try t.expectEqualDeep(Counts{ .moves = 1, .starts = 1, .drops = 1 }, second);
 
     var third: Counts = .{};
-    var repeated = ex.asSender(Probe{ .counts = &third }).repeat();
-    var loop: ex.Connection(@TypeOf(repeated), *Receiver) = undefined;
-    ex.connectInto(&loop, &repeated, &r);
+    var repeated = fluent.asSender(Probe{ .counts = &third }).repeat();
+    var loop: connections.Connection(@TypeOf(repeated), *Receiver) = undefined;
+    connections.connectInto(&loop, &repeated, &r);
     try t.expectEqualDeep(Counts{ .moves = 1 }, third);
     loop.start();
-    ex.cleanupOperation(&loop, Noop{});
+    lifetime.cleanupOperation(&loop);
     try t.expectEqualDeep(Counts{ .moves = 1, .starts = 3, .drops = 1 }, third);
 }
 
@@ -176,8 +180,8 @@ test "a sender without a move hook transfers its permit to an unstarted operatio
     var permit = (try sem.acquireOwnedPermit().syncWait(.{})).?[0];
     var sender = permit.move().hold();
     var receiver: Receiver = .{};
-    var op: ex.Connection(@TypeOf(sender), *Receiver) = undefined;
-    ex.connectInto(&op, &sender, &receiver);
+    var op: connections.Connection(@TypeOf(sender), *Receiver) = undefined;
+    connections.connectInto(&op, &sender, &receiver);
     try t.expectEqual(0, sem.available);
     op.deinit();
     try t.expectEqual(1, sem.available);
@@ -265,23 +269,33 @@ test "whenAll drops received owners on peer error or stop and transfers them on 
     try t.expectEqual(3, calls.total);
 }
 
-test "cleanupSequence keeps two deferred hooks and a large callback alive in order" {
+test "cleanupOperations waits for two deferred hooks and keeps the receiver alive" {
     const Delayed = struct {
-        pending: ?ex.CleanupContinuation = null,
-        pub fn cleanup(self: *@This(), after: ex.CleanupContinuation) void {
+        pending: ?*ex.ScheduleTask = null,
+        pub fn deinit(self: *@This()) HookSender(@This()) {
+            return .{ .owner = self };
+        }
+        pub fn submitHook(self: *@This(), after: *ex.ScheduleTask) void {
             t.expect(self.pending == null) catch unreachable;
             self.pending = after;
         }
         fn advance(self: *@This()) void {
             const next = self.pending.?;
             self.pending = null;
-            next.run();
+            next.run(next);
         }
     };
     const After = struct {
         total: *usize,
         amount: usize,
-        pub fn run(self: @This()) void {
+        pub fn getEnv(_: @This()) environment.Env {
+            return .{};
+        }
+        pub fn setStopped(_: @This()) void {
+            unreachable;
+        }
+        pub fn setValue(self: @This(), result: error{}!Empty) void {
+            _ = result catch unreachable;
             self.total.* += self.amount;
         }
     };
@@ -289,7 +303,10 @@ test "cleanupSequence keeps two deferred hooks and a large callback alive in ord
     var b: Delayed = .{};
     var plain: struct {} = .{};
     var total: usize = 0;
-    var seq = ex.cleanupSequence(.{ &a, &plain, &b }, After{ .total = &total, .amount = 42 });
+    var cleanup = lifetime.cleanupOperations(.{ &a, &plain, &b });
+    var seq: connections.Connection(@TypeOf(cleanup), After) = undefined;
+    connections.connectInto(&seq, &cleanup, After{ .total = &total, .amount = 42 });
+    try t.expect(a.pending == null and b.pending == null);
     seq.start();
     try t.expect(a.pending != null and b.pending == null);
     a.advance();
@@ -302,8 +319,8 @@ test "cleanupSequence keeps two deferred hooks and a large callback alive in ord
 test "unique completions traverse tagged unions, arrays, error unions and optionals" {
     const Item = union(enum) { empty, data: [2]?Lease };
     const Result = error{Oops}!Item;
-    try t.expect(ex.meta.containsOwned(Result));
-    try t.expect(!ex.meta.containsOwned(*Result));
+    try t.expect(traits.containsOwned(Result));
+    try t.expect(!traits.containsOwned(*Result));
     var calls: Counter = .{};
     const payload: Result = .{ .data = .{ calls.lease(), null } };
     const value = ex.just(.{ payload, @as(Result, error.Oops), @as(Item, .empty) });
@@ -319,12 +336,12 @@ test "whenAny discards only the losing lease and drops a canceled winner" {
     try t.expectEqual(2, calls.total);
 
     const Cancel = struct {
-        pub fn call(_: @This(), source: *ex.StopSource) void {
+        pub fn call(_: @This(), source: *tokens.StopSource) void {
             _ = source.requestStop();
         }
     };
     inline for (.{ false, true }) |prior| {
-        var stop: ex.StopSource = .{};
+        var stop: tokens.StopSource = .{};
         defer stop.deinit();
         if (prior) _ = stop.requestStop();
         const cancel = ex.just(&stop).then(Cancel, .{});
@@ -354,7 +371,7 @@ test "a dropped success never leaks from a concrete successor, finishWith or fai
 test "an unstarted or discarded just owns its unique result until delivery" {
     var calls: Counter = .{};
     var value = ex.just(calls.lease());
-    ex.discardSender(&value);
+    lifetime.discardSender(&value);
     try t.expectEqual(1, calls.total);
 
     var ctx: ex.IoUring = undefined;
@@ -368,7 +385,7 @@ test "a future releases its undelivered result but transfers a consumed result" 
     var scope: ex.SimpleCountingScope = .{};
     defer scope.deinit();
     var calls: Counter = .{};
-    const env = ex.Env{ .allocator = t.allocator };
+    const env = environment.Env{ .allocator = t.allocator };
     var abandoned = try ex.spawnFuture(ex.just(calls.lease()), scope.getToken(), env);
     abandoned.deinit();
     try t.expectEqual(1, calls.total);
@@ -381,14 +398,15 @@ test "a future releases its undelivered result but transfers a consumed result" 
 }
 
 // Turn cancellation into a successful handoff to force a late owned result.
-fn lateOwner(calls: *Counter) ex.Sender(@import("support.zig").AwaitStop).UponStopped(recover, .{}).Then(Counter.lease, .{*Counter}) {
-    return ex.asSender(@import("support.zig").AwaitStop{}).uponStopped(recover, .{}).then(Counter.lease, .{calls});
+fn lateOwner(calls: *Counter) fluent.Sender(@import("support.zig").AwaitStop).UponStopped(recover, .{}).Then(Counter.lease, .{*Counter}) {
+    return fluent.asSender(@import("support.zig").AwaitStop{}).uponStopped(recover, .{}).then(Counter.lease, .{calls});
 }
 
 fn recover() void {}
 
 test "timeout and abandoned in-flight future drain a late successful completion" {
     const Timer = struct {
+        pub const withTimeout = ex.time.withTimeout;
         pub const Request = struct {
             description: ex.io.Description,
             context: *anyopaque,
@@ -420,7 +438,7 @@ test "a failed spawnFuture leaves an unconnected sender with its caller" {
     var task = ex.just(calls.lease());
     try t.expectError(error.MissingAllocator, ex.spawnFuture(task, scope.getToken(), .{}));
     try t.expectEqual(0, calls.total);
-    ex.discardSender(&task);
+    lifetime.discardSender(&task);
     try t.expectEqual(1, calls.total);
     _ = try scope.join().syncWait(.{});
 }
@@ -435,16 +453,56 @@ test "bulk borrows on each iteration and releases its input if the callback fail
     var calls: Counter = .{};
     try t.expectError(error.Boom, ex.just(calls.lease()).bulk(3, Inspect, .{}).syncWait(.{}));
     try t.expectEqual(1, calls.total);
+    try t.expectError(error.Boom, ex.just(calls.lease()).bulkUnchunked(ex.sequenced, 3, Inspect, .{}).syncWait(.{}));
+    try t.expectEqual(2, calls.total);
+}
+
+test "inline cancellation replaces an error and discards a successful lease exactly once" {
+    const Visit = struct {
+        fn chunk(_: usize, _: usize, _: Lease) void {
+            unreachable;
+        }
+    };
+    var stop: tokens.StopSource = .{};
+    defer stop.deinit();
+    _ = stop.requestStop();
+    const env = .{ .stop_token = stop.token(), .allocator = t.failing_allocator };
+    var calls: Counter = .{};
+    const scheduler = ex.InlineScheduler{};
+    try t.expectEqual(null, try ex.justError(Empty, error.Boom).continuesOn(scheduler).syncWait(env));
+    try t.expectEqual(null, try ex.just(calls.lease()).continuesOn(scheduler).retire().syncWait(env));
+    try t.expectEqual(1, calls.total);
+    try t.expectEqual(null, try ex.just(calls.lease()).bulkChunked(ex.sequenced, 3, Visit.chunk, .{}).syncWait(env));
+    try t.expectEqual(2, calls.total);
+}
+
+test "a custom synchronous hop can reject delivery and discard its input" {
+    const Reject = struct {
+        calls: *usize,
+        fn reject(calls: *usize) error{Rejected}!void {
+            calls.* += 1;
+            return error.Rejected;
+        }
+        pub fn schedule(self: @This()) ex.Just(.{}).Then(reject, .{*usize}) {
+            return ex.just(.{}).then(reject, .{self.calls});
+        }
+    };
+    var calls: usize = 0;
+    var drops: Counter = .{};
+    const scheduler = Reject{ .calls = &calls };
+    try t.expectError(error.Rejected, ex.just(drops.lease()).continuesOn(scheduler).syncWait(.{}));
+    try t.expectError(error.Rejected, ex.justStopped(Empty).continuesOn(scheduler).syncWait(.{}));
+    try t.expectEqual(2, calls);
+    try t.expectEqual(1, drops.total);
 }
 
 test "move hook runs at relocation but not through transparent forwarding" {
     const Owner = struct {
-        pub const owned_value = true;
         moved: *usize,
         dropped: *usize,
         live: bool = true,
         pub fn move(self: *@This()) @This() {
-            std.debug.assert(self.live);
+            std.safety.assert(self.live);
             self.moved.* += 1;
             const result = self.*;
             self.live = false;
@@ -460,7 +518,7 @@ test "move hook runs at relocation but not through transparent forwarding" {
     var moves: usize = 0;
     var drops: usize = 0;
     var source: ex.Values(.{?Owner}) = .{Owner{ .moved = &moves, .dropped = &drops }};
-    const work = ex.justMove(&source).unstoppable();
+    const work = ex.justMove(&source).unstoppable().continuesOn(ex.InlineScheduler{}).retire();
     try t.expect(!source[0].?.live);
     try t.expectEqual(1, moves);
     var result = (try work.syncWait(.{})).?;
@@ -492,9 +550,8 @@ test "manual move consumes a handle without a move hook and only the final owner
     try t.expectEqual(2, drops);
 }
 
-test "by-value receiver moves an owned tuple and connection deinit only retires the operation" {
+test "a receiver takes the owned tuple and connection deinit only retires the operation" {
     const Owner = struct {
-        pub const owned_value = true;
         drops: *usize,
         pub fn deinit(self: *@This()) void {
             self.drops.* += 1;
@@ -502,7 +559,7 @@ test "by-value receiver moves an owned tuple and connection deinit only retires 
     };
     const Capture = struct {
         value: ?Owner = null,
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{};
         }
         pub fn setValue(self: *@This(), result: anyerror!ex.Values(.{Owner})) void {
@@ -516,9 +573,9 @@ test "by-value receiver moves an owned tuple and connection deinit only retires 
     var drops: usize = 0;
     var capture: Capture = .{};
     var sender = ex.just(Owner{ .drops = &drops }).unstoppable();
-    var op: ex.Connection(@TypeOf(sender), *Capture) = undefined;
-    try t.expectEqual(ex.DeinitKind.sync, ex.meta.deinitKind(@TypeOf(op)));
-    ex.connectInto(&op, &sender, &capture);
+    var op: connections.Connection(@TypeOf(sender), *Capture) = undefined;
+    try t.expect(operation_contract.hasDeinit(@TypeOf(op)) and lifetime.DeinitResult(@TypeOf(op)) == void);
+    connections.connectInto(&op, &sender, &capture);
     op.start();
     op.deinit();
     try t.expectEqual(0, drops);
@@ -526,8 +583,8 @@ test "by-value receiver moves an owned tuple and connection deinit only retires 
     try t.expectEqual(1, drops);
 }
 
-test "static teardown waits for an async child before releasing the next child" {
-    const Log = struct { order: usize = 0, resume_at: ex.CleanupContinuation = .noop };
+test "explicit teardown waits for an async child before releasing the next child" {
+    const Log = struct { order: usize = 0, resume_at: *ex.ScheduleTask = undefined };
     const Local = struct {
         log: *Log,
         digit: usize,
@@ -537,18 +594,21 @@ test "static teardown waits for an async child before releasing the next child" 
     };
     const Suspended = struct {
         log: *Log,
-        pub fn deinitAsync(self: *@This(), after: ex.CleanupContinuation) void {
+        pub fn deinit(self: *@This()) HookSender(@This()) {
+            return .{ .owner = self };
+        }
+        pub fn submitHook(self: *@This(), after: *ex.ScheduleTask) void {
             self.log.order = self.log.order * 10 + 2;
             self.log.resume_at = after;
         }
     };
     const Root = struct {
-        pub const deinit_children = .{"children"};
-        deinit_state: ex.DeinitStorage(.{ Suspended, Local }) = .{},
-        children: @Tuple(&.{ Suspended, Local }),
+        const Children = @Tuple(&.{ Suspended, Local });
+        children: Children,
         log: *Log,
-        pub fn deinit(self: *@This()) void {
+        pub fn deinit(self: *@This()) lifetime.DeinitAllResult(*Children) {
             self.log.order = self.log.order * 10 + 1;
+            return lifetime.cleanupOperations(&self.children);
         }
     };
     var log: Log = .{};
@@ -556,19 +616,29 @@ test "static teardown waits for an async child before releasing the next child" 
     var done: Local = .{ .log = &log, .digit = 4 };
     const After = struct {
         step: *Local,
-        pub fn run(self: @This()) void {
+        pub fn getEnv(_: @This()) environment.Env {
+            return .{};
+        }
+        pub fn setStopped(_: @This()) void {
+            unreachable;
+        }
+        pub fn setValue(self: @This(), result: error{}!Empty) void {
+            _ = result catch unreachable;
             self.step.deinit();
         }
     };
-    try t.expectEqual(ex.DeinitKind.async_cleanup, ex.meta.deinitKind(Root));
-    try t.expectEqual(0, @sizeOf(ex.DeinitStorage(.{ Local, Local })));
-    ex.cleanupOperation(&root, After{ .step = &done });
+    try t.expect(ex.protocol.sender.isSender(lifetime.DeinitResult(Root)));
+    var cleanup = lifetime.cleanupOperation(&root);
+    var seq: connections.Connection(@TypeOf(cleanup), After) = undefined;
+    connections.connectInto(&seq, &cleanup, After{ .step = &done });
+    try t.expectEqual(0, log.order);
+    seq.start();
     try t.expectEqual(12, log.order);
-    log.resume_at.run();
+    log.resume_at.run(log.resume_at);
     try t.expectEqual(1234, log.order);
 }
 
-test "a move hook needs no ownership tag and receives a mutable result through a guard" {
+test "a guard forwards an owned value without invoking its move hook again" {
     const Handle = struct {
         moves: ?*usize,
         pub fn move(self: *@This()) @This() {
@@ -587,7 +657,7 @@ test "a move hook needs no ownership tag and receives a mutable result through a
     try t.expectEqual(2, moves);
 }
 
-test "letValue moves an unmarked owner before cleanup and reuses storage on factory failure" {
+test "a producer clears its owned slot before retire or letValue invokes cleanup" {
     const Owner = struct {
         drops: *usize,
         pub fn deinit(self: *@This()) void {
@@ -603,11 +673,11 @@ test "letValue moves an unmarked owner before cleanup and reuses storage on fact
             return struct {
                 output: Values,
                 retired: *usize,
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 scratch: [2048]u8 = undefined,
 
                 pub fn start(self: *@This()) void {
-                    self.receiver.setValue(&self.output);
+                    self.receiver.setValue(ex.execution.ownership.moveValue(&self.output));
                 }
                 pub fn deinit(self: *@This()) void {
                     if (self.output[0]) |*owner| owner.deinit();
@@ -625,30 +695,148 @@ test "letValue moves an unmarked owner before cleanup and reuses storage on fact
         }
     };
     const Factory = struct {
-        fn next(retired: *usize, fail: bool, item: ?Owner, bytes: []const u8) !ex.Just(.{[2048]u8}) {
+        fn check(retired: *usize, item: ?Owner, bytes: []const u8) !void {
             var owner = item.?;
             defer owner.deinit();
             try t.expectEqual(1, retired.*);
             try t.expectEqual(0, owner.drops.*);
             try t.expectEqualStrings("external", bytes);
+        }
+        fn next(retired: *usize, fail: bool, item: ?Owner, bytes: []const u8) !ex.Just(.{[2048]u8}) {
+            try check(retired, item, bytes);
             if (fail) return error.FactoryFailed;
             return ex.just(@as([2048]u8, @splat(bytes[0])));
         }
     };
     const Capture = struct {
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{};
         }
     };
+    {
+        var retired: usize = 0;
+        var drops: usize = 0;
+        const source = Source{ .drops = &drops, .retired = &retired, .bytes = "external" };
+        const work = fluent.asSender(source).retire().then(Factory.check, .{&retired});
+        _ = (try work.syncWait(.{ .allocator = t.failing_allocator })).?;
+        try t.expectEqual(1, retired);
+        try t.expectEqual(1, drops);
+    }
     for ([_]bool{ false, true }) |fail| {
         var retired: usize = 0;
         var drops: usize = 0;
         const source = Source{ .drops = &drops, .retired = &retired, .bytes = "external" };
-        const work = ex.asSender(source).letValue(Factory.next, .{ &retired, fail });
+        const work = fluent.asSender(source).letValue(Factory.next, .{ &retired, fail });
         try t.expect(@sizeOf(@TypeOf(work).Operation(*Capture)) < 3072);
         const result = work.syncWait(.{ .allocator = t.failing_allocator });
         if (fail) try t.expectError(error.FactoryFailed, result) else try t.expectEqual('e', (try result).?[0][0]);
         try t.expectEqual(1, retired);
         try t.expectEqual(1, drops);
     }
+}
+
+test "a 64 KiB frame transfers its slice and lease through a join without copying the bytes" {
+    const Owned = ex.net.OwnedReceive(void);
+    var pool = ex.net.BufferPool.init(t.allocator, .{});
+    defer pool.deinit();
+    var lease = try pool.acquire(64 * 1024);
+    defer lease.release();
+    @memset(lease.bytes(), 37);
+    const payload = lease.bytes()[4..];
+    var frame: Owned = .{ .event = .{ .message = .{ .payload = payload } }, .lease = lease.move() };
+    defer frame.deinit();
+    const work = ex.whenAll(.{ ex.justMove(&frame).retire().continuesOn(ex.InlineScheduler{}), ex.just(42) });
+    var result = (try work.syncWait(.{})).?;
+    defer result[0].deinit();
+    const received = result[0].frame().?.payload;
+    try t.expectEqual(payload.ptr, received.ptr);
+    try t.expectEqual(payload.len, received.len);
+    try t.expectEqual(37, received[received.len - 1]);
+    try t.expectEqual(0, pool.cached_bytes);
+    result[0].deinit();
+    try t.expectEqual(64 * 1024, pool.cached_bytes);
+}
+
+test "safety checks add no storage in unchecked builds" {
+    if (comptime @import("builtin").optimize.runtimeSafety()) return;
+    const Conn = connections.Connection(@TypeOf(ex.just(.{})), *struct {});
+    try t.expectEqual(0, @sizeOf(@FieldType(Conn, "pinned")));
+    try t.expectEqual(0, @sizeOf(@FieldType(@FieldType(Conn, "state"), "status")));
+    try t.expectEqual(0, @sizeOf(@FieldType(ex.net.BufferLease, "guard")));
+    try t.expectEqual(0, @sizeOf(@FieldType(ex.sync.Channel(u8), "pinned")));
+    inline for (.{ ex.IoUring, ex.IoUring.Request, ex.IoUring.ProvidedBufferPool, ex.io.Worker }) |T| {
+        try t.expectEqual(0, @sizeOf(@FieldType(T, "pinned")));
+    }
+}
+
+test "then transfers a frame to a fallible consumer" {
+    const Handler = struct {
+        fn call(input: ex.net.OwnedReceive(void)) !void {
+            var frame = input;
+            defer frame.deinit();
+            try t.expectEqualStrings("scoped", frame.frame().?.payload);
+            return error.Rejected;
+        }
+    };
+    var pool = ex.net.BufferPool.init(t.allocator, .{});
+    defer pool.deinit();
+    var lease = try pool.dupe("scoped");
+    defer lease.release();
+    var frame: ex.net.OwnedReceive(void) = .{
+        .event = .{ .message = .{ .payload = lease.bytes() } },
+        .lease = lease.move(),
+    };
+    defer frame.deinit();
+    const work = ex.justMove(&frame).then(Handler.call, .{});
+    try t.expectError(error.Rejected, work.syncWait(.{}));
+    try t.expectEqual(64, pool.cached_bytes);
+}
+
+test "queued frames keep the original payload address and release only the final owner" {
+    const Owned = ex.net.OwnedReceive(void);
+    var q = try ex.sync.Channel(Owned).init(t.allocator, 1);
+    defer q.deinit();
+    var counter: Counter = .{};
+    var frame: Owned = .{
+        .event = .{ .fragment = .{ .payload = &counter.bytes } },
+        .lease = counter.lease(),
+    };
+    defer frame.deinit();
+    _ = try q.asyncPush(&frame).syncWait(.{});
+    try t.expect(frame.event == .eof);
+    try t.expect(!frame.lease.isOwned());
+    var item = (try q.asyncPop().syncWait(.{})).?[0];
+    defer item.deinit();
+    try t.expectEqual(counter.bytes[0..].ptr, item.frame().?.payload.ptr);
+    try t.expectEqual(0, counter.total);
+    q.close();
+    try t.expectError(error.ChannelClosed, q.asyncPush(&item).syncWait(.{}));
+    try t.expect(item.lease.isOwned());
+    item.deinit();
+    try t.expectEqual(1, counter.total);
+}
+
+test "a letValue factory explicitly schedules one release per repeated child" {
+    const Make = struct {
+        fn acquire(counter: *Counter) Lease {
+            return counter.lease();
+        }
+    };
+    const Factory = struct {
+        counter: *Counter,
+        round: usize = 0,
+        lease: Lease = undefined,
+        const Body = lifetime.OnDeinit(Lease.release).LetValue(ex.Just(.{bool}), .{});
+        pub fn call(self: *@This(), lease: Lease) !Body {
+            self.lease = lease;
+            errdefer self.lease.release();
+            try t.expectEqual(self.round, self.counter.total);
+            self.round += 1;
+            return lifetime.onDeinit(&self.lease, Lease.release).letValue(ex.just(self.round == 3), .{});
+        }
+    };
+    var counter: Counter = .{};
+    const work = ex.just(&counter).then(Make.acquire, .{}).letValue(Factory, .{ .counter = &counter });
+    try t.expect((try work.repeatUntil().syncWait(.{})) != null);
+    try t.expectEqual(3, counter.total);
 }

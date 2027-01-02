@@ -12,7 +12,7 @@ The walkthrough below uses length-prefixed messages. A client for that version n
 
 ## Configure and serve
 
-A preconnection stores the endpoints, transport, security policy, and message format by value. Creating it performs no I/O. `Endpoint` can carry a hostname and numeric port, a concrete `Address`, or a Unix name. Use `Endpoint.host`, `ip4`, `ip6`, `unixPath`, or `unixAbstract` to build it. Resolve with `pc.resolve(ctx, .{ .worker = &worker })` when you need to inspect candidates before dialing. Take the candidate list in a continuation and call `deinit` on the owned list.
+A preconnection stores the endpoints, transport, security policy, and message format by value. Creating it performs no I/O. `Endpoint` can carry a hostname and numeric port, a concrete `Address`, or a Unix name. Use `Endpoint.host`, `ip4`, `ip6`, `unixPath`, or `unixAbstract` to build it. Resolve with `pc.resolve(ctx, .{ .worker = &worker })` when you need to inspect candidates before dialing. Call `deinit()` on the returned candidate list.
 
 ```zig
 const std = @import("std");
@@ -36,27 +36,48 @@ const Step = union(enum) {
     send: Stream.Send.Then(more, .{}),
 };
 
-fn reply(stream: Stream, item: Stream.Borrowed) ex.VariantSender(Step) {
-    const frame = item.frame() orelse return ex.variantSender(Step{ .eof = ex.just(true) });
-    return ex.variantSender(Step{ .send = stream.send(frame.payload, .{}).then(more, .{}) });
-}
+const cleanup = ex.execution.cleanup;
+const Reply = struct {
+    stream: Stream,
+    lease: net.BufferLease = undefined,
+    const Work = cleanup.OnDeinit(net.BufferLease.release).LetValue(ex.VariantSender(Step), .{});
 
-const Echo = Stream.Receive.LetValue(reply, .{Stream}).RepeatUntil;
-fn echo(stream: Stream) Echo.LetValue(Stream.ShutdownWrite, .{}) {
-    return stream.receive(.{})
-        .letValue(reply, .{stream})
-        .repeatUntil()
-        .letValue(stream.shutdownWrite(), .{});
-}
+    pub fn call(self: *@This(), item: Stream.OwnedReceive) Work {
+        self.lease = item.lease;
+        const step: Step = if (item.event.frame()) |frame|
+            .{ .send = self.stream.send(frame.payload, .{}).then(more, .{}) }
+        else
+            .{ .eof = ex.just(true) };
+        return cleanup.onDeinit(&self.lease, net.BufferLease.release)
+            .letValue(ex.variantSender(step), .{});
+    }
+};
+
+const Echo = struct {
+    const Handle = ex.protocol.sender.ValueOf(Listener.Accept);
+    const Loop = Stream.Receive.LetValue(Reply, .{}).RepeatUntil;
+    const Work = Loop.LetValue(Stream.ShutdownWrite, .{});
+    handle: Handle = undefined,
+
+    pub fn call(self: *@This(), handle: Handle) cleanup.OnDeinit(Handle.closeAsync).LetValue(Work, .{}) {
+        self.handle = handle;
+        const stream = self.handle.view();
+        const work = stream.receive(.{})
+            .letValue(Reply, .{ .stream = stream })
+            .repeatUntil()
+            .letValue(stream.shutdownWrite(), .{});
+        return cleanup.onDeinit(&self.handle, Handle.closeAsync).letValue(work, .{});
+    }
+};
 
 fn logError(err: anyerror) void {
     std.debug.print("session error: {s}\n", .{@errorName(err)});
 }
 
-fn spawnOne(sessions: ex.AsyncScopeToken, ticket: Listener.PendingTicket) !void {
-    var pending = try ticket.take();
-    errdefer pending.deinit();
-    try sessions.spawn(pending.open().letValue(echo, .{}).uponError(logError, .{}));
+fn spawnOne(sessions: ex.AsyncScopeToken, pending: Listener.Pending) !void {
+    var session = pending.open().letValue(Echo, .{}).uponError(logError, .{});
+    errdefer ex.execution.cleanup.discardSender(&session);
+    try sessions.spawn(session);
 }
 
 fn acceptLoop(sessions: ex.AsyncScopeToken, listener: Listener)
@@ -65,30 +86,51 @@ fn acceptLoop(sessions: ex.AsyncScopeToken, listener: Listener)
     return listener.acceptPending().then(spawnOne, .{sessions}).repeat();
 }
 
-fn run(ctx: *ex.IoUring, env: ex.Env) !void {
-    _ = try pc.listen(ctx, .{}).letAsyncScope(acceptLoop, .{}).syncWait(env);
+const Serve = struct {
+    const Handle = ex.protocol.sender.ValueOf(P.Listen(*ex.IoUring));
+    const Work = ex.Just(.{Listener}).LetAsyncScope(acceptLoop, .{});
+    handle: Handle = undefined,
+
+    pub fn call(self: *@This(), handle: Handle) cleanup.OnDeinit(Handle.closeAsync).LetValue(Work, .{}) {
+        self.handle = handle;
+        const work = ex.just(self.handle.view()).letAsyncScope(acceptLoop, .{});
+        return cleanup.onDeinit(&self.handle, Handle.closeAsync).letValue(work, .{});
+    }
+};
+
+fn run(ctx: *ex.IoUring, env: ex.protocol.environment.Env) !void {
+    _ = try pc.listen(ctx, .{}).letValue(Serve, .{}).syncWait(env);
 }
 ```
 
 ### Manage sessions
 
-Set the port to `0` and read `listener.localEndpoint()` in a `.then(...)` stage to discover the assigned address. The senders from `pc.listen`, `pc.initiate` and `listener.accept` lend views and close the resource asynchronously during cleanup. Use `listenInto`, `initiateInto`, `acceptInto` or `pending.openInto` for external owners.
+Set port `0` and call `listener.localEndpoint()` inside `Serve.call` to discover the assigned address. The listening, dialing and accepting senders transfer owned handles. Supply an environment allocator. Use `listenInto`, `initiateInto`, `acceptInto` or `pending.openInto` for external owners.
 
-1. **Accept.** Use `listener.acceptPending()` for a one-shot ticket. Call `ticket.take()` in `then` and spawn `pending.open()` so a slow handshake stays off the accept loop.
-2. **Limit concurrency.** If needed, call `permits.acquirePermit()` before accepting. Transfer with `permit_ticket.take()` and wrap the session in `permit.hold().letValue(pending.open(), .{}).letValue(...)` so the socket closes before the permit returns.
+1. **Accept.** `listener.acceptPending()` transfers the pending socket. Spawn `pending.open()` to perform the handshake outside the accept loop.
+2. **Limit concurrency.** Acquire a permit before accepting. Use `permit.hold().letValue(pending.open().letValue(Echo, .{}), .{})` to close the connection before returning the permit.
 3. **Shutdown.** The scope waits for accepted sessions on success. Error or cancellation requests stop and waits for cleanup. The executable supports `--max-connections 128` to cap active sessions and `--sessions N` to end admission.
 
 ## Choose a buffer strategy
 
 | Echo flag | Behavior per session |
 |---|---|
-| Default | Borrow a message and finish sending it before reading the next. |
-| `--queued` | Run independent reads and writes with per-message allocation and a default queue of 64. |
+| Default | Send one message at a time and release its storage after the send. |
+| `--queued` | Move received frames into a queue of 64 items by default. Run the reader and writer independently. |
 | `--pooled` | Use the same queue with reusable message storage. |
 | `--queue-capacity N` | Set the item limit in either queued mode. |
 | `--provided-single` or `--multishot` | Use io_uring provided buffers on receive. |
 
-`Stream.OwnedMessage.init(allocator, frame)` copies a frame into independent storage. `initFromPool(pool, frame)` reuses buffers. Call `hold()` to retain a lease through asynchronous cleanup. Keep the pool alive until all leases return.
+Queued echo moves the received `OwnedReceive` into the channel without copying its payload. With `--pooled` the I/O context, channel and session environment use `pool.allocator()` to reuse released storage. If an application needs its own copy, call `Stream.OwnedMessage.init(allocator, frame)`.
+
+```zig
+var pool = ex.net.BufferPool.init(allocator, .{ .max_cached_bytes = 4 * 1024 * 1024 });
+defer pool.deinit();
+var message = try Stream.OwnedMessage.init(pool.allocator(), frame);
+defer message.deinit();
+```
+
+You can also pass `pool.allocator()` as the connection allocator to reuse receive storage. Keep the pool at a stable address until all allocations are released, including frames that outlive the connection. The pool caches idle blocks in size classes from 64 B through 64 KiB. Larger requests and alignments greater than pointer alignment go directly to the backing allocator. The cache budget excludes live allocations. Use a thread-safe backing allocator when sharing a pool across threads.
 
 `preferReceivePool` hints that the connection should use an io_uring provided buffer pool for plaintext reads. TLS falls back to ordinary reads. This kernel receive pool is independent of the message pool. `setReceivePool` remains an alias. If `Connection.adopt` rejects the framing configuration, the caller still owns the descriptor.
 
@@ -110,12 +152,12 @@ Each owner stays at one address until its close sender finishes. Close cancels a
 
 `view.send(payload, message_context)` completes after the whole message is submitted to the local transport. One read and one write can run concurrently. Another operation in the same direction reports `ResourceBusy`.
 
-Each receive yields one `.message`, `.fragment`, or `.eof`. Use `item.frame()` to handle messages and fragments together. Only EOF yields `null`, so an empty message or datagram is still a valid frame.
+Inspect `item.event` for `receive` or the direct result of `receiveInto` for `.message`, `.fragment`, or `.eof`. Use `item.frame()` to handle messages and fragments together. Only EOF yields `null`, so an empty message or datagram is still a valid frame.
 
-- `view.receive(.{})` yields a `Stream.Borrowed`. The connection saves `Env.allocator` when it opens and reuses receive storage allocated on demand. An adopted socket uses the allocator passed to `adopt`. Keep the allocator alive through connection close. The frame stays valid during downstream processing and cleanup. It expires when the receive operation resets or retires. Process it in `then` or `letValue` and copy any data needed beyond the round.
+- `view.receive(.{})` transfers a `Stream.OwnedReceive`. The receive operation hands off an exhausted buffer or copies the frame when the reader still needs the buffer or uses a kernel pool. The allocation can outlive the connection. Keep its allocator alive and call `deinit()` on the final owner. For asynchronous writes, arrange to release the lease after send cleanup in the `letValue` factory.
 - `view.receiveInto(&buffer, .{})` writes into caller-owned storage and yields a `Stream.Received` that can be returned by `syncWait`. For length-prefixed messages, retry `MessageBufferTooSmall` with a larger buffer.
 
-A successful receive consumes the frame even if the next sender fails or stops. In the example, each successful send yields `false` and EOF yields `true` to end `repeatUntil()`. Use `retire()` to release the borrow before starting a separate read in the same chain.
+A successful receive consumes the frame even if the next sender fails or stops. In the example, each successful send yields `false` and EOF yields `true` to end `repeatUntil()`.
 
 The queued example uses `whenAll` for two branches. The reader calls `queue.asyncPush(&item)` and closes the channel at EOF. The writer repeats `queue.asyncPop()` and treats `ChannelClosed` as a normal end. Both branches use an inline scheduler. See [queued echo](../examples/async_echo.zig).
 

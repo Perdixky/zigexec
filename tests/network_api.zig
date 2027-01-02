@@ -1,5 +1,6 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const cleanup = ex.execution.cleanup;
 const net = ex.net;
 const Endpoint = net.Endpoint;
 const t = std.testing;
@@ -16,18 +17,29 @@ test "preconnection stream chains listen, initiate, and accept as pure S/R sende
     const P = @TypeOf(listening);
     const ListenerView = P.ListenerView(*ex.IoUring);
     const ConnView = P.ConnectionView(*ex.IoUring);
+    const Handle = ex.protocol.sender.ValueOf(P.Initiate(*ex.IoUring));
 
     const ClientFlow = struct {
-        pub fn call(_: @This(), client: ConnView) ConnView.Send.LetValue(ConnView.Send, .{}).LetValue(ConnView.ShutdownWrite, .{}) {
-            return client.send("Hello", .{})
+        handle: Handle = undefined,
+        const Work = ConnView.Send.LetValue(ConnView.Send, .{}).LetValue(ConnView.ShutdownWrite, .{});
+        pub fn call(self: *@This(), handle: Handle) cleanup.OnDeinit(Handle.closeAsync).LetValue(Work, .{}) {
+            self.handle = handle;
+            const client = self.handle.view();
+            const work = client.send("Hello", .{})
                 .letValue(client.send("", .{}), .{})
                 .letValue(client.shutdownWrite(), .{});
+            return cleanup.onDeinit(&self.handle, Handle.closeAsync).letValue(work, .{});
         }
     };
     const ServerFlow = struct {
         buffer: *[16]u8,
-        pub fn call(self: @This(), server: ConnView) ConnView.ReceiveInto.LetValue(CheckFirst, .{}) {
-            return server.receiveInto(self.buffer, .{}).letValue(CheckFirst, .{ server, self.buffer });
+        handle: Handle = undefined,
+        const Work = ConnView.ReceiveInto.LetValue(CheckFirst, .{});
+        pub fn call(self: *@This(), handle: Handle) cleanup.OnDeinit(Handle.closeAsync).LetValue(Work, .{}) {
+            self.handle = handle;
+            const server = self.handle.view();
+            const work = server.receiveInto(self.buffer, .{}).letValue(CheckFirst, .{ server, self.buffer });
+            return cleanup.onDeinit(&self.handle, Handle.closeAsync).letValue(work, .{});
         }
         const CheckFirst = struct {
             server: ConnView,
@@ -55,20 +67,27 @@ test "preconnection stream chains listen, initiate, and accept as pure S/R sende
         context: *ex.IoUring,
         format: @TypeOf(format),
         buffer: *[16]u8,
-        pub fn call(self: @This(), listener: ListenerView) !ex.WhenAll(.{
+        handle: Listener = undefined,
+        const Listener = ex.protocol.sender.ValueOf(P.Listen(*ex.IoUring));
+        const Work = ex.WhenAll(.{
             P.Initiate(*ex.IoUring).LetValue(ClientFlow, .{}),
             ListenerView.Accept.LetValue(ServerFlow, .{}),
-        }) {
+        });
+        pub fn call(self: *@This(), handle: Listener) !cleanup.OnDeinit(Listener.closeAsync).LetValue(Work, .{}) {
+            self.handle = handle;
+            errdefer self.handle.deinit();
+            const listener = self.handle.view();
             const dial = net.preconnection(.{ .remote = .{ .address = try listener.localEndpoint() }, .security = .plaintext }, self.format);
-            return ex.whenAll(.{
+            const work = ex.whenAll(.{
                 dial.initiate(self.context, .{}).letValue(ClientFlow, .{}),
-                listener.accept().letValue(ServerFlow, .{self.buffer}),
+                listener.accept().letValue(ServerFlow, .{ .buffer = self.buffer }),
             });
+            return cleanup.onDeinit(&self.handle, Listener.closeAsync).letValue(work, .{});
         }
     };
 
     var buffer: [16]u8 = undefined;
-    try done(listening.listen(context, .{}).letValue(Exchange, .{ context, format, &buffer }).retire());
+    try done(listening.listen(context, .{}).letValue(Exchange, .{ .context = context, .format = format, .buffer = &buffer }).retire());
 
     // Escape hatch: external owners still work and enforce slot exclusivity + buffer-too-small retry.
     var listener: P.Listener(*ex.IoUring) = .{};
@@ -91,7 +110,7 @@ test "preconnection stream chains listen, initiate, and accept as pure S/R sende
     try t.expectEqual(ConnView.Received.eof, (try server.view().receiveInto(&buffer, .{}).syncWait(.{})).?[0]);
 }
 
-test "receive reuses storage from the accept environment without a per-read allocator" {
+test "receive transfers storage from the accept environment without a per-read allocator" {
     const ctx = try ex.IoUring.init(t.allocator, .{});
     defer ctx.deinit();
     const format = net.framing.byteStream(.{});
@@ -105,25 +124,131 @@ test "receive reuses storage from the accept environment without a per-read allo
     try done(dial.initiateInto(ctx, &client, .{}));
     defer done(client.close()) catch unreachable;
 
-    var storage = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    var storage = t.FailingAllocator.init(t.allocator, .{});
+    var first: Owner.OwnedReceive = .{};
+    defer first.deinit();
     {
         var server: Owner = .{};
         try t.expect((try listener.view().acceptInto(&server).syncWait(.{ .allocator = storage.allocator() })) != null);
         defer done(server.close()) catch unreachable;
-        const Check = struct {
-            expected: u8,
-            pub fn call(self: @This(), item: Owner.View.Borrowed) !void {
-                try t.expectEqualSlices(u8, &.{self.expected}, item.fragment.payload);
+        try done(client.view().send("a", .{}));
+        var result = (try server.view().receive(.{}).retire().syncWait(.{})).?[0];
+        defer result.deinit();
+        first = result.move();
+        try done(client.view().send("b", .{}));
+        var second = (try server.view().receive(.{}).retire().syncWait(.{})).?[0];
+        defer second.deinit();
+        try t.expectEqualStrings("b", second.frame().?.payload);
+        try t.expectEqual(2, storage.allocations);
+    }
+    // The operation and connection are gone. The transferred frame still owns "a".
+    try t.expectEqual(1, storage.deallocations);
+    try t.expectEqualStrings("a", first.frame().?.payload);
+    first.deinit();
+    try t.expectEqual(2, storage.deallocations);
+}
+
+test "receive reuses the connection allocator only after the last owner releases a frame" {
+    const linux = std.os.linux;
+    const context = try ex.IoUring.init(t.allocator, .{});
+    defer context.deinit();
+    var pool = net.BufferPool.init(t.allocator, .{});
+    defer pool.deinit();
+    var fds: [2]i32 = undefined;
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    defer _ = linux.close(fds[1]);
+    const format = net.framing.byteStream(.{});
+    const Owner = net.Preconnection(@TypeOf(format)).Connection(*ex.IoUring);
+    var owner: Owner = .{};
+    try owner.adopt(context, fds[0], format, pool.allocator());
+    defer done(owner.close()) catch unreachable;
+
+    try t.expectEqual(1, linux.write(fds[1], "a", 1));
+    var first = (try owner.view().receive(.{}).syncWait(.{})).?[0];
+    defer first.deinit();
+    for ([_][]const u8{ "b", "c" }) |payload| {
+        try t.expectEqual(payload.len, linux.write(fds[1], payload.ptr, payload.len));
+        var next = (try owner.view().receive(.{}).syncWait(.{})).?[0];
+        defer next.deinit();
+        try t.expectEqualStrings(payload, next.frame().?.payload);
+        try t.expectEqualStrings("a", first.frame().?.payload);
+    }
+    try t.expectEqual(2, pool.allocations.load(.monotonic));
+    try t.expectEqual(1, pool.reuses.load(.monotonic));
+}
+
+test "fixed listener accepts repeatedly and a full table falls back to normal descriptors" {
+    const ctx = try ex.IoUring.init(t.allocator, .{ .fixed_files = 2 });
+    defer ctx.deinit();
+    const format = net.framing.byteStream(.{});
+    const spec = net.preconnection(.{ .local = Endpoint.ip4(.{ 127, 0, 0, 1 }, 0), .security = .plaintext }, format);
+    const P = @TypeOf(spec);
+    var listener: P.Listener(*ex.IoUring) = .{};
+    try done(spec.listenInto(ctx, &listener, .{}));
+    defer listener.discard();
+    const index = listener.slot.registration.?.index;
+    const dial = net.preconnection(.{ .remote = .{ .address = try listener.localEndpoint() }, .security = .plaintext }, format);
+    var buf: [8]u8 = undefined;
+    for (0..4) |i| {
+        var client: P.Connection(*ex.IoUring) = .{};
+        try done(dial.initiateInto(ctx, &client, .{}));
+        defer client.discard();
+        var server: P.Connection(*ex.IoUring) = .{};
+        try done(listener.view().acceptInto(&server));
+        defer server.discard();
+        try t.expectEqual(index, listener.slot.registration.?.index);
+        try t.expect(index != client.slot.registration.?.index);
+        try t.expect(server.slot.registration == null);
+        try done(client.view().send("x", .{}));
+        try t.expectEqual(@as(usize, 1), (try server.view().reader().readSome(&buf).syncWait(.{})).?[0]);
+        try t.expectEqual(@as(u8, 'x'), buf[0]);
+        try done(server.view().send("y", .{}));
+        try t.expectEqual(@as(usize, 1), (try client.view().reader().readSome(&buf).syncWait(.{})).?[0]);
+        try t.expectEqual(@as(u8, 'y'), buf[0]);
+        if (i % 2 == 0) try done(client.close()) else client.discard();
+        try t.expectEqual(@as(usize, 1), ctx.fixed_files.available);
+        try t.expect((try server.view().reader().readSome(&buf).syncWait(.{})).?[0] == 0);
+    }
+    try done(listener.close());
+    try t.expectEqual(@as(usize, 2), ctx.fixed_files.available);
+}
+
+test "registered byte streams retain their slot across repeated provided-buffer receives" {
+    const linux = std.os.linux;
+    const ctx = try ex.IoUring.init(t.allocator, .{ .fixed_files = 1 });
+    defer ctx.deinit();
+    const format = net.framing.byteStream(.{});
+    const Owner = net.Preconnection(@TypeOf(format)).Connection(*ex.IoUring);
+    for ([_]bool{ false, true }) |multishot| {
+        var pool = try ex.IoUring.ProvidedBufferPool.init(t.allocator, ctx, 27, 8, multishot);
+        defer pool.deinit();
+        var fds: [2]i32 = undefined;
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+        defer _ = linux.close(fds[1]);
+        var owner: Owner = .{};
+        try owner.adopt(ctx, fds[0], format, t.allocator);
+        defer owner.discard();
+        owner.preferReceivePool(&pool);
+        const Echo = struct {
+            fd: i32,
+            next: u8 = 1,
+            pub fn call(self: *@This(), item: Owner.OwnedReceive) !bool {
+                var frame = item;
+                defer frame.deinit();
+                try t.expectEqualSlices(u8, &.{self.next}, frame.frame().?.payload);
+                if (self.next == 4) return true;
+                self.next += 1;
+                try t.expectEqual(1, linux.write(self.fd, @ptrCast(&self.next), 1));
+                return false;
             }
         };
-        for ("ab") |byte| {
-            try done(client.view().send(&.{byte}, .{}));
-            const read = server.view().receive(.{}).then(Check, .{byte});
-            try t.expect((try read.syncWait(.{})) != null);
-        }
-        try t.expectEqual(1, storage.allocations);
+        try t.expectEqual(1, linux.write(fds[1], "\x01", 1));
+        try done(owner.view().receive(.{}).then(Echo, .{ .fd = fds[1] }).repeatUntil());
+        try t.expectEqual(@as(usize, 0), ctx.fixed_files.available);
+        try t.expectEqual(0, pool.borrowed_slots);
+        try done(owner.close());
+        try t.expectEqual(@as(usize, 1), ctx.fixed_files.available);
     }
-    try t.expectEqual(1, storage.deallocations);
 }
 
 test "unconnected datagrams distinguish truncation from an empty message" {
@@ -174,7 +299,10 @@ test "receive consumes one datagram per start, including an empty datagram" {
 
     const Check = struct {
         expected: []const u8,
-        pub fn call(self: @This(), item: Owner.View.Borrowed) !void {
+        pub fn call(self: @This(), input: Owner.OwnedReceive) !void {
+            var owner_item = input;
+            defer owner_item.deinit();
+            const item = owner_item.event;
             try t.expectEqualStrings(self.expected, item.message.payload);
         }
     };
@@ -226,7 +354,10 @@ test "early completion preserves the suffix across all receive modes" {
     const Owner = @TypeOf(net.preconnection(.{}, framer)).Connection(*ex.IoUring);
     const Pool = ex.IoUring.ProvidedBufferPool;
     const TakeOne = struct {
-        pub fn call(_: @This(), item: Owner.View.Borrowed) !bool {
+        pub fn call(_: @This(), input: Owner.OwnedReceive) !bool {
+            var owner_item = input;
+            defer owner_item.deinit();
+            const item = owner_item.event;
             try t.expectEqualStrings("ab", item.message.payload);
             return true;
         }
@@ -273,7 +404,10 @@ test "a downstream failure or stop cannot replay an already received frame" {
     const view = owner.view();
 
     const Reject = struct {
-        pub fn call(_: @This(), item: Owner.View.Borrowed) !ex.Just(.{}) {
+        pub fn call(_: @This(), input: Owner.OwnedReceive) !ex.Just(.{}) {
+            var owner_item = input;
+            defer owner_item.deinit();
+            const item = owner_item.event;
             try t.expectEqualStrings("ab", item.message.payload);
             return error.Rejected;
         }
@@ -284,7 +418,10 @@ test "a downstream failure or stop cannot replay an already received frame" {
     try t.expectError(error.Rejected, done(view.receive(.{}).letValue(Reject, .{})));
     try t.expectEqual(0, pool.borrowed_slots);
     const Stop = struct {
-        pub fn call(_: @This(), item: Owner.View.Borrowed) !ex.JustStopped(.{}) {
+        pub fn call(_: @This(), input: Owner.OwnedReceive) !ex.JustStopped(.{}) {
+            var owner_item = input;
+            defer owner_item.deinit();
+            const item = owner_item.event;
             try t.expectEqualStrings("xyz", item.message.payload);
             return ex.justStopped(ex.Values(.{}));
         }
@@ -396,7 +533,10 @@ test "complete selected frames need no connection allocations" {
     const Record = struct {
         count: usize = 0,
         result: *usize,
-        pub fn call(self: *@This(), item: Owner.View.Borrowed) !bool {
+        pub fn call(self: *@This(), input: Owner.OwnedReceive) !bool {
+            var owner_item = input;
+            defer owner_item.deinit();
+            const item = owner_item.event;
             if (item == .eof) return true;
             const expected = [_][]const u8{ "ab", "", "cd" };
             try t.expectEqualStrings(expected[self.count], item.message.payload);
@@ -430,7 +570,10 @@ test "receive reports a suffix preservation failure to the next reader" {
     defer done(owner.close()) catch unreachable;
     owner.setReceivePool(&pool);
     const Inspect = struct {
-        pub fn call(_: @This(), item: Owner.View.Borrowed) !void {
+        pub fn call(_: @This(), input: Owner.OwnedReceive) !void {
+            var owner_item = input;
+            defer owner_item.deinit();
+            const item = owner_item.event;
             try t.expectEqualStrings("ab", item.message.payload);
         }
     };
@@ -506,6 +649,7 @@ test "whenAny races resource-owning initiates and missing allocator fails explic
     const P = @TypeOf(listening);
     const ListenerView = P.ListenerView(*ex.IoUring);
     const ConnView = P.ConnectionView(*ex.IoUring);
+    const Handle = ex.protocol.sender.ValueOf(P.Initiate(*ex.IoUring));
 
     // Missing allocator fails explicitly for initiate and resolve.
     const Probe = struct {
@@ -514,14 +658,24 @@ test "whenAny races resource-owning initiates and missing allocator fails explic
     try t.expectError(error.MissingAllocator, listening.resolve(context, .{}).then(Probe, .{}).syncWait(.{}));
 
     const SendPing = struct {
-        pub fn call(_: @This(), conn: ConnView) ConnView.Send.LetValue(ConnView.ShutdownWrite, .{}) {
-            return conn.send("win", .{}).letValue(conn.shutdownWrite(), .{});
+        handle: Handle = undefined,
+        const Work = ConnView.Send.LetValue(ConnView.ShutdownWrite, .{});
+        pub fn call(self: *@This(), handle: Handle) cleanup.OnDeinit(Handle.closeAsync).LetValue(Work, .{}) {
+            self.handle = handle;
+            const conn = self.handle.view();
+            const work = conn.send("win", .{}).letValue(conn.shutdownWrite(), .{});
+            return cleanup.onDeinit(&self.handle, Handle.closeAsync).letValue(work, .{});
         }
     };
     const RecvPing = struct {
         buf: *[8]u8,
-        pub fn call(self: @This(), conn: ConnView) ConnView.ReceiveInto.Then(Check, .{}) {
-            return conn.receiveInto(self.buf, .{}).then(Check, .{});
+        handle: Handle = undefined,
+        const Work = ConnView.ReceiveInto.Then(Check, .{});
+        pub fn call(self: *@This(), handle: Handle) cleanup.OnDeinit(Handle.closeAsync).LetValue(Work, .{}) {
+            self.handle = handle;
+            const conn = self.handle.view();
+            const work = conn.receiveInto(self.buf, .{}).then(Check, .{});
+            return cleanup.onDeinit(&self.handle, Handle.closeAsync).letValue(work, .{});
         }
         const Check = struct {
             pub fn call(_: @This(), ev: ConnView.Received) !void {
@@ -533,29 +687,36 @@ test "whenAny races resource-owning initiates and missing allocator fails explic
         context: *ex.IoUring,
         format: @TypeOf(format),
         buf: *[8]u8,
+        handle: Listener = undefined,
         const DelayedInitiate = ex.time.SleepFor(*ex.IoUring).LetValue(P.Initiate(*ex.IoUring), .{});
         const Branches = struct { fast: P.Initiate(*ex.IoUring), slow: DelayedInitiate };
-        pub fn call(self: @This(), listener: ListenerView) !ex.WhenAll(.{
+        const Listener = ex.protocol.sender.ValueOf(P.Listen(*ex.IoUring));
+        const Work = ex.WhenAll(.{
             ex.WhenAny(Branches).LetValue(SendPing, .{}),
             ListenerView.Accept.LetValue(RecvPing, .{}),
-        }) {
+        });
+        pub fn call(self: *@This(), handle: Listener) !cleanup.OnDeinit(Listener.closeAsync).LetValue(Work, .{}) {
+            self.handle = handle;
+            errdefer self.handle.deinit();
+            const listener = self.handle.view();
             const addr = try listener.localEndpoint();
             const good = net.preconnection(.{ .remote = .{ .address = addr }, .security = .plaintext }, self.format);
             // Race two initiates; WhenAny keeps the winner open for SendPing and cancels/cleans up the loser.
-            return ex.whenAll(.{
+            const work = ex.whenAll(.{
                 ex.whenAny(Branches{
                     .fast = good.initiate(self.context, .{}),
                     .slow = ex.time.sleepFor(self.context, std.time.ns_per_s).letValue(good.initiate(self.context, .{}), .{}),
                 }).letValue(SendPing, .{}),
-                listener.accept().letValue(RecvPing, .{self.buf}),
+                listener.accept().letValue(RecvPing, .{ .buf = self.buf }),
             });
+            return cleanup.onDeinit(&self.handle, Listener.closeAsync).letValue(work, .{});
         }
     };
     var buf: [8]u8 = undefined;
-    try done(listening.listen(context, .{}).letValue(Race, .{ context, format, &buf }).retire());
+    try done(listening.listen(context, .{}).letValue(Race, .{ .context = context, .format = format, .buf = &buf }).retire());
 }
 
-test "acceptPending ticket transfers once, cleans up untaken fds, and pending.open outlives listener" {
+test "acceptPending transfers an independent socket that can be closed or opened after listener cleanup" {
     const linux = std.os.linux;
     const context = try ex.IoUring.init(t.allocator, .{});
     defer context.deinit();
@@ -564,8 +725,9 @@ test "acceptPending ticket transfers once, cleans up untaken fds, and pending.op
     const P = @TypeOf(listening);
     const ListenerView = P.ListenerView(*ex.IoUring);
     const ConnView = P.ConnectionView(*ex.IoUring);
+    const Handle = ex.protocol.sender.ValueOf(P.Initiate(*ex.IoUring));
 
-    // 1. Untaken ticket is closed automatically on cleanup (peer observes EOF).
+    // 1. Consumer closes the pending socket (peer observes EOF).
     {
         var listener: P.Listener(*ex.IoUring) = .{};
         try done(listening.listenInto(context, &listener, .{}));
@@ -577,15 +739,17 @@ test "acceptPending ticket transfers once, cleans up untaken fds, and pending.op
         defer done(client.close()) catch unreachable;
 
         const Ignore = struct {
-            pub fn call(_: @This(), _: ListenerView.PendingTicket) void {}
+            pub fn call(_: @This(), value: ListenerView.Pending) void {
+                var pending = value;
+                pending.deinit();
+            }
         };
         try done(listener.view().acceptPending().then(Ignore, .{}));
         var buf: [8]u8 = undefined;
         try t.expectEqual(ConnView.Received.eof, (try client.view().receiveInto(&buf, .{}).syncWait(.{})).?[0]);
     }
 
-    // 2. ticket.take() succeeds once, second take returns ResourceAlreadyTaken;
-    //    taken Pending outlives listener.close() and still opens & exchanges messages.
+    // 2. A moved pending socket outlives the listener.
     {
         var listener: P.Listener(*ex.IoUring) = .{};
         try done(listening.listenInto(context, &listener, .{}));
@@ -595,14 +759,9 @@ test "acceptPending ticket transfers once, cleans up untaken fds, and pending.op
         try done(dial.initiateInto(context, &client, .{}));
         defer done(client.close()) catch unreachable;
 
-        const TakeOnce = struct {
-            pub fn call(_: @This(), ticket: ListenerView.PendingTicket) !ListenerView.Pending {
-                const pending = try ticket.take();
-                try t.expectError(error.ResourceAlreadyTaken, ticket.take());
-                return pending;
-            }
-        };
-        var pending = (try listener.view().acceptPending().then(TakeOnce, .{}).syncWait(.{ .allocator = t.allocator })).?[0];
+        var received = (try listener.view().acceptPending().syncWait(.{ .allocator = t.allocator })).?[0];
+        var pending = received.move();
+        try t.expectEqual(-1, received.fd);
         errdefer pending.deinit();
 
         // Close the listener BEFORE opening the pending connection!
@@ -613,8 +772,13 @@ test "acceptPending ticket transfers once, cleans up untaken fds, and pending.op
 
         const ReadOne = struct {
             buf: *[16]u8,
-            pub fn call(self: @This(), conn: ConnView) ConnView.ReceiveInto.Then(Check, .{}) {
-                return conn.receiveInto(self.buf, .{}).then(Check, .{});
+            handle: Handle = undefined,
+            const Work = ConnView.ReceiveInto.Then(Check, .{});
+            pub fn call(self: *@This(), handle: Handle) cleanup.OnDeinit(Handle.closeAsync).LetValue(Work, .{}) {
+                self.handle = handle;
+                const conn = self.handle.view();
+                const work = conn.receiveInto(self.buf, .{}).then(Check, .{});
+                return cleanup.onDeinit(&self.handle, Handle.closeAsync).letValue(work, .{});
             }
             const Check = struct {
                 pub fn call(_: @This(), ev: ConnView.Received) !void {
@@ -623,7 +787,7 @@ test "acceptPending ticket transfers once, cleans up untaken fds, and pending.op
             };
         };
         var buf: [16]u8 = undefined;
-        try done(pending.open().letValue(ReadOne, .{&buf}).retire());
+        try done(pending.move().open().letValue(ReadOne, .{ .buf = &buf }).retire());
     }
 
     // 3. pending.deinit() closes the fd cleanly when spawn fails before open() starts.
@@ -637,12 +801,7 @@ test "acceptPending ticket transfers once, cleans up untaken fds, and pending.op
         try done(dial.initiateInto(context, &client, .{}));
         defer done(client.close()) catch unreachable;
 
-        const Take = struct {
-            pub fn call(_: @This(), ticket: ListenerView.PendingTicket) !ListenerView.Pending {
-                return ticket.take();
-            }
-        };
-        var pending = (try listener.view().acceptPending().then(Take, .{}).syncWait(.{ .allocator = t.allocator })).?[0];
+        var pending = (try listener.view().acceptPending().syncWait(.{ .allocator = t.allocator })).?[0];
         const raw_fd = pending.fd;
         pending.deinit();
         try t.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(raw_fd, linux.F.GETFD, 0)));
@@ -679,7 +838,10 @@ test "framed server spawns independent queries and serializes replies on the sam
         fn query(output: *u8, id: u8) void {
             output.* = "abc"[id];
         }
-        pub fn call(self: *@This(), item: Owner.View.Borrowed) !bool {
+        pub fn call(self: *@This(), input: Owner.OwnedReceive) !bool {
+            var owner_item = input;
+            defer owner_item.deinit();
+            const item = owner_item.event;
             if (item == .eof) return true;
             const id = try std.fmt.parseInt(u8, item.message.payload, 10);
             const job = ex.just(.{}).then(query, .{ &self.ids[self.count], id }).startsOn(self.workers.getScheduler()).uponError(failed, .{});

@@ -1,5 +1,6 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const connections = ex.execution.connect;
 const testing = std.testing;
 
 test "split is lazy, executes once, and caches for late subscribers" {
@@ -109,16 +110,16 @@ test "concurrent subscribers share exactly one asynchronous upstream" {
 
 test "shared cancellation notifies all subscribers and started operations own their state" {
     const AwaitStop = @import("support.zig").AwaitStop;
-    var source: ex.StopSource = .{};
+    var source: ex.protocol.stop_token.StopSource = .{};
     defer source.deinit();
-    var shared = try ex.asSender(AwaitStop{}).split(testing.allocator);
+    var shared = try ex.execution.sender.asSender(AwaitStop{}).split(testing.allocator);
     var sender = ex.whenAll(.{ shared.sender(), shared.sender() }).withStopToken(source.token());
     const Receiver = struct {
         stopped: bool = false,
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) ex.protocol.environment.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(_: *@This(), result: anyerror!*const @Tuple(&.{})) void {
+        pub fn setValue(_: *@This(), result: anyerror!@Tuple(&.{})) void {
             _ = result catch @panic("unexpected error");
             @panic("unexpected value");
         }
@@ -127,10 +128,27 @@ test "shared cancellation notifies all subscribers and started operations own th
         }
     };
     var receiver: Receiver = .{};
-    var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&operation, &sender, &receiver);
+    var operation: connections.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
+    connections.connectInto(&operation, &sender, &receiver);
     operation.start();
     shared.deinit(); // The active operations now own all references.
     _ = source.requestStop();
     try testing.expect(receiver.stopped);
+}
+
+test "split finishes cleanup before the first subscriber sees the cache" {
+    var semaphore = try ex.sync.Semaphore.init(1, 1);
+    const permit = (try semaphore.acquirePermit().syncWait(.{})).?[0];
+    var shared = try permit.hold().split(testing.allocator);
+    defer shared.deinit();
+    try testing.expectEqual(0, semaphore.available);
+    const Observe = struct {
+        fn available(s: *ex.sync.Semaphore) usize {
+            return s.available;
+        }
+    };
+    const first = shared.sender().then(Observe.available, .{&semaphore});
+    try testing.expectEqual(1, (try first.syncWait(.{})).?[0]);
+    try testing.expect((try shared.sender().syncWait(.{})) != null);
+    try testing.expectEqual(1, semaphore.available);
 }

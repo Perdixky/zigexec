@@ -1,8 +1,14 @@
 const std = @import("std");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const StopBridge = @import("../detail/stop_bridge.zig").StopBridge;
-const value_traits = @import("../execution/value_traits.zig");
-const core = @import("../execution/protocol.zig");
+const completions = @import("../protocol/completion.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const tokens = @import("../protocol/stop_token.zig");
+const child_slots = @import("../execution/child_slot.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const ownership = @import("../execution/ownership.zig");
+const receivers = @import("../execution/receiver.zig");
+const environment = @import("../protocol/environment.zig");
 const fluent = @import("../execution/sender.zig");
 const io_mod = @import("../io/root.zig");
 const raw = @import("../io/sender.zig");
@@ -36,7 +42,6 @@ pub fn sleepUntil(context: anytype, deadline: Instant) SleepUntil(@TypeOf(contex
 const Limit = union(enum) { absolute: Instant, relative: u64 };
 
 pub fn Deadline(comptime Context: type, comptime Target: type) type {
-    const has_borrowed = value_traits.borrowsOperation(Target.Values);
     return struct {
         context: Context,
         target: Target,
@@ -46,28 +51,32 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
 
         pub fn Operation(comptime R: type) type {
             return struct {
-                pub const deinit_children = .{ "target", "timer" };
-                deinit_state: core.DeinitStorage(.{ TargetSlot, core.DynamicChild(SleepUntil(Context), TimerReceiver) }) = .{},
                 context: Context,
                 limit: Limit,
-                receiver: core.TypedReceiver(Values, R),
-                target: TargetSlot = .{},
-                timer: core.DynamicChild(SleepUntil(Context), TimerReceiver) = .{},
+                receiver: receivers.Receiver(Values, R),
+                target: TargetSlot = .{ .child = .{} },
+                timer: TimerOp = .{},
                 bridge: StopBridge(R, 3) = .{},
                 winner: std.atomic.Value(Winner) = .init(.none),
-                result: core.CompletionRef(Values) = undefined,
-                started: StartGuard = .{},
+                result: completions.Completion(@Tuple(&.{})) = undefined,
                 const Op = @This();
-                const TargetSlot = if (has_borrowed) core.RetiringChild(Target, TargetReceiver) else core.ConnectedChild(Target, TargetReceiver);
+                const TimerOp = child_slots.DynamicChild(SleepUntil(Context), TimerReceiver);
+                const Parts = @Tuple(&.{ *TargetSlot, *TimerOp });
+                pub const deinit = if (operation_contract.hasDeinit(TargetSlot) or operation_contract.hasDeinit(TimerOp)) releaseChildren else null;
+                fn releaseChildren(self: *Op) lifetime.DeinitAllResult(Parts) {
+                    return lifetime.cleanupOperations(.{ &self.target, &self.timer });
+                }
+
+                const TargetSlot = child_slots.Handoff(child_slots.ConnectedChild(Target, TargetReceiver), Values, receivers.isRepeated(R));
                 const Winner = enum(u8) { none, target, timer };
 
-                pub fn reset(self: *Op) void {
+                pub fn reset(self: *Op) lifetime.ResetAllResult(Parts) {
                     self.bridge = .{};
                     self.winner.store(.none, .monotonic);
+                    return lifetime.resetOperations(.{ &self.target, &self.timer });
                 }
 
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     if (self.receiver.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     const now = Instant.now();
                     const deadline = switch (self.limit) {
@@ -81,7 +90,7 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
                         self.bridge.discardRemaining(2);
                     } else {
                         self.timer.connect(sleepUntil(self.context, deadline), TimerReceiver{ .op = self });
-                        self.target.start();
+                        self.target.child.start();
                         self.timer.start();
                     }
                     self.finishOne();
@@ -101,30 +110,25 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
                     if (!self.bridge.release()) return;
                     self.bridge.deinit();
                     if (self.receiver.getEnv().stop_token.stopRequested()) {
-                        self.result.discardValue();
+                        if (self.result == .value) ownership.discardOwned(&self.target.result);
                         self.result = .stopped;
                         self.winner.store(.none, .monotonic);
                     }
-                    if (comptime has_borrowed) {
-                        if (self.winner.load(.acquire) != .target) {
-                            return self.target.retire(core.CleanupContinuation.init(self, publishResult));
-                        }
+                    switch (self.result) {
+                        .value => self.receiver.setValue(self.target.result),
+                        .err => |err| self.receiver.setValue(err),
+                        .stopped => self.receiver.setStopped(),
                     }
-                    self.receiver.completeRef(self.result);
-                }
-
-                fn publishResult(self: *Op) void {
-                    self.receiver.completeRef(self.result);
                 }
 
                 const TargetReceiver = struct {
-                    pub const __zigexec_repeated = core.isRepeated(R);
+                    pub const __zigexec_repeated = receivers.isRepeated(R);
                     op: *Op,
-                    pub fn getEnv(self: @This()) core.Env {
+                    pub fn getEnv(self: @This()) environment.WithToken(receiver_contract.EnvOf(R), tokens.StopToken) {
                         return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
                     }
-                    pub fn setValue(self: @This(), outcome: anyerror!core.ValueRef(Values)) void {
-                        const values = outcome catch |err| {
+                    pub fn setValue(self: @This(), outcome: anyerror!Values) void {
+                        var values = outcome catch |err| {
                             if (self.op.claim(.target)) {
                                 self.op.result = .{ .err = err };
                                 self.op.bridge.requestStop();
@@ -133,10 +137,12 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
                             return;
                         };
                         if (self.op.claim(.target)) {
-                            self.op.result = .{ .value = values };
+                            ownership.assertDetached(&values, &self.op.target.child);
+                            self.op.target.save(values);
+                            self.op.result = .{ .value = .{} };
                             self.op.bridge.requestStop();
                         } else {
-                            core.discardOwned(values);
+                            ownership.discardOwned(&values);
                         }
                         self.op.finishOne();
                     }
@@ -151,10 +157,10 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
 
                 const TimerReceiver = struct {
                     op: *Op,
-                    pub fn getEnv(self: @This()) core.Env {
+                    pub fn getEnv(self: @This()) environment.WithToken(receiver_contract.EnvOf(R), tokens.StopToken) {
                         return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
                     }
-                    pub fn setValue(self: @This(), outcome: anyerror!*const SleepUntil(Context).Values) void {
+                    pub fn setValue(self: @This(), outcome: anyerror!SleepUntil(Context).Values) void {
                         _ = outcome catch |err| {
                             if (self.op.claim(.timer)) {
                                 self.op.result = .{ .err = err };
@@ -182,7 +188,7 @@ pub fn Deadline(comptime Context: type, comptime Target: type) type {
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             const Op = Operation(@TypeOf(receiver));
             out.* = .{ .context = self.context, .limit = self.limit, .receiver = .init(receiver) };
-            out.target.connect(self.target, Op.TargetReceiver{ .op = out });
+            out.target.child.connect(self.target, Op.TargetReceiver{ .op = out });
         }
     };
 }
@@ -197,51 +203,42 @@ pub fn OptionalDeadline(comptime Context: type, comptime Target: type) type {
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
-            const PlainOp = core.OperationOf(Target, core.TypedReceiver(Values, R));
-            const TimedOp = core.OperationOf(Timed, core.TypedReceiver(Values, R));
+            const PlainOp = operation_contract.ChildOf(Target, receivers.Receiver(Values, R));
+            const TimedOp = operation_contract.ChildOf(Timed, receivers.Receiver(Values, R));
             return struct {
                 child: union {
                     plain: PlainOp,
                     timed: TimedOp,
                 } = undefined,
                 is_timed: bool = false,
-                started: StartGuard = .{},
                 const Op = @This();
-                const async_reset = core.resetKind(PlainOp) == .async_cleanup or core.resetKind(TimedOp) == .async_cleanup;
-                pub const reset = if (async_reset) resetAsync else resetSync;
-                fn resetSync(self: *Op) void {
-                    if (self.is_timed) core.resetOperationSync(&self.child.timed) else core.resetOperationSync(&self.child.plain);
+                const Children = &[_]type{ PlainOp, TimedOp };
+                const Prepare = lifetime.Visit(*Op, .reset, Children, selected);
+                const Release = lifetime.Visit(*Op, .deinit, Children, selected);
+                fn selected(self: *Op, comptime i: usize) ?*Children[i] {
+                    if (i == 0) return if (!self.is_timed) &self.child.plain else null;
+                    return if (self.is_timed) &self.child.timed else null;
                 }
-                fn resetAsync(self: *Op, after: core.CleanupContinuation) void {
-                    if (self.is_timed) core.resetOperation(&self.child.timed, after) else core.resetOperation(&self.child.plain, after);
-                }
-
-                pub const needs_cleanup = core.needsCleanup(PlainOp) or core.needsCleanup(TimedOp);
+                pub const reset = if (operation_contract.anyHook(Children, .reset)) Prepare.run else null;
 
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     if (self.is_timed) self.child.timed.start() else self.child.plain.start();
                 }
-                pub fn deinitAsync(self: *Op, continuation: anytype) void {
-                    if (self.is_timed)
-                        core.cleanupOperation(&self.child.timed, continuation)
-                    else
-                        core.cleanupOperation(&self.child.plain, continuation);
-                }
+                pub const deinit = if (operation_contract.anyHook(Children, .deinit)) Release.run else null;
             };
         }
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
-            const r = core.TypedReceiver(Values, @TypeOf(receiver)).init(receiver);
+            const r = receivers.Receiver(Values, @TypeOf(receiver)).init(receiver);
             if (self.limit) |limit| {
                 out.* = .{ .child = .{ .timed = undefined }, .is_timed = true };
-                core.connectChild(&out.child.timed, Timed{
+                receivers.connectChild(&out.child.timed, Timed{
                     .context = self.context,
                     .target = self.target,
                     .limit = limit,
                 }, r);
             } else {
                 out.* = .{ .child = .{ .plain = undefined }, .is_timed = false };
-                core.connectChild(&out.child.plain, self.target, r);
+                receivers.connectChild(&out.child.plain, self.target, r);
             }
         }
     };
@@ -290,14 +287,15 @@ pub fn Timer(comptime Context: type) type {
             pub const Values = @Tuple(&.{Tick});
             pub fn Operation(comptime R: type) type {
                 return struct {
-                    pub const deinit_children = .{"child"};
                     clock: *Self,
-                    receiver: core.TypedReceiver(Values, R),
-                    child: core.DynamicChild(SleepUntil(Context), *Op) = .{},
-                    output: Values = undefined,
+                    receiver: receivers.Receiver(Values, R),
+                    child: ChildOp = .{},
                     const Op = @This();
+                    const ChildOp = child_slots.DynamicChild(SleepUntil(Context), *Op);
+                    pub const deinit = lifetime.ForwardChild(Op).deinit;
+                    pub const reset = lifetime.ForwardChild(Op).reset;
 
-                    pub fn getEnv(self: *Op) core.EnvOf(R) {
+                    pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
                     pub fn start(self: *Op) void {
@@ -308,7 +306,7 @@ pub fn Timer(comptime Context: type) type {
                         self.child.connect(sleepUntil(clock.context, clock.deadline.?), self);
                         self.child.start();
                     }
-                    pub fn setValue(self: *Op, result: anyerror!*const @Tuple(&.{})) void {
+                    pub fn setValue(self: *Op, result: anyerror!@Tuple(&.{})) void {
                         _ = result catch |err| return self.receiver.setValue(err);
                         const clock = self.clock;
                         const scheduled = clock.deadline.?;
@@ -317,8 +315,7 @@ pub fn Timer(comptime Context: type) type {
                         const following = @as(u128, scheduled.nanoseconds) + advance;
                         if (following > std.math.maxInt(u64)) return self.receiver.setValue(error.TimerOverflow);
                         clock.deadline = .{ .nanoseconds = @intCast(following) };
-                        self.output = .{.{ .scheduled = scheduled, .missed = missed }};
-                        self.receiver.setValue(&self.output);
+                        self.receiver.setValue(Values{.{ .scheduled = scheduled, .missed = missed }});
                     }
                     pub fn setStopped(self: *Op) void {
                         self.receiver.setStopped();

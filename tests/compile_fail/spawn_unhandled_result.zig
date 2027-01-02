@@ -3,9 +3,9 @@ const Sender = struct {
     pub const Values = ex.Values(.{});
     pub fn Operation(comptime R: type) type {
         return struct {
-            receiver: ex.TypedReceiver(Values, R),
+            receiver: ex.execution.receiver.Receiver(Values, R),
             pub fn start(self: *@This()) void {
-                const result: error{Unhandled}!*const Values = error.Unhandled;
+                const result: error{Unhandled}!Values = error.Unhandled;
                 self.receiver.setValue(result);
             }
         };
@@ -16,5 +16,5 @@ const Sender = struct {
 };
 test {
     var scope: ex.SimpleCountingScope = .{};
-    try ex.spawn(ex.asSender(Sender{}).retire(), scope.getToken(), .{});
+    try ex.spawn(ex.execution.sender.asSender(Sender{}).retire(), scope.getToken(), .{});
 }

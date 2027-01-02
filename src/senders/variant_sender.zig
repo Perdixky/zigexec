@@ -1,8 +1,12 @@
 //! A tagged choice of senders, with space for only the selected operation.
-const behaviour = @import("../detail/completion_behaviour.zig");
-const c = @import("../execution/protocol.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const scheduler_contract = @import("../protocol/scheduler.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const receivers = @import("../execution/receiver.zig");
+const sender_contract = @import("../protocol/sender.zig");
 const scheduling = @import("../detail/scheduled.zig");
-const diagnostics = @import("../detail/diagnostics.zig");
 const alternatives = @import("../detail/alternatives.zig");
 
 pub fn VariantSender(comptime Choice: type) type {
@@ -12,16 +16,16 @@ pub fn VariantSender(comptime Choice: type) type {
     if (fields.field_types.len == 0)
         @compileError("zigexec.variantSender: requires at least one sender");
     for (fields.field_types, fields.field_names) |S, name| {
-        if (!diagnostics.isSender(S))
+        if (!sender_contract.isSender(S))
             @compileError("zigexec.variantSender: field '" ++ name ++ "' must be a sender, got " ++ @typeName(S));
     }
     const Success = alternatives.Success(fields);
     const Scheduler = blk: {
         const first = fields.field_types[0];
-        if (!scheduling.hasCompletionScheduler(first)) break :blk void;
-        const T = scheduling.CompletionScheduler(first);
+        if (!scheduler_contract.hasCompletionScheduler(first)) break :blk void;
+        const T = scheduler_contract.CompletionScheduler(first);
         for (fields.field_types[1..]) |S| {
-            if (!scheduling.hasCompletionScheduler(S) or scheduling.CompletionScheduler(S) != T) break :blk void;
+            if (!scheduler_contract.hasCompletionScheduler(S) or scheduler_contract.CompletionScheduler(S) != T) break :blk void;
         }
         break :blk T;
     };
@@ -29,88 +33,73 @@ pub fn VariantSender(comptime Choice: type) type {
         choice: Choice,
         const Self = @This();
         pub const Values = Success.Values;
-        pub fn getCompletionBehaviour(comptime E: type) behaviour.CompletionBehaviour {
-            var result = behaviour.getCompletionBehaviour(fields.field_types[0], E);
-            for (fields.field_types[1..]) |S| result = result.common(behaviour.getCompletionBehaviour(S, E));
-            return result;
+        pub const CompletionBehavior = behavior.Routes(Route, behavior.bind(behavior.Topology.combine, fields.field_types));
+        fn Route(comptime E: type, comptime out: behavior.Channel) type {
+            return behavior.Alternatives(fields.field_types, E, out);
         }
-        pub const __zigexec_known_scheduler = Scheduler != void;
-        pub fn getCompletionScheduler(self: Self) Scheduler {
-            if (Scheduler == void) @compileError("zigexec.getCompletionScheduler: variant branches need a common success scheduler type");
+        pub const getCompletionScheduler = if (Scheduler != void) selectedScheduler else null;
+        fn selectedScheduler(self: Self) Scheduler {
             return switch (self.choice) {
                 inline else => |sender| scheduling.getCompletionScheduler(sender),
             };
         }
-        pub const needs_discard = blk: {
-            for (fields.field_types) |S| if (c.senderNeedsDiscard(S)) break :blk true;
-            break :blk false;
+        pub const discard = blk: {
+            for (fields.field_types) |S| if (sender_contract.senderNeedsDiscard(S)) break :blk release;
+            break :blk null;
         };
 
         pub fn transfersResources(self: Self) bool {
             return switch (self.choice) {
-                inline else => |sender| c.transfersResources(sender),
+                inline else => |sender| lifetime.transfersResources(sender),
             };
         }
 
-        pub fn discard(self: *Self) void {
+        fn release(self: *Self) void {
             switch (self.choice) {
-                inline else => |*sender| c.discardSender(sender),
+                inline else => |*sender| lifetime.discardSender(sender),
             }
         }
 
         pub fn Operation(comptime R: type) type {
             return struct {
                 // Homogeneous branches connect straight to the outer receiver.
-                receiver: if (Success.uniform) void else c.TypedReceiver(Values, R),
-                output: if (Success.uniform) void else Values = undefined,
+                receiver: if (Success.uniform) void else receivers.Receiver(Values, R),
                 active: Storage,
                 const Op = @This();
-                pub const __zigexec_repeated = c.isRepeated(R);
+                pub const __zigexec_repeated = receivers.isRepeated(R);
                 fn Receiver(comptime S: type) type {
-                    return if (Success.uniform) R else c.TypedReceiver(S.Values, *Op);
+                    return if (Success.uniform) R else receivers.Receiver(S.Values, *Op);
                 }
                 const Storage = blk: {
                     var ops: [fields.field_types.len]type = undefined;
                     for (fields.field_types, 0..) |S, i|
-                        ops[i] = c.OperationOf(S, Receiver(S));
+                        ops[i] = operation_contract.ChildOf(S, Receiver(S));
                     break :blk @Union(.auto, fields.tag_type, fields.field_names, &ops, &@splat(.{}));
                 };
-                pub const needs_cleanup = alternatives.needsCleanup(Storage);
 
-                const async_reset = blk: {
-                    for (@typeInfo(Storage).@"union".field_types) |Child| {
-                        if (c.resetKind(Child) == .async_cleanup) break :blk true;
-                    }
-                    break :blk false;
-                };
-                pub const reset = if (async_reset) resetAsync else resetSync;
-                fn resetSync(self: *Op) void {
-                    switch (self.active) {
-                        inline else => |*child| c.resetOperationSync(child),
-                    }
+                const Children = @typeInfo(Storage).@"union".field_types;
+                const Prepare = lifetime.Visit(*Op, .reset, Children, selected);
+                const Release = lifetime.Visit(*Op, .deinit, Children, selected);
+                fn selected(self: *Op, comptime i: usize) ?*Children[i] {
+                    return if (self.active == @field(fields.tag_type.?, fields.field_names[i]))
+                        &@field(self.active, fields.field_names[i])
+                    else
+                        null;
                 }
-                fn resetAsync(self: *Op, after: c.CleanupContinuation) void {
-                    switch (self.active) {
-                        inline else => |*child| c.resetOperation(child, after),
-                    }
-                }
+                pub const reset = if (operation_contract.anyHook(Children, .reset)) Prepare.run else null;
 
                 pub fn start(self: *Op) void {
                     switch (self.active) {
                         inline else => |*child| child.start(),
                     }
                 }
-                pub fn deinitAsync(self: *Op, after: anytype) void {
-                    switch (self.active) {
-                        inline else => |*child| c.cleanupOperation(child, after),
-                    }
-                }
-                pub fn getEnv(self: *Op) c.EnvOf(R) {
+                pub const deinit = if (operation_contract.anyHook(Children, .deinit)) Release.run else null;
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn setValue(self: *Op, result: anytype) void {
                     const values = result catch |err| return self.receiver.setValue(err);
-                    self.receiver.setValueInto(&self.output, Success.pack(values));
+                    self.receiver.setValue(Success.pack(values));
                 }
                 pub fn setStopped(self: *Op) void {
                     self.receiver.setStopped();
@@ -128,7 +117,7 @@ pub fn VariantSender(comptime Choice: type) type {
                         .active = @unionInit(Op.Storage, name, undefined),
                     };
                     const target = if (Success.uniform) receiver else Op.Receiver(@TypeOf(sender)).init(out);
-                    c.connectChild(&@field(out.active, name), sender, target);
+                    receivers.connectChild(&@field(out.active, name), sender, target);
                 },
             }
         }

@@ -59,19 +59,29 @@ def main():
     metrics = ["cycles:u", "instructions:u", "cycles:k", "instructions:k",
                "syscalls:sys_enter_io_uring_enter", "branch-misses:u", "cache-misses:u"]
     config = archive["profile"]["manifest"]["config"]
+    timings = []
+    if config.get("libxev_pair"):
+        metrics.remove("syscalls:sys_enter_io_uring_enter")
+        timings = ["rps", "cpu_us_per_echo", "user_ns_per_echo", "kernel_ns_per_echo",
+                   "core_softirq_ns_per_echo"]
     libraries = config["libraries"].split(",")
     scenarios = sorted({(run["metadata"]["bytes"], run["metadata"]["connections"]) for run in runs})
     lines = []
     for size, connections in scenarios:
         scenario_runs = [run for run in runs if (run["metadata"]["bytes"], run["metadata"]["connections"]) == (size, connections)]
         trials = len(scenario_runs) // len(libraries)
+        if config.get("libxev_pair"):
+            expected = {(lib, i) for lib in libraries for i in range(config["repetitions"])}
+            actual = {(r["metadata"]["library"], r["metadata"]["repetition"]) for r in scenario_runs}
+            if actual != expected or len(actual) != len(scenario_runs):
+                raise RuntimeError(f"incomplete or duplicate paired runs for {size} B / {connections} connections")
         lines += [
             f"# {size} B / {connections} connections: perf stat per validated echo",
             "",
             f"{trials} trials per binary; {config['warmup']:g}-second warmup and {config['seconds']:g}-second measurement. Values are medians of normalized counters. Kernel counters include interrupt work charged during the task, not just process system CPU.",
             "",
-            "| Library | " + " | ".join(metrics) + " |",
-            "|---|" + "---:|" * len(metrics),
+            "| Library | " + " | ".join(metrics + timings) + " |",
+            "|---|" + "---:|" * (len(metrics) + len(timings)),
         ]
         for library in libraries:
             values = []
@@ -79,6 +89,8 @@ def main():
             for metric in metrics:
                 median = statistics.median(run["counts"][metric]["per_echo"] for run in selected)
                 values.append(f"{median:.4f}" if metric.startswith("syscalls:") else f"{median:.2f}")
+            for key in timings:
+                values.append(f"{statistics.median(run['metadata'][key] for run in selected):.2f}")
             lines.append(f"| {library} | " + " | ".join(values) + " |")
         lines.append("")
     args.markdown.write_text("\n".join(lines).rstrip() + "\n")

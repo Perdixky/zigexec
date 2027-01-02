@@ -1,40 +1,59 @@
 //! Join a producer and a consumer, allowing the consumer to finish early.
 const std = @import("std");
-const core = @import("../execution/protocol.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const tokens = @import("../protocol/stop_token.zig");
+const child_slots = @import("../execution/child_slot.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const ownership = @import("../execution/ownership.zig");
+const receivers = @import("../execution/receiver.zig");
+const environment = @import("../protocol/environment.zig");
 const StopBridge = @import("../detail/stop_bridge.zig").StopBridge;
 
 pub fn FinishWith(comptime Input: type, comptime Output: type) type {
-    if (@import("../execution/borrowed_result.zig").contains(Output.Values))
-        @compileError("zigexec.finishWith: output success values must survive output cleanup");
     return struct {
         input: Input,
         output: Output,
         pub const Values = Output.Values;
 
         pub fn Operation(comptime R: type) type {
+            const E = environment.WithToken(receiver_contract.EnvOf(R), tokens.StopToken);
+            // Successful input never claims the result. An input rejection
+            // joined by start() cannot overlap the output's later start.
+            const failure = behavior.Either(behavior.ChannelOf(Input, E, .err), behavior.ChannelOf(Input, E, .stopped));
+            const serial = !failure.reachable or failure.timing == .synchronous or
+                (failure.affinity == .same_thread and behavior.affinity(Output, E) == .same_thread);
             return struct {
-                pub const deinit_children = .{ "input", "output" };
-                deinit_state: core.DeinitStorage(.{ core.RetiringChild(Input, Child(true)), core.RetiringChild(Output, Child(false)) }) = .{},
-                receiver: core.TypedReceiver(Values, R),
-                input: core.RetiringChild(Input, Child(true)) = .{},
-                output: core.RetiringChild(Output, Child(false)) = .{},
+                receiver: receivers.Receiver(Values, R),
+                input: InputOp = .{},
+                output: OutputOp = .{},
                 bridge: StopBridge(R, 3) = .{},
-                winner: std.atomic.Value(bool) = .init(false),
-                result: core.TypedReceiver(Values, R).Pending(false) = undefined,
+                retire_input: lifetime.Cleanup(InputOp, Op, finishOne) = .{},
+                retire_output: lifetime.Cleanup(OutputOp, Op, finishOne) = .{},
+                winner: if (serial) bool else std.atomic.Value(bool) = if (serial) false else .init(false),
+                result: receivers.Receiver(Values, R).Pending = undefined,
                 const Op = @This();
+                const InputOp = child_slots.RetiringChild(Input, Child(true));
+                const OutputOp = child_slots.RetiringChild(Output, Child(false));
+                const Parts = @Tuple(&.{ *InputOp, *OutputOp });
+                pub const deinit = if (operation_contract.hasDeinit(InputOp) or operation_contract.hasDeinit(OutputOp)) releaseChildren else null;
+                fn releaseChildren(self: *Op) lifetime.DeinitAllResult(Parts) {
+                    return lifetime.cleanupOperations(.{ &self.input, &self.output });
+                }
 
-                pub fn reset(self: *Op) void {
+                pub fn reset(self: *Op) lifetime.ResetAllResult(Parts) {
                     self.bridge = .{};
-                    self.winner.store(false, .monotonic);
+                    if (serial) self.winner = false else self.winner.store(false, .monotonic);
+                    return lifetime.resetOperations(.{ &self.input, &self.output });
                 }
 
                 pub fn start(self: *Op) void {
                     self.bridge.bindParent(self.receiver.getEnv(), self, cancel);
                     if (self.bridge.token().stopRequested()) {
                         self.result = .stopped;
-                        const done = core.CleanupContinuation.init(self, finishOne);
-                        self.input.retire(done);
-                        self.output.retire(done);
+                        self.retire_input.start(&self.input, self);
+                        self.retire_output.start(&self.output, self);
                     } else {
                         self.input.start();
                         self.output.start();
@@ -42,27 +61,34 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
                     self.finishOne();
                 }
 
+                fn claim(self: *Op) bool {
+                    if (!serial) return !self.winner.swap(true, .acq_rel);
+                    if (self.winner) return false;
+                    self.winner = true;
+                    return true;
+                }
+
                 fn Child(comptime is_input: bool) type {
                     return struct {
-                        pub const __zigexec_repeated = core.isRepeated(R);
+                        pub const __zigexec_repeated = receivers.isRepeated(R);
                         op: *Op,
-                        pub fn getEnv(self: @This()) core.Env {
+                        pub fn getEnv(self: @This()) E {
                             return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
                         }
                         pub fn setValue(self: @This(), result: anytype) void {
-                            const values = result catch |err| return self.retire(.{ .err = .init(err) });
-                            if (is_input) core.discardOwned(values);
-                            self.retire(if (is_input) null else .{ .value = core.moveValue(values) });
+                            var values = result catch |err| return self.retire(.{ .err = .init(err) });
+                            if (is_input) ownership.discardOwned(&values) else ownership.assertDetached(&values, &self.op.output);
+                            self.retire(if (is_input) null else .{ .value = values });
                         }
                         pub fn setStopped(self: @This()) void {
                             self.retire(.stopped);
                         }
-                        fn retire(self: @This(), completion: ?core.TypedReceiver(Values, R).Pending(false)) void {
+                        fn retire(self: @This(), completion: ?receivers.Receiver(Values, R).Pending) void {
                             const op = self.op;
                             // Signal the other branch before cleanup, which may
                             // be waiting for cancellation of that branch.
                             if (completion) |result| {
-                                if (!op.winner.swap(true, .acq_rel)) {
+                                if (op.claim()) {
                                     op.result = result;
                                     op.bridge.requestStop();
                                 } else {
@@ -70,8 +96,7 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
                                     loser.discardValue();
                                 }
                             }
-                            const retired = core.CleanupContinuation.init(op, finishOne);
-                            if (is_input) op.input.retire(retired) else op.output.retire(retired);
+                            if (is_input) op.retire_input.start(&op.input, op) else op.retire_output.start(&op.output, op);
                         }
                     };
                 }

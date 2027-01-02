@@ -34,7 +34,7 @@ pub const Slot = struct {
             state = self.state.cmpxchgStrong(state, .installing, .acq_rel, .acquire) orelse break;
         }
         if (state == .unbound) self.parent.init(token, self, onStop);
-        std.debug.assert(self.parent.source == token.source);
+        std.safety.assert(self.parent.source == token.source);
         self.context = context;
         self.function = function;
         if (self.state.cmpxchgStrong(.installing, .active, .release, .acquire) != null) return .stopped;
@@ -96,7 +96,7 @@ pub const Slot = struct {
     }
 };
 
-const Env = @import("../execution/environment.zig").Env;
+const Env = @import("../protocol/environment.zig").Env;
 
 fn count(ctx: *anyopaque) void {
     const n: *usize = @ptrCast(@alignCast(ctx));
@@ -110,7 +110,7 @@ test "a disabled token never binds a slot or a callback" {
     const env = Env{ .cancel_slot = &slot };
     try std.testing.expect(cb.initIn(env, &calls, count));
     cb.deinit();
-    const shield = env.withStopToken(@import("../execution/environment.zig").NeverStopToken{});
+    const shield = env.withStopToken(@import("../protocol/stop_token.zig").NeverStopToken{});
     try std.testing.expect(shield.cancel_slot == null);
     try std.testing.expect(cb.initIn(shield, &calls, count));
     cb.deinit();

@@ -1,8 +1,11 @@
 const std = @import("std");
-const c = @import("../execution/protocol.zig");
-const Connection = @import("../execution/connect.zig").Connection;
+const completions = @import("../protocol/completion.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const connections = @import("../execution/connect.zig");
+const environment = @import("../protocol/environment.zig");
 const RunLoop = @import("../schedulers/run_loop.zig").RunLoop;
-const StartScheduler = @import("../schedulers/start_scheduler.zig");
 const Task = @import("../detail/task.zig").Task;
 const Trampoline = @import("../schedulers/trampoline.zig").TrampolineScheduler;
 const WaitBatch = @import("../sync/wait_queue.zig").Batch;
@@ -10,24 +13,37 @@ const WaitBatch = @import("../sync/wait_queue.zig").Batch;
 /// Drive a caller-thread run loop through completion and operation cleanup.
 /// Supplies getStartScheduler when absent.
 pub fn syncWait(sender: anytype, env: anytype) anyerror!?@TypeOf(sender).Values {
+    const normalized = environment.normalize(env);
+    const T = @TypeOf(env);
+    if (comptime !@hasField(T, "start_scheduler") or @FieldType(T, "start_scheduler") == @TypeOf(null))
+        return waitFor(sender, normalized, true);
+    if (comptime @typeInfo(@FieldType(T, "start_scheduler")) == .optional) {
+        if (normalized.start_scheduler == null) return waitFor(sender, normalized, true);
+    }
+    return waitFor(sender, normalized, false);
+}
+
+fn waitFor(sender: anytype, env: anytype, comptime supply_loop: bool) anyerror!?@TypeOf(sender).Values {
     const S = @TypeOf(sender);
     const Values = S.Values;
-    if (comptime @import("../execution/borrowed_result.zig").contains(Values))
-        @compileError("zigexec: take the I/O result into caller-owned storage in a continuation before syncWait");
-    const E = @import("../execution/environment.zig").Normalize(@TypeOf(env));
-    const synchronous = comptime @import("../meta.zig").getCompletionBehaviour(S, E).isSynchronous();
+    const E = if (supply_loop) environment.WithScheduler(@TypeOf(env), RunLoop.Scheduler) else @TypeOf(env);
+    const synchronous = comptime behavior.timing(S, E) == .synchronous;
+    // Only this thread drives the private loop. A same-thread submission
+    // has already returned when the queued cleanup task begins.
+    const handoff = comptime !synchronous and behavior.affinity(S, E) != .same_thread;
     const Wait = struct {
         loop: RunLoop = .{},
         state: State,
-        operation: Connection(S, *State) = undefined,
+        operation: connections.Connection(S, *State) = undefined,
+        retirement: lifetime.Cleanup(connections.Connection(S, *State), Self, cleaned) = .{},
 
         const Self = @This();
         const State = struct {
             pub const defers_cleanup = true;
             env: E,
-            result: c.Completion(Values) = undefined,
+            result: completions.Completion(Values) = undefined,
             cleanup_task: Task = .{ .run = clean },
-            submit_done: if (synchronous) void else std.atomic.Value(bool) = if (synchronous) {} else .init(false),
+            submit_done: if (handoff) std.atomic.Value(bool) else void = if (handoff) .init(false) else {},
             env_read: if (synchronous) *bool else void,
             pub fn getEnv(self: *@This()) E {
                 // The borrowed start scheduler can receive tasks even from
@@ -35,32 +51,29 @@ pub fn syncWait(sender: anytype, env: anytype) anyerror!?@TypeOf(sender).Values 
                 if (synchronous) @atomicStore(bool, self.env_read, true, .monotonic);
                 return self.env;
             }
-            fn complete(self: *@This(), result: c.Completion(Values)) void {
+            fn complete(self: *@This(), result: completions.Completion(Values)) void {
                 self.result = result;
                 if (synchronous) return;
                 const wait: *Self = @fieldParentPtr("state", self);
                 wait.loop.getScheduler().submit(&self.cleanup_task) catch unreachable;
-                self.submit_done.store(true, .release);
+                if (handoff) self.submit_done.store(true, .release);
             }
             fn clean(task: *Task) void {
                 const self: *@This() = @fieldParentPtr("cleanup_task", task);
                 const wait: *Self = @fieldParentPtr("state", self);
-                c.cleanupOperation(&wait.operation, Cleaned{ .loop = &wait.loop });
+                wait.retirement.start(&wait.operation, wait);
             }
-            pub fn setValue(self: *@This(), result: anyerror!c.ValueRef(Values)) void {
+            pub fn setValue(self: *@This(), result: anyerror!Values) void {
                 const values = result catch |err| return self.complete(.{ .err = err });
-                self.complete(.{ .value = c.moveValue(values) });
+                self.complete(.{ .value = values });
             }
             pub fn setStopped(self: *@This()) void {
                 self.complete(.stopped);
             }
         };
-        const Cleaned = struct {
-            loop: *RunLoop,
-            pub fn run(self: @This()) void {
-                self.loop.finish();
-            }
-        };
+        fn cleaned(self: *Self) void {
+            self.loop.finish();
+        }
     };
     const saved_trampoline = Trampoline.suspendActive();
     defer Trampoline.restoreActive(saved_trampoline);
@@ -68,25 +81,25 @@ pub fn syncWait(sender: anytype, env: anytype) anyerror!?@TypeOf(sender).Values 
     defer WaitBatch.restoreActive(saved_batch);
     var env_read = false;
     var wait: Wait = .{ .state = .{
-        .env = @import("../execution/environment.zig").normalize(env),
+        .env = undefined,
         .env_read = if (synchronous) &env_read else {},
     } };
     const scheduler = wait.loop.getScheduler();
-    if (wait.state.env.start_scheduler == null) wait.state.env.start_scheduler = StartScheduler.init(&scheduler);
+    wait.state.env = if (supply_loop) env.withStartScheduler(scheduler) else env;
     var pending = sender;
-    c.connectInto(&wait.operation, &pending, &wait.state);
+    connections.connectInto(&wait.operation, &pending, &wait.state);
     wait.operation.start();
     if (synchronous) {
-        std.debug.assert(wait.operation.state.completed);
+        wait.operation.state.status.assertEql(.completed);
         // Concurrent environment reads have joined before start returned.
-        if (@TypeOf(wait.operation).needs_cleanup or env_read) {
+        if (operation_contract.hasDeinit(@TypeOf(wait.operation)) or env_read) {
             scheduler.submit(&wait.state.cleanup_task) catch unreachable;
             wait.loop.run();
         }
     } else {
         wait.loop.run();
         var spins: u32 = 0;
-        while (!wait.state.submit_done.load(.acquire)) {
+        while (handoff and !wait.state.submit_done.load(.acquire)) {
             spins += 1;
             if (spins < 64) std.atomic.spinLoopHint() else std.Thread.yield() catch {};
         }

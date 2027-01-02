@@ -1,5 +1,7 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const connections = ex.execution.connect;
 const testing = std.testing;
 const support = @import("support.zig");
 const Empty = support.Empty;
@@ -103,10 +105,10 @@ test "runLoop can be driven on caller thread with manual receiver" {
     const Receiver = struct {
         loop: *ex.RunLoop,
         called: bool = false,
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+        pub fn setValue(self: *@This(), result: anyerror!Empty) void {
             _ = result catch @panic("unexpected error");
             self.called = true;
             self.loop.finish();
@@ -117,8 +119,8 @@ test "runLoop can be driven on caller thread with manual receiver" {
     };
     var receiver: Receiver = .{ .loop = &loop };
     var sender = loop.getScheduler().schedule();
-    var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&operation, &sender, &receiver);
+    var operation: connections.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
+    connections.connectInto(&operation, &sender, &receiver);
     operation.start();
     try testing.expect(!receiver.called);
     loop.run();
@@ -142,10 +144,10 @@ test "custom sender and scheduler interoperate with free and fluent algorithms" 
         pub const Values = Ints;
         pub fn Operation(comptime R: type) type {
             return struct {
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: ex.execution.receiver.Receiver(Values, R),
                 output: Values = .{21},
                 pub fn start(self: *@This()) void {
-                    self.receiver.setValue(&self.output);
+                    self.receiver.setValue(self.output);
                 }
             };
         }
@@ -158,7 +160,7 @@ test "custom sender and scheduler interoperate with free and fluent algorithms" 
             return ex.just(.{});
         }
     };
-    try testing.expectEqual(42, (try ex.asSender(Custom{}).then(double, .{}).startsOn(CustomScheduler{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
+    try testing.expectEqual(42, (try ex.execution.sender.asSender(Custom{}).then(double, .{}).startsOn(CustomScheduler{}).syncWait(.{ .allocator = std.testing.allocator })).?[0]);
     try testing.expectEqual(42, (try ex.syncWait(ex.then(Custom{}, double, .{}), .{ .allocator = std.testing.allocator })).?[0]);
 }
 
@@ -200,11 +202,11 @@ test "finish drains jobs queued before run and closes further submissions" {
     var left: Capture = .{};
     var right: Capture = .{};
     var first_sender = ex.just(.{1}).startsOn(loop.getScheduler());
-    var first: ex.Connection(@TypeOf(first_sender), @TypeOf(&left)) = undefined;
-    ex.connectInto(&first, &first_sender, &left);
+    var first: connections.Connection(@TypeOf(first_sender), @TypeOf(&left)) = undefined;
+    connections.connectInto(&first, &first_sender, &left);
     var second_sender = ex.just(.{2}).startsOn(loop.getScheduler());
-    var second: ex.Connection(@TypeOf(second_sender), @TypeOf(&right)) = undefined;
-    ex.connectInto(&second, &second_sender, &right);
+    var second: connections.Connection(@TypeOf(second_sender), @TypeOf(&right)) = undefined;
+    connections.connectInto(&second, &second_sender, &right);
     first.start();
     second.start();
     loop.finish();
@@ -226,10 +228,10 @@ test "startsOn propagates start_scheduler into child environment" {
     const Receiver = struct {
         done: @import("support.zig").Event = .{},
         saw: bool = false,
-        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+        pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
             return .{};
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{bool})) void {
+        pub fn setValue(self: *@This(), result: anyerror!ex.Values(.{bool})) void {
             const values = result catch |err| {
                 std.debug.panic("unexpected error {s}", .{@errorName(err)});
                 return;
@@ -243,8 +245,8 @@ test "startsOn propagates start_scheduler into child environment" {
     };
     var receiver: Receiver = .{};
     var sender = ex.readEnv().then(CheckStartScheduler, .{}).startsOn(pool.getScheduler());
-    var op: ex.Connection(@TypeOf(sender), *Receiver) = undefined;
-    ex.connectInto(&op, &sender, &receiver);
+    var op: connections.Connection(@TypeOf(sender), *Receiver) = undefined;
+    connections.connectInto(&op, &sender, &receiver);
     op.start();
     receiver.done.wait();
     try testing.expect(receiver.saw);
@@ -253,8 +255,8 @@ test "startsOn propagates start_scheduler into child environment" {
     var sched = pool.getScheduler();
     var ptr_sender = ex.readEnv().then(CheckStartScheduler, .{}).startsOn(&sched);
     var ptr_receiver: Receiver = .{};
-    var ptr_op: ex.Connection(@TypeOf(ptr_sender), *Receiver) = undefined;
-    ex.connectInto(&ptr_op, &ptr_sender, &ptr_receiver);
+    var ptr_op: connections.Connection(@TypeOf(ptr_sender), *Receiver) = undefined;
+    connections.connectInto(&ptr_op, &ptr_sender, &ptr_receiver);
     ptr_op.start();
     ptr_receiver.done.wait();
     try testing.expect(ptr_receiver.saw);

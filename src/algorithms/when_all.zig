@@ -1,13 +1,16 @@
 const std = @import("std");
-const behaviour = @import("../detail/completion_behaviour.zig");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const StopBridge = @import("../detail/stop_bridge.zig").StopBridge;
-const protocol = @import("../execution/protocol.zig");
+const FanIn = @import("../detail/fan_in.zig").FanIn;
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const ownership = @import("../execution/ownership.zig");
+const receivers = @import("../execution/receiver.zig");
 
-fn ChildTuple(comptime Senders: type, comptime Parent: type, comptime results: bool) type {
+fn ChildTuple(comptime Senders: type, comptime Parent: type) type {
     const fields = @typeInfo(Senders).@"struct".field_types;
     var types: [fields.len]type = undefined;
-    for (fields, 0..) |f, i| types[i] = if (results) ?protocol.ValueRef(f.Values) else protocol.OperationOf(f, Parent.Child(i));
+    for (fields, 0..) |f, i| types[i] = operation.ChildOf(f, Parent.Child(i));
     return @Tuple(&types);
 }
 
@@ -16,68 +19,105 @@ pub fn WhenAll(comptime Senders: type) type {
     const count = inputs.len;
     comptime if (count < 2) @compileError("zigexec.whenAll: requires at least two senders");
 
-    const V = @import("../detail/tuple.zig").AllValues(Senders);
+    const offsets = comptime blk: {
+        var starts: [count + 1]usize = undefined;
+        starts[0] = 0;
+        for (inputs, 0..) |S, i| starts[i + 1] = starts[i] + @typeInfo(S.Values).@"struct".field_types.len;
+        break :blk starts;
+    };
+    const V = @import("../protocol/sender.zig").AllValues(Senders);
     return struct {
         senders: Senders,
         pub const Values = V;
         const Self = @This();
-        // Each child sees our private StopToken. When each start joins
-        // its completion, only the calling thread delivers the group.
-        const synchronous = behaviour.chain(inputs, protocol.Env).isSynchronous();
-        pub const completion_behaviour: behaviour.CompletionBehaviour = if (synchronous) .inline_completion else .unknown;
+        pub const CompletionBehavior = behavior.Routes(Route, behavior.Topology.static);
+        fn Route(comptime E: type, comptime out: behavior.Channel) type {
+            const Group = FanIn(inputs, E);
+            return Group.Delivery(Group.allPossible(out));
+        }
 
         pub fn Operation(comptime R: type) type {
+            const Group = FanIn(inputs, receiver_contract.EnvOf(R));
+            const synchronous = Group.all_synchronous;
+            const error_sources = Group.sources(.err);
+            const can_fail = error_sources != 0;
+            const compete = error_sources > 1 and !Group.serialClaims(.err);
+            // An empty success has nothing to move or discard. When stops
+            // cannot race, one flag replaces all per-branch success flags.
+            const empty = V == @Tuple(&.{}) and Group.serialClaims(.stopped);
+            const remember_stop = empty and Group.any(.stopped);
             return struct {
-                pub const deinit_children = .{"children"};
-                deinit_state: protocol.DeinitStorage(@typeInfo(ChildTuple(Senders, Op, false)).@"struct".field_types) = .{},
-                receiver: protocol.TypedReceiver(V, R),
-                children: ChildTuple(Senders, Op, false) = undefined,
+                receiver: receivers.Receiver(V, R),
+                children: Branches = undefined,
                 output: V = undefined,
-                results: ChildTuple(Senders, Op, true) = undefined,
-                // With synchronous children only start() delivers. Otherwise hold one
-                // extra reference until every child has been started.
-                bridge: StopBridge(R, if (synchronous) null else count + 1) = .{},
-                claimed: if (synchronous) void else std.atomic.Value(bool) = if (synchronous) {} else .init(false),
-                failure: ?protocol.TypedReceiver(V, R).Failure = null,
-                started: StartGuard = .{},
+                results: if (empty) void else [count]bool = undefined,
+                stopped: if (remember_stop) bool else void = if (remember_stop) false else {},
+                bridge: Group.Bridge(R) = .{},
+                claimed: if (compete) std.atomic.Value(bool) else void = if (compete) .init(false) else {},
+                failure: if (can_fail) ?receivers.Receiver(V, R).Failure else void = if (can_fail) null else {},
                 const Op = @This();
-                pub fn reset(self: *Op) void {
+                const Branches = ChildTuple(Senders, Op);
+                pub const deinit = if (operation.anyHook(@typeInfo(Branches).@"struct".field_types, .deinit)) releaseBranches else null;
+                fn releaseBranches(self: *Op) lifetime.DeinitAllResult(*Branches) {
+                    return lifetime.cleanupOperations(&self.children);
+                }
+
+                pub fn reset(self: *Op) lifetime.ResetAllResult(*Branches) {
                     self.bridge = .{};
-                    if (!synchronous) self.claimed.store(false, .monotonic);
-                    self.failure = null;
+                    if (compete) self.claimed.store(false, .monotonic);
+                    if (can_fail) self.failure = null;
+                    if (remember_stop) self.stopped = false;
+                    return lifetime.resetOperations(&self.children);
                 }
 
                 pub fn start(self: *Op) void {
-                    self.started.begin();
-                    if (comptime @FieldType(protocol.EnvOf(R), "stop_token") != protocol.NeverStopToken)
+                    if (Group.stoppable)
                         self.bridge.bindParent(self.receiver.getEnv(), self, requestStop);
                     inline for (&self.children) |*child| child.start();
                     if (synchronous) return self.deliver();
+                    // Make sure we have already called every `start()`.
                     self.finishOne();
                 }
+
                 fn Child(comptime i: usize) type {
                     return struct {
-                        pub const __zigexec_repeated = protocol.isRepeated(R);
+                        pub const __zigexec_repeated = receivers.isRepeated(R);
                         op: *Op,
-                        pub fn getEnv(self: @This()) protocol.Env {
+                        pub fn getEnv(self: @This()) Group.ChildEnv {
                             return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
                         }
                         pub fn setValue(self: @This(), result: anytype) void {
                             const values = result catch |e| {
-                                self.op.results[i] = null;
-                                const first = if (synchronous) self.op.failure == null else !self.op.claimed.swap(true, .monotonic);
+                                if (!empty) self.op.results[i] = false;
+                                if (!can_fail) unreachable;
+                                // A sole error source can publish without reading the slot.
+                                const first = if (error_sources == 1)
+                                    true
+                                else if (compete)
+                                    !self.op.claimed.swap(true, .monotonic)
+                                else
+                                    self.op.failure == null;
                                 if (first) self.op.failure = .init(e);
                                 self.op.bridge.requestStop();
-                                self.op.finishOne();
+                                if (comptime Group.needsArrival(i)) self.op.finishOne();
                                 return;
                             };
-                            self.op.results[i] = values;
-                            self.op.finishOne();
+                            if (!empty) {
+                                ownership.assertDetached(&values, &self.op.children[i]);
+                                // Each child writes only its own fields before signalling arrival.
+                                inline for (offsets[i]..offsets[i + 1], 0..) |dst, j|
+                                    self.op.output[dst] = values[j];
+                                self.op.results[i] = true;
+                            }
+                            if (comptime Group.needsArrival(i)) self.op.finishOne();
                         }
                         pub fn setStopped(self: @This()) void {
-                            self.op.results[i] = null;
+                            if (empty) {
+                                if (!remember_stop) unreachable;
+                                self.op.stopped = true;
+                            } else self.op.results[i] = false;
                             self.op.bridge.requestStop();
-                            self.op.finishOne();
+                            if (comptime Group.needsArrival(i)) self.op.finishOne();
                         }
                     };
                 }
@@ -88,36 +128,39 @@ pub fn WhenAll(comptime Senders: type) type {
                     self.finishOne();
                 }
                 fn discardResults(self: *Op) void {
-                    inline for (self.results) |result| if (result) |v| protocol.discardOwned(v);
+                    if (empty) return;
+                    inline for (self.results, 0..) |present, i| {
+                        if (present) inline for (offsets[i]..offsets[i + 1]) |j| {
+                            ownership.discardOwned(&self.output[j]);
+                        };
+                    }
                 }
                 fn finishOne(self: *Op) void {
                     if (!synchronous and self.bridge.release()) self.deliver();
                 }
                 fn deliver(self: *Op) void {
                     self.bridge.deinit();
-                    if (self.failure) |failure| {
+                    if (can_fail) if (self.failure) |failure| {
                         self.discardResults();
                         return failure.deliver(self.receiver);
+                    };
+                    if (empty) {
+                        if (remember_stop and self.stopped) return self.receiver.setStopped();
+                        return self.receiver.setValue(.{});
                     }
                     inline for (self.results) |result| {
-                        if (result == null) {
+                        if (!result) {
                             self.discardResults();
                             return self.receiver.setStopped();
                         }
                     }
-                    comptime var offset = 0;
-                    inline for (self.results) |result| {
-                        inline for (@typeInfo(@TypeOf(result.?.*)).@"struct".field_types, 0..) |_, j|
-                            self.output[offset + j] = protocol.moveValue(&result.?[j]);
-                        offset += @typeInfo(@TypeOf(result.?.*)).@"struct".field_types.len;
-                    }
-                    self.receiver.setValue(&self.output);
+                    self.receiver.setValue(self.output);
                 }
             };
         }
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .receiver = .init(receiver) };
-            inline for (self.senders, 0..) |sender, i| protocol.connectChild(&out.children[i], sender, Operation(@TypeOf(receiver)).Child(i){ .op = out });
+            inline for (self.senders, 0..) |sender, i| receivers.connectChild(&out.children[i], sender, Operation(@TypeOf(receiver)).Child(i){ .op = out });
         }
     };
 }

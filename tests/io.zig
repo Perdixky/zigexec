@@ -1,10 +1,13 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const tokens = ex.protocol.stop_token;
 const t = std.testing;
 
-// This deliberately synchronous backend validates the I/O sender protocol
-// independently of Linux, including inline completion and cancellation cleanup.
+// Complete Linux requests inline to exercise cancellation cleanup without a ring.
 pub const Backend = struct {
+    pub const Instant = ex.time.Instant;
+    pub const withTimeout = ex.time.withTimeout;
+    pub const withDeadline = ex.time.withDeadline;
     calls: usize = 0,
     pub const Request = struct {
         description: ex.io.Description,
@@ -30,7 +33,7 @@ pub const Backend = struct {
     }
 };
 
-test "I/O senders are lazy and work with a different backend" {
+test "Linux I/O senders remain lazy when requests complete inline" {
     var backend: Backend = .{};
     var buffer: [4]u8 = undefined;
     const sender = ex.io.readSome(&backend, 1, &buffer, 0);
@@ -40,9 +43,29 @@ test "I/O senders are lazy and work with a different backend" {
     try t.expectEqual(1, backend.calls);
 }
 
+test "a file guard releases its borrow before downstream delivery in every token mode" {
+    const File = ex.fs.File(*Backend);
+    const Check = struct {
+        fn release(file: *File, count: usize) !usize {
+            try t.expectEqual(42, try file.release());
+            return count;
+        }
+    };
+    var backend: Backend = .{};
+    var file: File = .{};
+    var outer: tokens.StopSource = .{};
+    defer outer.deinit();
+    inline for (.{ .{}, .{ .stop_token = tokens.StopToken{} }, .{ .stop_token = file.control.stop.token() }, .{ .stop_token = outer.token() } }) |env| {
+        file.adopt(&backend, 42);
+        const work = file.view().writeSome("abc").then(Check.release, .{&file});
+        try t.expectEqual(3, (try work.syncWait(env)).?[0]);
+    }
+    try t.expectEqual(4, backend.calls);
+}
+
 test "I/O pre-cancel unregisters callback before inline completion" {
     var backend: Backend = .{};
-    var source: ex.StopSource = .{};
+    var source: tokens.StopSource = .{};
     _ = source.requestStop();
     try t.expectEqual(null, try ex.io.sleepFor(&backend, 100).withStopToken(source.token()).syncWait(.{ .allocator = std.testing.allocator }));
     source.deinit();
@@ -50,7 +73,7 @@ test "I/O pre-cancel unregisters callback before inline completion" {
 
 test "repeat rearms the request and accepts inline completion from cancellation" {
     const CancelOnThird = struct {
-        source: *ex.StopSource,
+        source: *tokens.StopSource,
         calls: usize = 0,
         cancels: usize = 0,
         pub const Request = Backend.Request;
@@ -74,7 +97,7 @@ test "repeat rearms the request and accepts inline completion from cancellation"
             return false;
         }
     };
-    var source: ex.StopSource = .{};
+    var source: tokens.StopSource = .{};
     defer source.deinit();
     var backend = CancelOnThird{ .source = &source };
     const task = ex.io.sleepFor(&backend, 42).then(CancelOnThird.again, .{}).repeatUntil();
@@ -112,7 +135,7 @@ const ShortSendBackend = struct {
     first: ?[*]const u8 = null,
     zero: bool = false,
     fail_after: ?usize = null,
-    stop: ?*ex.StopSource = null,
+    stop: ?*tokens.StopSource = null,
     pub const Request = Backend.Request;
     pub fn cancel(_: *@This(), request: *Request) void {
         request.canceled = true;
@@ -125,7 +148,7 @@ const ShortSendBackend = struct {
         }
         const bytes = request.description.send.buffer;
         if (self.first) |ptr| {
-            std.debug.assert(bytes.ptr == ptr + self.total);
+            std.safety.assert(bytes.ptr == ptr + self.total);
         } else self.first = bytes.ptr;
         const count = if (self.zero) 0 else @min(bytes.len, 3);
         self.total += count;
@@ -153,7 +176,7 @@ test "sendAll handles empty buffers zero progress failure and stop between write
     backend = .{ .fail_after = 1 };
     try t.expectError(error.ConnectionReset, ex.io.sendAll(&backend, 1, "abcdef", 0).syncWait(.{ .allocator = std.testing.allocator }));
     try t.expectEqual(3, backend.total);
-    var source: ex.StopSource = .{};
+    var source: tokens.StopSource = .{};
     defer source.deinit();
     backend = .{ .stop = &source };
     try t.expectEqual(null, try ex.io.sendAll(&backend, 1, "abcdef", 0).withStopToken(source.token()).syncWait(.{ .allocator = std.testing.allocator }));
@@ -168,7 +191,7 @@ const FragmentBackend = struct {
     written: [16]u8 = undefined,
     processed: usize = 0,
     calls: usize = 0,
-    stop: ?*ex.StopSource = null,
+    stop: ?*tokens.StopSource = null,
 
     pub fn cancel(_: *@This(), request: *Request) void {
         request.canceled = true;
@@ -179,7 +202,7 @@ const FragmentBackend = struct {
         const expected_offset = if (self.first_offset == ex.io.current_offset) self.first_offset else self.first_offset + self.processed;
         const count = switch (request.description) {
             .write => |a| value: {
-                std.debug.assert(a.offset == expected_offset);
+                std.safety.assert(a.offset == expected_offset);
                 const n = @min(2, a.buffer.len);
                 @memcpy(self.written[self.processed..][0..n], a.buffer[0..n]);
                 break :value n;
@@ -187,7 +210,7 @@ const FragmentBackend = struct {
             .read, .recv => value: {
                 const buf = switch (request.description) {
                     .read => |a| blk: {
-                        std.debug.assert(a.offset == expected_offset);
+                        std.safety.assert(a.offset == expected_offset);
                         break :blk a.buffer;
                     },
                     .recv => |a| a.buffer,
@@ -229,7 +252,7 @@ test "recvExact observes EOF and stop after a partial read; zero length and inva
     try t.expectEqual(0, backend.calls);
     try t.expectError(error.UnexpectedEof, ex.io.recvExact(&backend, 0, &buf).syncWait(.{}));
     try t.expectEqualStrings("abc", buf[0..3]);
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     backend = .{ .first_offset = 0, .source = "1234", .stop = &stop };
     try t.expectEqual(null, try ex.io.recvExact(&backend, 0, &buf).withStopToken(stop.token()).syncWait(.{}));
@@ -239,7 +262,7 @@ test "recvExact observes EOF and stop after a partial read; zero length and inva
 
 test "repeat cancels both pending I/O branches behind a single whenAll registration" {
     const Pending = struct {
-        source: *ex.StopSource,
+        source: *tokens.StopSource,
         first: ?*Request = null,
         canceled: usize = 0,
         pub const Request = Backend.Request;
@@ -266,7 +289,7 @@ test "repeat cancels both pending I/O branches behind a single whenAll registrat
             self.canceled += 1;
         }
     };
-    var source: ex.StopSource = .{};
+    var source: tokens.StopSource = .{};
     defer source.deinit();
     var pending = Pending{ .source = &source };
     const loop = ex.whenAll(.{ ex.io.sleepFor(&pending, 1), ex.io.sleepFor(&pending, 2) }).repeat();

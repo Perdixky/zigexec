@@ -1,26 +1,30 @@
 //! Uniform fluent facade. Free functions and methods use the same algorithms.
 const std = @import("std");
+const isFacade = contract.isFacade;
 const cb = @import("../callbacks/init.zig");
 const adapt = @import("../algorithms/adaptors.zig");
 const types = @import("../types.zig");
-const core = @import("protocol.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const contract = @import("../protocol/sender.zig");
+const tokens = @import("../protocol/stop_token.zig");
 const transform = @import("../algorithms/transform.zig");
 const let_algo = @import("../algorithms/let.zig");
 const let_value = @import("../algorithms/let_value.zig");
-const time = @import("../time/root.zig");
-const StartScheduler = @import("../schedulers/start_scheduler.zig");
 
 pub fn Sender(comptime Impl: type) type {
-    if (isFacade(Impl)) return Impl;
+    return if (isFacade(Impl)) Impl else Facade(Impl);
+}
+
+pub fn Facade(comptime Impl: type) type {
     return struct {
-        /// Mark this type as a fluent facade.
-        pub const __zigexec_facade = true;
         pub const Implementation = Impl;
 
         inner: Impl,
         pub const Values = Impl.Values;
+        pub const CompletionBehavior = behavior.CompletionBehaviorOf(Impl);
         pub fn Operation(comptime R: type) type {
-            return @import("receiver.zig").OperationOf(Impl, R);
+            return operation_contract.OperationOf(Impl, R);
         }
         const Self = @This();
 
@@ -84,10 +88,10 @@ pub fn Sender(comptime Impl: type) type {
             return types.FinishWith(Self, Output);
         }
         pub fn WithTimeout(comptime Context: type) type {
-            return time.WithTimeout(Context, Self);
+            return @TypeOf(@as(Context, undefined).withTimeout(@as(Self, undefined), 0));
         }
         pub fn WithDeadline(comptime Context: type) type {
-            return time.WithDeadline(Context, Self);
+            return @TypeOf(@as(Context, undefined).withDeadline(@as(Self, undefined), undefined));
         }
         pub const Shared = types.Shared(Self);
         pub fn Associated(comptime Token: type) type {
@@ -170,10 +174,10 @@ pub fn Sender(comptime Impl: type) type {
         pub fn stoppedAsError(self: Self, err: anyerror) StoppedAsError {
             return adapt.stoppedAsError(self, err);
         }
-        pub fn syncWaitWithVariant(self: Self, env: anytype) anyerror!?@import("../meta.zig").ValueOf(IntoVariant) {
+        pub fn syncWaitWithVariant(self: Self, env: anytype) anyerror!?contract.ValueOf(IntoVariant) {
             return adapt.syncWaitWithVariant(self, env);
         }
-        pub fn withStopToken(self: Self, token: core.StopToken) WithStopToken {
+        pub fn withStopToken(self: Self, token: tokens.StopToken) WithStopToken {
             return asSender(@import("../algorithms/with_stop_token.zig").withStopToken(self, token));
         }
         pub fn retire(self: Self) Retire {
@@ -186,15 +190,15 @@ pub fn Sender(comptime Impl: type) type {
             });
         }
         pub fn withTimeout(self: Self, context: anytype, nanoseconds: u64) WithTimeout(@TypeOf(context)) {
-            return time.withTimeout(context, self, nanoseconds);
+            return context.withTimeout(self, nanoseconds);
         }
-        pub fn withDeadline(self: Self, context: anytype, deadline: time.Instant) WithDeadline(@TypeOf(context)) {
-            return time.withDeadline(context, self, deadline);
+        pub fn withDeadline(self: Self, context: anytype, deadline: @TypeOf(context.*).Instant) WithDeadline(@TypeOf(context)) {
+            return context.withDeadline(self, deadline);
         }
         pub fn split(self: Self, allocator: std.mem.Allocator) !Shared {
             return @import("../algorithms/split.zig").split(allocator, self);
         }
-        pub fn splitWithScheduler(self: Self, allocator: std.mem.Allocator, scheduler: StartScheduler) !Shared {
+        pub fn splitWithScheduler(self: Self, allocator: std.mem.Allocator, scheduler: anytype) !types.SharedWithScheduler(Self, @TypeOf(scheduler)) {
             return @import("../algorithms/split.zig").splitWithScheduler(allocator, self, scheduler);
         }
         pub fn associate(self: Self, token: anytype) Associated(@TypeOf(token)) {
@@ -204,21 +208,21 @@ pub fn Sender(comptime Impl: type) type {
             return @import("../consumers/sync_wait.zig").syncWait(self, env);
         }
         pub fn deinit(self: *Self) void {
-            if (comptime !@hasDecl(Impl, "deinit"))
-                @compileError("zigexec.Sender.deinit: " ++ @typeName(Impl) ++ " does not own pre-connect resources");
+            if (comptime !contract.hasRelease(Impl, "deinit"))
+                @compileError("zigexec.execution.sender.Sender.deinit: " ++ @typeName(Impl) ++ " does not own pre-connect resources");
             self.inner.deinit();
         }
         pub fn move(self: *Self) Self {
-            return .{ .inner = @import("value_traits.zig").moveSlot(&self.inner) };
+            return .{ .inner = @import("ownership.zig").moveSlot(&self.inner) };
         }
         pub fn isEngaged(self: Self) bool {
-            if (comptime !@hasDecl(Impl, "isEngaged"))
-                @compileError("zigexec.Sender.isEngaged: " ++ @typeName(Impl) ++ " does not expose engagement state");
+            if (comptime !contract.hasQuery(Impl, "isEngaged"))
+                @compileError("zigexec.execution.sender.Sender.isEngaged: " ++ @typeName(Impl) ++ " does not expose engagement state");
             return self.inner.isEngaged();
         }
         pub fn clone(self: *const Self) Self {
-            if (comptime !@hasDecl(Impl, "clone"))
-                @compileError("zigexec.Sender.clone: " ++ @typeName(Impl) ++ " does not support cloning");
+            if (comptime !contract.isCloneable(Impl))
+                @compileError("zigexec.execution.sender.Sender.clone: sender does not support cloning");
             return .{ .inner = self.inner.clone() };
         }
     };
@@ -228,8 +232,4 @@ pub fn Sender(comptime Impl: type) type {
 pub fn asSender(implementation: anytype) Sender(@TypeOf(implementation)) {
     if (comptime isFacade(@TypeOf(implementation))) return implementation;
     return .{ .inner = implementation };
-}
-
-fn isFacade(comptime T: type) bool {
-    return @typeInfo(T) == .@"struct" and @hasDecl(T, "__zigexec_facade");
 }

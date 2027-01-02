@@ -2,18 +2,25 @@
 //! stop before it starts. An executing job retains its inputs until it returns.
 const std = @import("std");
 const blocking = @import("../detail/blocking.zig");
-const core = @import("../execution/protocol.zig");
+const contract = @import("protocol.zig");
+const completions = @import("../protocol/completion.zig");
+const environment = @import("../protocol/environment.zig");
+const tokens = @import("../protocol/stop_token.zig");
+const connections = @import("../execution/connect.zig");
+const receivers = @import("../execution/receiver.zig");
 const fluent = @import("../execution/sender.zig");
 const ScheduleTask = @import("../detail/task.zig").Task;
 const ThreadPool = @import("../schedulers/thread_pool.zig").ThreadPool;
 
 const Worker = @This();
+pinned: @import("../detail/move_guard.zig").SharedPin = .unbound,
 pool: *ThreadPool,
 allocator: std.mem.Allocator,
 capacity: usize,
 active: std.atomic.Value(usize) = .init(0),
 
 /// The allocator must support calls from the submitting and worker threads.
+/// Keep the worker at a stable address from its first job until deinit.
 pub fn init(allocator: std.mem.Allocator, threads: usize, capacity: usize) !Worker {
     if (capacity == 0) return error.InvalidWorkerCapacity;
     return .{ .pool = try ThreadPool.init(allocator, threads), .allocator = allocator, .capacity = capacity };
@@ -21,10 +28,12 @@ pub fn init(allocator: std.mem.Allocator, threads: usize, capacity: usize) !Work
 
 /// Call after retiring all operations that use this worker.
 pub fn deinit(self: *Worker) void {
+    self.pinned.assertUnchangedOrUnbound();
     self.pool.deinit();
 }
 
 fn submit(self: *Worker, task: *ScheduleTask) !void {
+    self.pinned.assertUnchanged();
     var active = self.active.load(.monotonic);
     while (active < self.capacity) {
         active = self.active.cmpxchgWeak(active, active + 1, .acq_rel, .monotonic) orelse {
@@ -39,6 +48,7 @@ fn submit(self: *Worker, task: *ScheduleTask) !void {
 }
 
 fn retire(self: *Worker) void {
+    self.pinned.assertUnchanged();
     _ = self.active.fetchSub(1, .release);
 }
 
@@ -46,15 +56,14 @@ fn JobImpl(comptime Spec: type) type {
     return struct {
         worker: ?*Worker,
         spec: Spec,
-        pub const Values = Spec.Values;
+        pub const Values = contract.JobValues(Spec, false);
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
             return struct {
                 sender: Self,
-                receiver: core.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 task: ScheduleTask = .{ .run = execute },
-                output: Values = undefined,
                 const Op = @This();
 
                 pub fn start(self: *Op) void {
@@ -71,15 +80,15 @@ fn JobImpl(comptime Spec: type) type {
                     const token = self.receiver.getEnv().stop_token;
                     const result = if (token.stopRequested()) error.Canceled else self.sender.spec.run();
                     if (self.sender.worker) |worker| worker.retire();
-                    self.output = result catch |err| {
+                    const output = result catch |err| {
                         if (token.stopRequested() or err == error.Canceled) return self.receiver.setStopped();
                         return self.receiver.setValue(err);
                     };
                     if (token.stopRequested()) {
-                        if (@hasDecl(Spec, "discard")) self.sender.spec.discard(self.output);
+                        if (comptime contract.hasDiscard(Spec)) self.sender.spec.discard(output);
                         return self.receiver.setStopped();
                     }
-                    self.receiver.setValue(&self.output);
+                    self.receiver.setValue(output);
                 }
             };
         }
@@ -94,6 +103,7 @@ pub fn Job(comptime Spec: type) type {
 }
 
 pub fn job(worker: ?*Worker, spec: anytype) Job(@TypeOf(spec)) {
+    if (worker) |w| w.pinned.bindOrAssertUnchanged();
     return fluent.asSender(JobImpl(@TypeOf(spec)){ .worker = worker, .spec = spec });
 }
 
@@ -105,6 +115,7 @@ pub fn DetachedJob(comptime Spec: type) type {
 }
 
 pub fn detachedJob(worker: *Worker, spec: anytype) DetachedJob(@TypeOf(spec)) {
+    worker.pinned.bindOrAssertUnchanged();
     return fluent.asSender(Detached(@TypeOf(spec)){ .worker = worker, .spec = spec });
 }
 
@@ -112,15 +123,15 @@ fn Detached(comptime Spec: type) type {
     return struct {
         worker: *Worker,
         spec: Spec,
-        pub const Values = Spec.Values;
+        pub const Values = contract.JobValues(Spec, true);
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
             return struct {
                 sender: Self,
-                receiver: core.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 const Op = @This();
-                const Completion = core.Completion(Values);
+                const Completion = completions.Completion(Values);
 
                 pub fn start(self: *Op) void {
                     const token = self.receiver.getEnv().toDynamic().stop_token;
@@ -137,10 +148,10 @@ fn Detached(comptime Spec: type) type {
 
                 const State = struct {
                     sender: Self,
-                    receiver: core.TypedReceiver(Values, R),
+                    receiver: receivers.Receiver(Values, R),
                     refs: std.atomic.Value(u8) = .init(2),
                     mutex: blocking.Mutex = .{},
-                    stop: core.StopCallback = .{},
+                    stop: tokens.StopCallback = .{},
                     task: ScheduleTask = .{ .run = execute },
                     ready: bool = false,
                     claimed: bool = false,
@@ -180,7 +191,7 @@ fn Detached(comptime Spec: type) type {
                             state.stop.deinit();
                             const receiver = state.receiver;
                             state.drop();
-                            receiver.complete(&result);
+                            receiver.complete(result);
                         }
                     }
                     fn drop(state: *State) void {
@@ -198,7 +209,6 @@ fn Detached(comptime Spec: type) type {
 test "detached blocking job publishes cancellation before retiring its result" {
     const RunLoop = @import("../schedulers/run_loop.zig").RunLoop;
     const Semaphore = @import("../sync/root.zig").Semaphore;
-    const Connection = @import("../execution/connect.zig").Connection;
     const Spec = struct {
         entered: *RunLoop,
         gate: *Semaphore,
@@ -210,17 +220,17 @@ test "detached blocking job publishes cancellation before retiring its result" {
             return .{42};
         }
         pub fn discard(self: @This(), result: Values) void {
-            std.debug.assert(result[0] == 42);
+            std.safety.assert(result[0] == 42);
             self.discarded.finish();
         }
     };
     const Receiver = struct {
-        token: core.StopToken,
+        token: tokens.StopToken,
         stopped: *bool,
-        pub fn getEnv(self: @This()) core.Env {
+        pub fn getEnv(self: @This()) environment.Env {
             return .{ .stop_token = self.token };
         }
-        pub fn setValue(_: @This(), _: anyerror!*const Spec.Values) void {
+        pub fn setValue(_: @This(), _: anyerror!Spec.Values) void {
             unreachable;
         }
         pub fn setStopped(self: @This()) void {
@@ -229,7 +239,7 @@ test "detached blocking job publishes cancellation before retiring its result" {
     };
     var worker = try Worker.init(std.testing.allocator, 1, 1);
     defer worker.deinit();
-    var stop: core.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     var entered: RunLoop = .{};
     var discarded: RunLoop = .{};
@@ -237,8 +247,8 @@ test "detached blocking job publishes cancellation before retiring its result" {
     var stopped = false;
     {
         var pending_job = detachedJob(&worker, Spec{ .entered = &entered, .gate = &gate, .discarded = &discarded });
-        var operation: Connection(@TypeOf(pending_job), Receiver) = undefined;
-        core.connectInto(&operation, &pending_job, Receiver{ .token = stop.token(), .stopped = &stopped });
+        var operation: connections.Connection(@TypeOf(pending_job), Receiver) = undefined;
+        connections.connectInto(&operation, &pending_job, Receiver{ .token = stop.token(), .stopped = &stopped });
         operation.start();
         entered.run();
         _ = stop.requestStop();

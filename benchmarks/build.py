@@ -45,8 +45,14 @@ def main():
     parser.add_argument("--baseline-ref", help="Also build a zigexec baseline commit in isolated cache storage for interleaved comparison")
     parser.add_argument("--baseline-snapshot", type=Path, help="Use a saved zigexec-echo + build.json pair as baseline (including uncommitted optimizations)")
     parser.add_argument("--structured-snapshot", type=Path, help="Also compare a saved implementation with structured task ownership, as structured-echo")
+    parser.add_argument("--libxev-pair", action="store_true", help="Build plaintext zigexec and libxev with LLVM and libc, without zio")
     parser.add_argument("--zigexec-only", action="store_true", help="Build the current server, baseline, and load client only")
     args = parser.parse_args()
+    if args.libxev_pair and (args.zigexec_only or args.baseline_ref or args.baseline_snapshot or args.structured_snapshot):
+        parser.error("--libxev-pair builds only the two current servers")
+    build_zio = not (args.zigexec_only or args.libxev_pair)
+    dependencies = {name: pin for name, pin in PINS.items()
+                    if not args.zigexec_only and (name != "zio" or build_zio)}
     if args.baseline_ref and args.baseline_snapshot:
         parser.error("choose a baseline ref or snapshot, not both")
     CACHE.mkdir(exist_ok=True)
@@ -58,7 +64,7 @@ def main():
         parser.error(f"zigexec/zio benchmark requires {ZIG_VERSION}; pass --allow-zig-version-mismatch to test another compiler")
     zig_zio = str(Path(shutil.which(args.zig_zio) or args.zig_zio).resolve()) if args.zig_zio else zig
     if not args.zigexec_only:
-        for name, (url, commit) in PINS.items():
+        for name, (url, commit) in dependencies.items():
             repo = CACHE / name
             if not repo.exists():
                 run(["git", "init", str(repo)])
@@ -85,6 +91,8 @@ def main():
 
     def compile_server(name, compiler, source, imports, libc=False, backend=("-fllvm",)):
         command = [str(compiler), "build-exe", *backend] + (["-lc"] if libc else [])
+        if args.libxev_pair:
+            command.append("-fstrip")
         command += ["--dep", imports[0][0]]
         command += ["-O", "ReleaseFast", "-mcpu=native", f"-Mroot={source}"]
         for module, deps, path in imports:
@@ -95,11 +103,19 @@ def main():
         run(command)
         commands.append(command)
 
-    install = CACHE / "zigexec-network"
-    command = [zig, "build", "-Doptimize=ReleaseFast", "-Dcpu=native", "--prefix", str(install)]
-    run(command)
-    commands.append(command)
-    shutil.copy2(install / "bin" / "zigexec-async-echo", CACHE / "zigexec-echo")
+    if args.libxev_pair:
+        options = CACHE / "plaintext.zig"
+        options.write_text("pub const tls = false;\n")
+        compile_server("zigexec-echo", zig, "examples/async_echo.zig", [
+            ("zigexec", ["zigexec_options"], "src/root.zig"),
+            ("zigexec_options", [], str(options)),
+        ], libc=True)
+    else:
+        install = CACHE / "zigexec-network"
+        command = [zig, "build", "-Doptimize=ReleaseFast", "-Dcpu=native", "--prefix", str(install)]
+        run(command)
+        commands.append(command)
+        shutil.copy2(install / "bin" / "zigexec-async-echo", CACHE / "zigexec-echo")
     baseline = None
     if args.baseline_ref:
         commit = output("git", "rev-parse", "--verify", args.baseline_ref + "^{commit}")
@@ -133,7 +149,8 @@ def main():
         shutil.copy2(binary, CACHE / "structured-echo")
         structured = {"snapshot": str(args.structured_snapshot), "build": saved}
     if not args.zigexec_only:
-        compile_server("libxev-echo", zig16, "benchmarks/libxev_echo.zig", [("xev", [], ".bench-cache/libxev/src/main.zig")])
+        compile_server("libxev-echo", zig16, "benchmarks/libxev_echo.zig", [("xev", [], ".bench-cache/libxev/src/main.zig")], libc=True)
+    if build_zio:
         compile_server("zio-echo", zig_zio, "benchmarks/zio_echo.zig", [
             ("zio", ["zio_options"], ".bench-cache/zio/src/zio.zig"),
             ("zio_options", [], "benchmarks/zio_options.zig"),
@@ -143,17 +160,28 @@ def main():
     commands.append(command)
     echo_sources = ["examples/async_echo.zig", "examples/echo_support.zig"]
     sources = sorted((ROOT / "src").rglob("*.zig")) + [ROOT / path for path in [*echo_sources, "build.zig", "build.zig.zon", "src/net/openssl.h"]] + sorted((ROOT / "benchmarks").glob("*.zig")) + [ROOT / "benchmarks/echo_load.c"]
+    compilers = {"zigexec": selected_zig_version, "client": output("gcc", "--version").splitlines()[0]}
+    if "libxev" in dependencies:
+        compilers["libxev"] = output(str(zig16), "version")
+    if build_zio:
+        compilers["zio"] = output(zig_zio, "version")
+    binaries = ["zigexec-echo", "echo-load", *(f"{name}-echo" for name in dependencies)]
+    if baseline:
+        binaries.append("baseline-echo")
+    if structured:
+        binaries.append("structured-echo")
     manifest = {
         "baseline": baseline,
         "structured": structured,
+        "libxev_pair": args.libxev_pair,
         "zigexec_commit": output("git", "rev-parse", "HEAD"),
         "zigexec_diff": output("git", "diff", "--", "src", *echo_sources, "build.zig", "build.zig.zon"),
         "zigexec_untracked_sources": {p: (ROOT / p).read_text() for p in output("git", "ls-files", "--others", "--exclude-standard", "--", "src", *echo_sources, "build.zig", "build.zig.zon").splitlines()},
-        "dependencies": {name: {"url": url, "commit": commit} for name, (url, commit) in PINS.items()},
-        "compilers": {"zigexec": output(zig, "version"), **({} if args.zigexec_only else {"libxev": output(str(zig16), "version"), "zio": output(zig_zio, "version")}), "client": output("gcc", "--version").splitlines()[0]},
+        "dependencies": {name: {"url": url, "commit": commit} for name, (url, commit) in dependencies.items()},
+        "compilers": compilers,
         "commands": commands,
         "source_sha256": {str(p.relative_to(ROOT)): sha(p) for p in sources},
-        "binary_sha256": {name: sha(CACHE / name) for name in ["zigexec-echo", "echo-load"] + ([] if args.zigexec_only else ["libxev-echo", "zio-echo"]) + (["baseline-echo"] if baseline else []) + (["structured-echo"] if structured else [])},
+        "binary_sha256": {name: sha(CACHE / name) for name in binaries},
     }
     (CACHE / "build.json").write_text(json.dumps(manifest, indent=2) + "\n")
 

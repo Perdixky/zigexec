@@ -1,33 +1,261 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const behavior = ex.protocol.completion_behavior;
+const environment = ex.protocol.environment;
+const operation_contract = ex.protocol.operation;
+const traits = ex.protocol.ownership;
+const scheduler_contract = ex.protocol.scheduler;
+const scope_contract = ex.protocol.scope;
+const sender_contract = ex.protocol.sender;
+const lifetime = ex.execution.cleanup;
+const connections = ex.execution.connect;
+const fluent = ex.execution.sender;
 const t = std.testing;
+// Compositions check these signatures without specializing an operation.
+fn LazySenderProbe(comptime T: type) type {
+    return struct {
+        pub fn Operation(comptime _: type) type {
+            @compileError("unexpected operation instantiation");
+        }
+        pub fn connectInto(_: T, _: anytype, _: anytype) void {
+            unreachable;
+        }
+    };
+}
+
 const MockIo = @import("io.zig").Backend;
 
-test "completion behaviour is optional and follows the actual child environment" {
+test "protocol and execution expose modules without flat aliases" {
+    comptime {
+        for (.{ ex.protocol, ex.execution }) |root| {
+            for (@typeInfo(root).@"struct".decl_names) |name| {
+                const module = @field(root, name);
+                try t.expect(@TypeOf(module) == type and @typeInfo(module) == .@"struct");
+                for (@typeInfo(module).@"struct".decl_names) |member| {
+                    if (@hasDecl(ex, member) or @hasDecl(ex.protocol, member) or @hasDecl(ex.execution, member))
+                        @compileError("unexpected flat export of " ++ name ++ "." ++ member);
+                    if (root == ex.protocol and @hasDecl(ex.meta, member))
+                        @compileError("protocol member exported by meta: " ++ member);
+                }
+            }
+        }
+        try t.expect(@hasDecl(ex.protocol.completion_behavior, "timing"));
+        try t.expect(@hasDecl(ex.execution.connect, "connectInto"));
+        try t.expect(@hasDecl(ex, "just") and @hasDecl(ex, "whenAll"));
+    }
+}
+
+test "sender queries check declarations without instantiating operation bodies" {
+    const Shell = struct {
+        pub const Values = ex.Values(.{});
+    };
+    const BadOperation = struct {
+        pub const Values = Shell.Values;
+        pub fn Operation() void {}
+        pub const connectInto = LazySenderProbe(@This()).connectInto;
+    };
+    const BadConnect = struct {
+        pub const Values = Shell.Values;
+        pub const Operation = LazySenderProbe(@This()).Operation;
+        pub fn connectInto() void {}
+    };
+    const MissingMethods = struct {
+        pub const Values = Shell.Values;
+        pub const Operation = LazySenderProbe(@This()).Operation;
+        pub const connectInto = LazySenderProbe(@This()).connectInto;
+        pub const can_clone = true;
+        pub const getCompletionScheduler = false;
+        pub const submit = false;
+    };
+    comptime {
+        for (.{ Shell, BadOperation, BadConnect }) |T| {
+            try t.expect(!sender_contract.isSender(T));
+            try t.expect(!sender_contract.isSender(fluent.Sender(T)));
+        }
+        try t.expect(sender_contract.isSender(MissingMethods));
+        try t.expect(!sender_contract.isCloneable(fluent.Sender(MissingMethods)));
+        try t.expect(!scheduler_contract.hasCompletionScheduler(MissingMethods));
+        try t.expect(!scheduler_contract.hasSubmit(MissingMethods));
+    }
+}
+
+test "operation queries distinguish absent hooks, malformed declarations and sender results" {
+    const Plain = struct {
+        pub const deinit = null;
+        pub fn start(_: *@This()) void {}
+    };
+    const Broken = struct {
+        pub const deinit = false;
+        pub fn reset(_: *@This()) ex.Just(.{bool}) {
+            unreachable;
+        }
+        pub fn start(_: *@This()) void {}
+    };
+    const Valid = struct {
+        pub fn start(_: *@This()) void {}
+        pub fn reset(_: *@This()) void {}
+        pub fn deinit(_: *@This()) ex.Just(.{}) {
+            return ex.just(.{});
+        }
+    };
+    comptime {
+        try t.expect(operation_contract.isOperation(Plain));
+        try t.expect(!operation_contract.hasDeinit(Plain));
+        try t.expect(!operation_contract.isOperation(Broken));
+        try t.expect(!operation_contract.hasDeinit(Broken));
+        try t.expect(!operation_contract.hasReset(Broken));
+        try t.expect(operation_contract.isOperation(Valid));
+        try t.expect(operation_contract.hasReset(Valid));
+        try t.expect(operation_contract.hasDeinit(Valid));
+        try t.expect(sender_contract.isSender(lifetime.DeinitResult(Valid)));
+    }
+}
+
+test "a value-only sender does not require setStopped" {
+    const Receiver = struct {
+        received: bool = false,
+        pub fn getEnv(_: *@This()) environment.Env {
+            return .{};
+        }
+        pub fn setValue(self: *@This(), result: error{}!ex.Values(.{})) void {
+            _ = result catch unreachable;
+            self.received = true;
+        }
+    };
+    try t.expectEqual(@sizeOf(*Receiver), @sizeOf(ex.execution.receiver.Receiver(ex.Values(.{}), *Receiver)));
+    var receiver: Receiver = .{};
+    var sender = ex.just(.{});
+    var connection: connections.Connection(@TypeOf(sender), *Receiver) = undefined;
+    connections.connectInto(&connection, &sender, &receiver);
+    defer lifetime.cleanupOperation(&connection);
+    connection.start();
+    try t.expect(receiver.received);
+}
+
+test "I/O and framing queries resolve their own extension points" {
+    comptime {
+        const io = ex.io.protocol;
+        try t.expect(!@hasDecl(io, "Backend") and !@hasDecl(io, "RequestOf") and !@hasDecl(io, "Cancellation"));
+        try t.expectEqual(ex.io.ReadSome(*MockIo), io.ReadSomeOf(ex.io.Reader(*MockIo)));
+        try t.expectEqual(ex.io.WriteAll(*MockIo), io.WriteAllOf(ex.io.Writer(*MockIo)));
+        const net = ex.net.protocol;
+        const Stream = ex.net.framing.LengthPrefixed;
+        const Datagram = ex.net.framing.Datagram;
+        try t.expectEqual(Stream.Decoder, net.Decoder(Stream));
+        try t.expectEqual(void, net.Decoder(Datagram));
+        try t.expectEqual([]const u8, net.Outgoing(Datagram));
+        try t.expect(!net.hasCustomEncoder(Stream));
+    }
+}
+
+test "timing, affinity and topology follow the actual child environment" {
     const Unannotated = @import("support.zig").AwaitStop;
     const Dependent = struct {
         pub const Values = ex.Values(.{});
-        pub fn getCompletionBehaviour(comptime E: type) ex.CompletionBehaviour {
-            if (E == ex.UnstoppableEnv) return .inline_completion;
-            return .unknown;
-        }
+        pub const CompletionBehavior = struct {
+            pub fn timing(comptime E: type) behavior.Timing {
+                return if (E == environment.UnstoppableEnv) .synchronous else .unknown;
+            }
+            pub fn affinity(comptime E: type) behavior.Affinity {
+                return if (E == environment.UnstoppableEnv) .same_thread else .unknown;
+            }
+            pub fn topology(comptime E: type) behavior.Topology {
+                return if (E == environment.UnstoppableEnv) .static else .dynamic;
+            }
+        };
     };
     const Async = struct {
         pub const Values = ex.Values(.{});
-        pub const completion_behaviour: ex.CompletionBehaviour = .asynchronous;
+        pub const CompletionBehavior = struct {
+            pub const timing: behavior.Timing = .asynchronous;
+        };
     };
     comptime {
-        const query = ex.meta.getCompletionBehaviour;
-        try t.expectEqual(ex.CompletionBehaviour.unknown, query(ex.Sender(Unannotated), ex.Env));
-        try t.expectEqual(ex.CompletionBehaviour.unknown, query(ex.Sender(Dependent), void));
-        try t.expectEqual(ex.CompletionBehaviour.inline_completion, query(ex.Unstoppable(Dependent), ex.Env));
-        try t.expectEqual(ex.CompletionBehaviour.asynchronous, query(ex.IntoVariant(Async), ex.Env));
-        try t.expectEqual(ex.CompletionBehaviour.unknown, query(ex.Sender(Async).UnlessStopRequested, ex.Env));
-        try t.expectEqual(ex.CompletionBehaviour.asynchronous, query(ex.Sender(Async).UnlessStopRequested, ex.UnstoppableEnv));
-        try t.expectEqual(ex.CompletionBehaviour.inline_completion, query(@TypeOf(makeWork(7)), void));
-        try t.expectEqual(ex.CompletionBehaviour.inline_completion, query(@TypeOf(makeNumber(1).letValue(makeNumber, .{})), ex.Env));
-        try t.expectEqual(ex.CompletionBehaviour.unknown, query(ex.WhenAll(.{ ex.Just(.{}), Async }), ex.Env));
-        try t.expectEqual(ex.CompletionBehaviour.inline_completion, query(ex.WhenAll(.{ ex.Just(.{}), ex.ReadEnv }), ex.Env));
+        const Plain = fluent.Sender(Unannotated);
+        try t.expectEqual(behavior.Timing.unknown, behavior.timing(Plain, environment.Env));
+        try t.expectEqual(behavior.Affinity.unknown, behavior.affinity(Plain, environment.Env));
+        try t.expectEqual(behavior.Topology.static, behavior.topology(Plain, environment.Env));
+        try t.expectEqual(.unknown, behavior.timing(fluent.Sender(Dependent), void));
+        try t.expectEqual(.unknown, behavior.affinity(fluent.Sender(Dependent), void));
+        try t.expectEqual(.dynamic, behavior.topology(fluent.Sender(Dependent), void));
+        try t.expect(behavior.isInline(ex.Unstoppable(Dependent), environment.Env));
+        try t.expectEqual(.static, behavior.topology(ex.Unstoppable(Dependent), environment.Env));
+        try t.expectEqual(.asynchronous, behavior.timing(ex.IntoVariant(Async), environment.Env));
+        try t.expectEqual(.unknown, behavior.timing(fluent.Sender(Async).UnlessStopRequested, environment.Env));
+        try t.expectEqual(.asynchronous, behavior.timing(fluent.Sender(Async).UnlessStopRequested, environment.UnstoppableEnv));
+        try t.expect(behavior.isInline(@TypeOf(makeWork(7)), void));
+        try t.expect(behavior.isInline(@TypeOf(makeNumber(1).letValue(makeNumber, .{})), environment.Env));
+        const Mixed = ex.WhenAll(.{ ex.Just(.{}), Async });
+        try t.expectEqual(.unknown, behavior.timing(Mixed, environment.Env));
+        try t.expectEqual(.unknown, behavior.affinity(Mixed, environment.Env));
+        try t.expect(behavior.isInline(ex.WhenAll(.{ ex.Just(.{}), ex.ReadEnv }), environment.Env));
+    }
+}
+
+test "a property query does not instantiate unrelated sender hooks" {
+    const TimingOnly = struct {
+        pub const Values = ex.Values(.{});
+        pub const CompletionBehavior = struct {
+            pub const timing: behavior.Timing = .synchronous;
+            pub fn affinity(comptime _: type) behavior.Affinity {
+                @compileError("unexpected affinity query");
+            }
+            pub fn topology(comptime _: type) behavior.Topology {
+                @compileError("unexpected topology query");
+            }
+        };
+        fn discard() void {}
+    };
+    const ContextOnly = struct {
+        pub const Values = ex.Values(.{});
+        pub const CompletionBehavior = struct {
+            pub const affinity: behavior.Affinity = .same_context;
+            pub const topology = TimingOnly.CompletionBehavior.topology;
+            pub fn timing(comptime _: type) behavior.Timing {
+                @compileError("unexpected timing query");
+            }
+        };
+    };
+    const TopologyOnly = struct {
+        pub const Operation = LazySenderProbe(@This()).Operation;
+        pub const connectInto = LazySenderProbe(@This()).connectInto;
+        pub const Values = ex.Values(.{});
+        pub const CompletionBehavior = struct {
+            pub const topology: behavior.Topology = .dynamic;
+            pub const timing = ContextOnly.CompletionBehavior.timing;
+            pub const affinity = TimingOnly.CompletionBehavior.affinity;
+        };
+    };
+    comptime {
+        const Mapped = fluent.Sender(TimingOnly).Then(TimingOnly.discard, .{});
+        try t.expectEqual(.synchronous, behavior.timing(Mapped, environment.Env));
+        try t.expect(behavior.isInline(ex.WhenAll(.{ Mapped, Mapped }), environment.Env));
+        try t.expect(behavior.preservesContext(ex.IntoVariant(ContextOnly), environment.Env));
+        const Steps = ex.Sequence(.{ ex.Just(.{}), fluent.Sender(TopologyOnly) });
+        try t.expectEqual(.dynamic, behavior.topology(Steps, environment.Env));
+        try t.expectEqual(.dynamic, behavior.topology(ex.Retire(Steps), void));
+        const Group = ex.WhenAll(.{ fluent.Sender(TopologyOnly), ex.Just(.{}) });
+        try t.expectEqual(.static, behavior.topology(Group, environment.Env));
+    }
+}
+
+test "completion behavior forwards a namespace without evaluating unrelated constants" {
+    const Source = struct {
+        pub const Values = ex.Values(.{});
+        pub const CompletionBehavior = struct {
+            pub const timing: behavior.Timing = .synchronous;
+            pub const affinity = @compileError("unexpected affinity evaluation");
+        };
+        fn discard() void {}
+    };
+    comptime {
+        const Mapped = fluent.Sender(Source).Then(Source.discard, .{});
+        try t.expectEqual(Source.CompletionBehavior, behavior.CompletionBehaviorOf(Mapped));
+        try t.expectEqual(.synchronous, behavior.timing(Mapped, environment.Env));
+        try t.expectEqual(.static, behavior.topology(Mapped, void));
+        try t.expect(!behavior.ChannelOf(ex.Just(.{}), void, .err).reachable);
+        try t.expect(!@hasDecl(ex.meta, "timing"));
+        try t.expect(!@hasDecl(ex.meta, "CompletionBehaviorOf"));
     }
 }
 
@@ -35,7 +263,7 @@ test "RunLoop schedule may reject inline" {
     var loop: ex.RunLoop = .{};
     loop.finish();
     const scheduled = loop.getScheduler().schedule();
-    try t.expectEqual(ex.CompletionBehaviour.unknown, ex.getCompletionBehaviour(@TypeOf(scheduled), ex.Env));
+    try t.expectEqual(.unknown, behavior.timing(@TypeOf(scheduled), environment.Env));
     try t.expectError(error.SchedulerStopped, scheduled.syncWait(.{}));
 }
 
@@ -87,8 +315,8 @@ test "scheduler entry points name the same types" {
     const scheduler: ex.InlineScheduler = .{};
     const scheduled: ex.Schedule(ex.InlineScheduler) = scheduler.schedule();
     try t.expectEqual(@TypeOf(scheduled), @TypeOf(ex.schedule(scheduler)));
-    try t.expectEqual(@TypeOf(scheduled), @TypeOf(ex.asSender(scheduled)));
-    try t.expectEqual(@TypeOf(scheduled), ex.Sender(@TypeOf(scheduled)));
+    try t.expectEqual(@TypeOf(scheduled), @TypeOf(fluent.asSender(scheduled)));
+    try t.expectEqual(@TypeOf(scheduled), fluent.Sender(@TypeOf(scheduled)));
     var loop: ex.RunLoop = .{};
     const queue: ex.RunLoop.Scheduler = loop.getScheduler();
     const queued: ex.Schedule(ex.RunLoop.Scheduler) = queue.schedule();
@@ -135,11 +363,11 @@ test "generic callable structs infer their return type from upstream values" {
     };
     const small = ex.just(.{@as(u16, 21)}).then(Twice, .{});
     const big = ex.just(.{@as(i64, 21)}).then(Twice, .{});
-    try t.expectEqual(u16, ex.meta.ValueOf(@TypeOf(small)));
-    try t.expectEqual(i64, ex.meta.ValueOf(@TypeOf(big)));
+    try t.expectEqual(u16, sender_contract.ValueOf(@TypeOf(small)));
+    try t.expectEqual(i64, sender_contract.ValueOf(@TypeOf(big)));
     try t.expectEqual(42, (try small.syncWait(.{ .allocator = std.testing.allocator })).?[0]);
     try t.expectEqual(42, (try big.syncWait(.{ .allocator = std.testing.allocator })).?[0]);
-    try t.expectEqual(u16, ex.meta.CallResult(Twice, ex.Values(.{u16})));
+    try t.expectEqual(u16, ex.protocol.callback.CallResult(Twice, ex.Values(.{u16})));
 }
 
 test "generic letValue infers a sender and its new value tuple" {
@@ -204,7 +432,7 @@ test "generic callbacks retain error unions and support bulk argument inference"
     try t.expectEqualSlices(u8, &.{ 42, 42, 42 }, &buffer);
 }
 
-test "I/O namespace specializes both type and value APIs for a backend" {
+test "I/O namespace specializes both type and value APIs for a context" {
     const Io = ex.io.For(*MockIo);
     var context: MockIo = .{};
     var buffer: [4]u8 = undefined;
@@ -227,6 +455,10 @@ test "I/O namespace specializes both type and value APIs for a backend" {
 test "I/O named types match every constructor without running I/O" {
     const Io = ex.io.For(*ex.IoUring);
     const M = ex.meta;
+    try t.expectEqual(ex.IoUring.Scheduler, scheduler_contract.CompletionScheduler(Io.ReadSome));
+    try t.expect(!scheduler_contract.hasCompletionScheduler(ex.io.ReadSome(*MockIo)));
+    // Empty exact transfers may succeed inline on a remote submitting thread.
+    try t.expect(!scheduler_contract.hasCompletionScheduler(Io.ReadExact));
     try t.expectEqual(Io.ReadSome, M.ReturnOf(ex.io.readSome, .{ *ex.IoUring, i32, []u8, u64 }));
     try t.expectEqual(Io.WriteSome, M.ReturnOf(ex.io.writeSome, .{ *ex.IoUring, i32, []const u8, u64 }));
     try t.expectEqual(Io.Recv, M.ReturnOf(ex.io.recv, .{ *ex.IoUring, i32, []u8, u32 }));
@@ -259,8 +491,8 @@ test "preconnection methods pair with named sender types" {
         try expectNamedMethod(Listener.Pending, "openInto", .{ Listener.Pending, *P.Connection(Context) });
         try expectNamedMethod(Stream, "receiveInto", .{ Stream, []u8, ex.net.ReceiveOptions });
         try expectNamedMethod(Stream, "receive", .{ Stream, ex.net.ReceiveOptions });
-        try t.expect(ex.meta.borrowsOperation(Stream.Receive.Values));
-        try t.expect(!ex.meta.borrowsOperation(Stream.ReceiveInto.Values));
+        try t.expect(traits.containsOwned(Stream.Receive.Values));
+        try t.expect(!traits.containsOwned(Stream.ReceiveInto.Values));
         try expectNamedMethod(Stream, "send", .{ Stream, []const u8, ex.net.MessageContext });
         try expectNamedMethod(Stream, "shutdownWrite", .{Stream});
         try t.expect(!@hasDecl(DatagramPc.ConnectionView(Context), "shutdownWrite"));
@@ -272,12 +504,12 @@ test "preconnection methods pair with named sender types" {
     }
 }
 
-test "meta helpers describe operations and do not execute factories" {
+test "protocol queries describe operations and do not execute factories" {
     const Probe = struct {
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{i64})) void {}
+        pub fn setValue(_: *@This(), _: anyerror!ex.Values(.{i64})) void {}
         pub fn setStopped(_: *@This()) void {}
     };
     const Factory = struct {
@@ -287,9 +519,9 @@ test "meta helpers describe operations and do not execute factories" {
     };
     const S = ex.meta.ReturnOf(Factory.forbidden, .{i64});
     try t.expectEqual(ex.Just(.{i64}), S);
-    try t.expectEqual(ex.Values(.{i64}), ex.meta.ValuesOf(S));
-    try t.expectEqual(S.Operation(*Probe), ex.meta.OperationOf(S, *Probe));
-    const result: ex.meta.WaitResult(S) = ex.just(.{42}).syncWait(.{ .allocator = std.testing.allocator });
+    try t.expectEqual(ex.Values(.{i64}), sender_contract.ValuesOf(S));
+    try t.expectEqual(S.Operation(*Probe), operation_contract.OperationOf(S, *Probe));
+    const result: sender_contract.WaitResult(S) = ex.just(.{42}).syncWait(.{ .allocator = std.testing.allocator });
     try t.expectEqual(42, (try result).?[0]);
 }
 
@@ -417,52 +649,68 @@ test "scheduler and owner sender methods have named result types" {
     const SimpleToken = ex.SimpleCountingScope.Token;
     const Associated = S.Associated(Token);
     const Future = ex.SpawnFuture(S, Token);
-    try t.expect(ex.meta.isScopeToken(Token));
-    try t.expect(ex.meta.isScopeToken(SimpleToken));
-    try t.expect(ex.meta.isScopeAssociation(ex.CountingScope.Association));
-    try t.expect(ex.meta.isScopeAssociation(ex.SimpleCountingScope.Association));
-    try t.expect(ex.meta.isSender(Associated));
-    try t.expect(ex.meta.isSender(Future));
+    try t.expect(scope_contract.isScopeToken(Token));
+    try t.expect(scope_contract.isScopeToken(SimpleToken));
+    try t.expect(scope_contract.isScopeAssociation(ex.CountingScope.Association));
+    try t.expect(scope_contract.isScopeAssociation(ex.SimpleCountingScope.Association));
+    try t.expect(sender_contract.isSender(Associated));
+    try t.expect(sender_contract.isSender(Future));
     try t.expectEqual(Token.Wrap(S), ex.meta.ReturnOf(Token.wrap, .{ Token, S }));
     try t.expectEqual(SimpleToken.Wrap(S), ex.meta.ReturnOf(SimpleToken.wrap, .{ SimpleToken, S }));
     try expectNamedMethod(S.Shared, "sender", .{S.Shared});
     try t.expectEqual(S.Shared, ex.Shared(S));
 }
 
-test "completion axes survive transparent adaptors and combine independently" {
+test "transparent adaptors forward each property and alternatives keep common guarantees" {
     const ContextBound = struct {
+        pub const Operation = LazySenderProbe(@This()).Operation;
+        pub const connectInto = LazySenderProbe(@This()).connectInto;
         pub const Values = ex.Values(.{});
-        pub const completion_behaviour: ex.CompletionBehaviour = .{
-            .timing = .deferred,
-            .affinity = .same_context,
-            .topology = .dynamic,
+        pub const CompletionBehavior = struct {
+            pub const timing: behavior.Timing = .deferred;
+            pub const affinity: behavior.Affinity = .same_context;
+            pub const topology: behavior.Topology = .dynamic;
         };
         fn discard() void {}
     };
+    const Async = struct {
+        pub const Operation = LazySenderProbe(@This()).Operation;
+        pub const connectInto = LazySenderProbe(@This()).connectInto;
+        pub const Values = ex.Values(.{});
+        pub const CompletionBehavior = struct {
+            pub const timing: behavior.Timing = .asynchronous;
+            pub const affinity: behavior.Affinity = .same_context;
+        };
+    };
     comptime {
-        const query = ex.meta.getCompletionBehaviour;
-        const bound = ex.Sender(ContextBound);
-        const transformed = bound.Then(ContextBound.discard, .{});
-        const info = query(transformed, ex.Env);
-        try t.expectEqual(ContextBound.completion_behaviour, info);
-        try t.expectEqual(ex.Timing, @TypeOf(info.timing));
-        try t.expectEqual(ex.Affinity, @TypeOf(info.affinity));
-        try t.expectEqual(ex.Topology, @TypeOf(info.topology));
-        try t.expect(!info.isInline());
-        try t.expectEqual(transformed, ex.Affine(transformed));
-        const early = query(transformed.UnlessStopRequested, ex.Env);
-        try t.expectEqual(.unknown, early.timing);
-        try t.expectEqual(.same_context, early.affinity);
-        try t.expectEqual(.dynamic, early.topology);
-        try t.expectEqual(.asynchronous, info.common(.asynchronous).timing);
-        const hop = query(ex.StartsOn(ex.TrampolineScheduler, ex.Just(.{})), ex.Env);
-        try t.expectEqual(.unknown, hop.timing);
-        try t.expectEqual(.same_thread, hop.affinity);
-        try t.expect(!hop.isInline());
-        try t.expect(!hop.preservesContext());
-        const two_hops = info.followedBy(info);
-        try t.expectEqual(.unknown, two_hops.timing);
-        try t.expectEqual(.same_context, two_hops.affinity);
+        const Bound = fluent.Sender(ContextBound);
+        const Transformed = Bound.Then(ContextBound.discard, .{});
+        try t.expectEqual(ContextBound.CompletionBehavior, behavior.CompletionBehaviorOf(Transformed));
+        try t.expectEqual(Bound.CompletionBehavior, Transformed.CompletionBehavior);
+        try t.expectEqual(ContextBound.CompletionBehavior.timing, behavior.timing(Transformed, environment.Env));
+        try t.expectEqual(ContextBound.CompletionBehavior.affinity, behavior.affinity(Transformed, environment.Env));
+        try t.expectEqual(ContextBound.CompletionBehavior.topology, behavior.topology(Transformed, environment.Env));
+        try t.expect(!behavior.isInline(Transformed, environment.Env));
+        try t.expectEqual(Transformed, ex.Affine(Transformed));
+        const Early = Transformed.UnlessStopRequested;
+        try t.expectEqual(.unknown, behavior.timing(Early, environment.Env));
+        try t.expectEqual(.same_context, behavior.affinity(Early, environment.Env));
+        try t.expectEqual(.dynamic, behavior.topology(Early, environment.Env));
+        const Choice = ex.VariantSender(union(enum) { first: Bound, second: fluent.Sender(Async) });
+        try t.expectEqual(.asynchronous, behavior.timing(Choice, environment.Env));
+        try t.expectEqual(.same_context, behavior.affinity(Choice, environment.Env));
+        try t.expectEqual(.dynamic, behavior.topology(Choice, environment.Env));
+        const Hop = ex.StartsOn(ex.TrampolineScheduler, ex.Just(.{}));
+        try t.expectEqual(.unknown, behavior.timing(Hop, environment.Env));
+        try t.expectEqual(.same_thread, behavior.affinity(Hop, environment.Env));
+        try t.expect(!behavior.isInline(Hop, environment.Env));
+        try t.expect(!behavior.preservesContext(Hop, environment.Env));
+        const TwoHops = ex.StartsOn(ex.InlineScheduler, Bound);
+        try t.expectEqual(.unknown, behavior.timing(TwoHops, environment.Env));
+        try t.expectEqual(.asynchronous, behavior.ChannelOf(TwoHops, environment.Env, .value).timing);
+        try t.expectEqual(.asynchronous, behavior.timing(TwoHops, environment.UnstoppableEnv));
+        try t.expectEqual(.same_context, behavior.affinity(TwoHops, environment.Env));
+        try t.expectEqual(.unknown, behavior.affinity(ex.StartsOn(ex.TrampolineScheduler, Bound), environment.Env));
     }
 }
 
@@ -472,39 +720,39 @@ test "topology is local to each scope and fixed fan-out stays static" {
         fn discard() void {}
     };
     comptime {
-        const query = ex.getCompletionBehaviour;
+        const topology = behavior.topology;
         const scope = ex.LetAsyncScope(ex.Just(.{}), Body.run, .{});
         const scoped = scope.Then(Body.discard, .{});
         const unannotated = @import("support.zig").AwaitStop;
-        try t.expectEqual(.dynamic, query(scoped, void).topology);
-        try t.expectEqual(.dynamic, query(ex.Retire(scoped), ex.Env).topology);
-        try t.expectEqual(.dynamic, query(ex.WithStopToken(scoped), ex.Env).topology);
-        try t.expectEqual(.static, query(ex.WithStopToken(ex.Just(.{})), ex.Env).topology);
-        try t.expect(query(ex.WithStopToken(ex.Just(.{})), ex.UnstoppableEnv).isInline());
-        try t.expectEqual(.dynamic, query(ex.Sequence(.{ unannotated, scoped }), ex.Env).topology);
-        try t.expectEqual(.dynamic, query(ex.StartsOn(ex.RunLoop.Scheduler, scoped), ex.Env).topology);
-        try t.expectEqual(.dynamic, query(ex.ContinuesOn(scoped, ex.InlineScheduler), ex.Env).topology);
-        try t.expectEqual(.static, query(ex.Repeat(scope), ex.Env).topology);
-        try t.expectEqual(.static, query(ex.WhenAll(.{ scope, unannotated }), ex.Env).topology);
-        try t.expectEqual(.static, query(ex.WhenAny(ex.Values(.{ scope, unannotated })), ex.Env).topology);
-        try t.expectEqual(.static, query(@TypeOf(makeNumber(1).letValue(makeNumber, .{})), ex.Env).topology);
+        try t.expectEqual(.dynamic, topology(scoped, void));
+        try t.expectEqual(.dynamic, topology(ex.Retire(scoped), environment.Env));
+        try t.expectEqual(.dynamic, topology(ex.WithStopToken(scoped), environment.Env));
+        try t.expectEqual(.static, topology(ex.WithStopToken(ex.Just(.{})), environment.Env));
+        try t.expect(behavior.isInline(ex.WithStopToken(ex.Just(.{})), environment.UnstoppableEnv));
+        try t.expectEqual(.dynamic, topology(ex.Sequence(.{ unannotated, scoped }), environment.Env));
+        try t.expectEqual(.dynamic, topology(ex.StartsOn(ex.RunLoop.Scheduler, scoped), environment.Env));
+        try t.expectEqual(.dynamic, topology(ex.ContinuesOn(scoped, ex.InlineScheduler), environment.Env));
+        try t.expectEqual(.static, topology(ex.Repeat(scope), environment.Env));
+        try t.expectEqual(.static, topology(ex.WhenAll(.{ scope, unannotated }), environment.Env));
+        try t.expectEqual(.static, topology(ex.WhenAny(ex.Values(.{ scope, unannotated })), environment.Env));
+        try t.expectEqual(.static, topology(@TypeOf(makeNumber(1).letValue(makeNumber, .{})), environment.Env));
     }
 }
 
 test "repeat stores a cancellation slot only for stoppable, potentially suspending static rounds" {
     const Probe = struct {
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             unreachable;
         }
-        pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{})) void {}
+        pub fn setValue(_: *@This(), _: anyerror!ex.Values(.{})) void {}
         pub fn setStopped(_: *@This()) void {}
         fn body(_: ex.AsyncScopeToken) void {}
     };
     const UnstoppableProbe = struct {
-        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+        pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
             unreachable;
         }
-        pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{})) void {}
+        pub fn setValue(_: *@This(), _: anyerror!ex.Values(.{})) void {}
         pub fn setStopped(_: *@This()) void {}
     };
     comptime {

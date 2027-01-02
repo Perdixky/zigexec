@@ -111,7 +111,7 @@ def homepage(t, root):
         ("examples/when_all.zig", "const work =", "    std.debug.print", t("Parallel tasks", "并行计算"),
          t("Square three numbers on a thread pool. <code>whenAll</code> passes the results to <code>Sum</code> in the original order, even if the workers finish out of order.",
            "三个线程池任务分别计算平方。即使完成顺序不同，<code>whenAll</code> 也会按照输入顺序把结果交给 <code>Sum</code>。"), "combinators"),
-        ("examples/async_echo.zig", "return ex.sequence(.{\n", "\n        }\n    };", t("Bounded sessions", "限制并发连接"),
+        ("examples/async_echo.zig", "return ex.sequence(.{ self.permits.", "\n        }\n    };", t("Bounded sessions", "限制并发连接"),
          t("Each accepted connection runs in a scope. A permit returns when the session finishes cleanup.",
            "每个连接都在作用域内独立执行，会话清理结束后归还许可。"), "scopes"),
         ("examples/io_uring.zig", "var buffer:", "    std.debug.print", t("File I/O", "文件 I/O"),
@@ -178,8 +178,8 @@ def homepage(t, root):
       <div class="picker" hidden></div>
       <div class="samples">{''.join(examples)}</div>
     </section>
-    <div class="band"><div class="wrap onward"><div><h2>{t('Upgrading from v0.2.0?', '从 v0.2.0 升级？')}</h2>
-      <p>{t('Migrate pipelines, transfer sender ownership and handle errors in receivers.', '了解如何迁移流水线、转移 sender 所有权和在 receiver 中处理错误。')}</p></div>
+    <div class="band"><div class="wrap onward"><div><h2>{t('Upgrading from v0.3.0?', '从 v0.3.0 升级？')}</h2>
+      <p>{t('Update your io_uring event loop, custom senders and cleanup hooks.', '了解如何更新 io_uring 事件循环、自定义 sender 和清理钩子。')}</p></div>
       <a class="button" href="{route('migration')}">{t('Migration guide','升级指南')} {icon('arrow')}</a>
     </div></div>
     </main>"""

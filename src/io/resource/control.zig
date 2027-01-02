@@ -1,7 +1,11 @@
 //! Stable fd control block, async drain-and-close, and generic Owner slot.
 const std = @import("std");
 const blocking = @import("../../detail/blocking.zig");
-const core = @import("../../execution/protocol.zig");
+const operation_contract = @import("../../protocol/operation.zig");
+const receiver_contract = @import("../../protocol/receiver.zig");
+const tokens = @import("../../protocol/stop_token.zig");
+const receivers = @import("../../execution/receiver.zig");
+const environment = @import("../../protocol/environment.zig");
 const fluent = @import("../../execution/sender.zig");
 const io = @import("../root.zig");
 const os = @import("../../os/linux.zig");
@@ -10,8 +14,9 @@ const Empty = @Tuple(&.{});
 pub const Control = struct {
     pub const State = enum(u8) { vacant, reserved, open };
 
+    pinned: @import("../../detail/move_guard.zig").SharedPin = .unbound,
     mutex: blocking.Mutex = .{},
-    stop: core.StopSource = .{},
+    stop: tokens.StopSource = .{},
     refs: std.atomic.Value(usize) = .init(closed),
     state: State = .vacant,
     fd: i32 = -1,
@@ -23,6 +28,7 @@ pub const Control = struct {
     const closed: usize = 1 << (@bitSizeOf(usize) - 1);
 
     pub fn acquire(self: *Control) bool {
+        self.pinned.assertUnchangedOrUnbound();
         var refs = self.refs.load(.monotonic);
         while (refs & closed == 0) {
             refs = self.refs.cmpxchgWeak(refs, refs + 1, .acquire, .monotonic) orelse return true;
@@ -70,8 +76,8 @@ fn CloseImpl(comptime Context: type) type {
             return struct {
                 context: ?Context,
                 control: *Control,
-                receiver: core.TypedReceiver(Empty, R),
-                child: core.OperationOf(io.Close(Context), *Op) = undefined,
+                receiver: receivers.Receiver(Empty, R),
+                child: operation_contract.ChildOf(io.Close(Context), *Op) = undefined,
                 fd: i32 = -1,
                 const Op = @This();
 
@@ -82,13 +88,13 @@ fn CloseImpl(comptime Context: type) type {
                 fn drained(ptr: *anyopaque, fd: i32) void {
                     const self: *Op = @ptrCast(@alignCast(ptr));
                     self.fd = fd;
-                    core.connectChild(&self.child, io.close(self.context.?, fd), self);
+                    receivers.connectChild(&self.child, io.close(self.context.?, fd), self);
                     self.child.start();
                 }
-                pub fn getEnv(self: *Op) core.UnstoppableEnv {
-                    return self.receiver.getEnv().withStopToken(core.NeverStopToken{});
+                pub fn getEnv(self: *Op) environment.WithToken(receiver_contract.EnvOf(R), tokens.NeverStopToken) {
+                    return self.receiver.getEnv().withStopToken(tokens.NeverStopToken{});
                 }
-                pub fn setValue(self: *Op, result: anyerror!*const Empty) void {
+                pub fn setValue(self: *Op, result: anyerror!Empty) void {
                     _ = result catch |err| {
                         // A closed context rejected the request before submitting it.
                         // All other close errors may follow descriptor disposal.
@@ -96,14 +102,14 @@ fn CloseImpl(comptime Context: type) type {
                         self.receiver.setValue(err);
                         return;
                     };
-                    self.receiver.setValue(&.{});
+                    self.receiver.setValue(.{});
                 }
                 pub fn setStopped(self: *Op) void {
                     self.closeDirect();
                 }
                 fn closeDirect(self: *Op) void {
                     os.close(self.fd) catch |err| return self.receiver.setValue(err);
-                    self.receiver.setValue(&.{});
+                    self.receiver.setValue(.{});
                 }
             };
         }
@@ -126,13 +132,14 @@ pub fn Owner(comptime View: type, comptime Context: type) type {
             self.control.mutex.lock();
             defer self.control.mutex.unlock();
             if (self.control.state != .vacant or self.control.refs.load(.acquire) != Control.closed) return false;
+            self.control.pinned.bindOrAssertUnchanged();
             self.control.state = .reserved;
             return true;
         }
         pub fn cancelReserve(self: *Self) void {
             self.control.mutex.lock();
             defer self.control.mutex.unlock();
-            std.debug.assert(self.control.state == .reserved);
+            std.safety.assert(self.control.state == .reserved);
             self.control.state = .vacant;
         }
         pub fn commitAdopt(self: *Self, context: Context, fd: i32) void {
@@ -142,10 +149,11 @@ pub fn Owner(comptime View: type, comptime Context: type) type {
             self.adoptFrom(.vacant, context, fd);
         }
         fn adoptFrom(self: *Self, comptime expected: Control.State, context: Context, fd: i32) void {
-            std.debug.assert(fd >= 0);
+            std.safety.assert(fd >= 0);
             self.control.mutex.lock();
             defer self.control.mutex.unlock();
-            std.debug.assert(self.control.state == expected and self.control.refs.load(.acquire) == Control.closed);
+            std.safety.assert(self.control.state == expected and self.control.refs.load(.acquire) == Control.closed);
+            self.control.pinned.bindOrAssertUnchanged();
             self.context = context;
             self.control.stop = .{};
             self.control.waiter = null;
@@ -162,11 +170,13 @@ pub fn Owner(comptime View: type, comptime Context: type) type {
             return self.context.?;
         }
         pub fn view(self: *Self) View {
+            self.control.pinned.assertUnchangedOrUnbound();
             self.control.mutex.lock();
             defer self.control.mutex.unlock();
             return .{ .context = self.context orelse undefined, .fd = self.control.fd, .control = &self.control };
         }
         pub fn release(self: *Self) !i32 {
+            self.control.pinned.assertUnchangedOrUnbound();
             const ctl = &self.control;
             ctl.mutex.lock();
             defer ctl.mutex.unlock();
@@ -180,9 +190,18 @@ pub fn Owner(comptime View: type, comptime Context: type) type {
             self.context = null;
             return fd;
         }
+        /// Dispose of a detached, idle owner without scheduling a close.
+        pub fn discard(self: *Self) void {
+            const fd = self.release() catch |err| switch (err) {
+                error.ResourceClosed => return,
+                else => @panic("zigexec: drain active work before destroying the handle"),
+            };
+            os.close(fd) catch {};
+        }
         /// Close cancels outstanding operations. The sender retires once all
         /// borrowed operations and their cleanup have finished.
         pub fn close(self: *Self) Close {
+            self.control.pinned.assertUnchangedOrUnbound();
             self.control.mutex.lock();
             const context = self.context;
             self.control.mutex.unlock();

@@ -1,6 +1,7 @@
 //! Consume one borrowed buffer at a time. A single connected pull keeps the
 //! kernel request alive across rounds, including when a callback suspends.
-const ex = @import("../../root.zig");
+const ex = @import("../../core.zig");
+const fluent = @import("../../execution/sender.zig");
 const Next = @import("recv_buffer.zig").Next;
 
 pub const Pool = @import("buffer_pool.zig").Pool;
@@ -8,6 +9,9 @@ pub const Pool = @import("buffer_pool.zig").Pool;
 pub const RecvLoop = struct {
     pool: *Pool,
     fd: i32,
+    /// Optional index in the pool context's table. Keep it registered
+    /// through retirement of the last multishot completion.
+    fixed_file: ?u16 = null,
 
     pub const Item = []const u8;
 
@@ -16,6 +20,7 @@ pub const RecvLoop = struct {
     }
 
     pub fn run(self: RecvLoop, handler: anytype) Run(@TypeOf(handler)) {
+        self.pool.pinned.bindOrAssertUnchanged();
         return ex.just(.{}).letValue(Consume(@TypeOf(handler)), .{ .loop = self, .handler = handler });
     }
 
@@ -28,9 +33,9 @@ pub const RecvLoop = struct {
             const Self = @This();
             const Choice = union(enum) {
                 eof: ex.Just(.{bool}),
-                consume: @TypeOf(@as(C, undefined).onBytes(@as(Item, undefined))),
+                consume: @import("../../io/protocol.zig").OnBytesOf(C),
             };
-            const Round = ex.Sender(Next(C)).LetValue(consume, .{*Self});
+            const Round = fluent.Sender(Next(C)).LetValue(consume, .{*Self});
             const Body = Round.RepeatUntil.Retire.UponError(failed, .{*Self}).LetValue(finished, .{*Self});
 
             pub fn call(self: *Self) Body {
@@ -38,12 +43,13 @@ pub const RecvLoop = struct {
                 const next = Next(C){
                     .pool = self.loop.pool,
                     .fd = self.loop.fd,
+                    .fixed_file = self.loop.fixed_file,
                     .handler = &self.handler,
                     .input_error = &self.input_error,
                 };
                 // letValue retires the callback before resetting the pull. The
                 // final retire also drains a live multishot on early exit.
-                return ex.asSender(next).letValue(consume, .{self}).repeatUntil().retire()
+                return fluent.asSender(next).letValue(consume, .{self}).repeatUntil().retire()
                     .uponError(failed, .{self}).letValue(finished, .{self});
             }
 

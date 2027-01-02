@@ -1,11 +1,16 @@
-const behaviour = @import("../detail/completion_behaviour.zig");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const c = @import("../execution/protocol.zig");
-const traits = @import("../execution/value_traits.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const child_slots = @import("../execution/child_slot.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const ownership = @import("../execution/ownership.zig");
+const receivers = @import("../execution/receiver.zig");
+const sender_contract = @import("../protocol/sender.zig");
+const callback_contract = @import("../protocol/callback.zig");
+const callable = @import("../meta/callable.zig");
+const invocation = @import("../callbacks/invoke.zig");
 
-pub const Channel = enum { value, err, stopped };
-
-pub fn Let(comptime S: type, comptime F: type, comptime channel: Channel) type {
+pub fn Let(comptime S: type, comptime F: type, comptime channel: behavior.Channel) type {
     const Args = switch (channel) {
         .value => S.Values,
         .err => @Tuple(&.{anyerror}),
@@ -16,65 +21,70 @@ pub fn Let(comptime S: type, comptime F: type, comptime channel: Channel) type {
         .err => "letError",
         .stopped => "letStopped",
     };
-    const concrete = @import("../detail/diagnostics.zig").isSender(F);
-    const discard_pending = concrete and c.senderNeedsDiscard(F);
-    const Result = if (concrete) F else c.CheckedResult(F, Args, stage);
-    const Next = c.Payload(Result);
-    @import("../detail/diagnostics.zig").requireSender(Next, F, stage);
+    const concrete = sender_contract.isSender(F);
+    const discard_pending = concrete and sender_contract.senderNeedsDiscard(F);
+    const Result = if (concrete) F else callback_contract.CheckedResult(F, Args, stage);
+    const Next = callable.Payload(Result);
+    sender_contract.requireSender(Next, F, stage);
     const V = Next.Values;
-    const scoped = traits.borrowsOperation(S.Values);
     if (channel != .value and V != S.Values)
         @compileError("recovery sender must have the same Values tuple as the original sender");
     return struct {
         sender: S,
         callback: F,
         pub const Values = V;
-        pub fn getCompletionBehaviour(comptime E: type) behaviour.CompletionBehaviour {
-            const result = behaviour.chain(&.{ S, Next }, E);
-            if (scoped or (!result.isSynchronous() and result.affinity == .unknown)) return result;
-            // An otherwise inline chain may suspend while retiring its input.
-            if (E == void) {
-                if (maySuspend(c.Env) or maySuspend(c.UnstoppableEnv)) return result.afterCleanup();
-            } else if (maySuspend(E)) return result.afterCleanup();
-            return result;
-        }
-        fn maySuspend(comptime E: type) bool {
-            const Probe = struct {
-                pub fn getEnv(_: *@This()) E {
-                    unreachable;
-                }
-            };
-            return c.deinitKind(c.OperationOf(S, *Probe)) == .async_cleanup;
+        pub const CompletionBehavior = behavior.Routes(Route, behavior.bind(behavior.Topology.combine, &.{ S, Next }));
+        fn Route(comptime E: type, comptime out: behavior.Channel) type {
+            const pass = if (out == channel) behavior.Never else behavior.ChannelOf(S, E, out);
+            const selected = behavior.ChannelOf(S, E, channel);
+            if (!selected.reachable) return pass;
+            var next = behavior.Follow(selected, behavior.ChannelOf(Next, E, out));
+            // The factory may fail, or a previously consumed sender may stop,
+            // before a successor is connected. Only this arm retires S.
+            if ((out == .err and @typeInfo(Result) == .error_union and @import("../meta.zig").canError(Result)) or
+                (out == .stopped and discard_pending))
+                next = behavior.Either(next, selected);
+            if (next.reachable and lifetime.cleanupMaySuspend(S, E)) next = behavior.SuspendPath(next);
+            return behavior.Either(pass, next);
         }
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {
-                // The factory may have replaced the predecessor in the union.
-                pub const deinit_children = .{"storage"};
                 callback: F,
                 pending: if (discard_pending) bool else void = if (discard_pending) true else {},
-                receiver: c.TypedReceiver(V, R),
+                receiver: receivers.Receiver(V, R),
+                cleanup_child: if (suspend_cleanup) lifetime.Cleanup(Child, Op, retired) else void = undefined,
                 saved: if (suspend_cleanup) Args else void = undefined,
                 storage: Storage = .{ .child = undefined },
-                started: StartGuard = .{},
                 const Op = @This();
-                pub const __zigexec_repeated = c.isRepeated(R);
-                const Child = c.OperationOf(S, *Op);
-                const Downstream = c.TypedReceiver(V, R);
-                const Follow = c.DynamicChild(Next, Downstream);
+                pub const __zigexec_repeated = receivers.isRepeated(R);
+                pub const reset = if (operation_contract.hasReset(Storage)) resetChild else null;
+                fn resetChild(self: *Op) lifetime.ResetResult(Storage) {
+                    return lifetime.resetOperation(&self.storage);
+                }
 
-                // A scoped view pins its owner. A fixed input under repeat
-                // stays connected for reset. All other results can move out,
-                // including slices into caller storage and unique handles.
-                const reuse = !c.isRepeated(R) and !scoped;
-                const suspend_cleanup = reuse and c.deinitKind(Child) == .async_cleanup;
-                const cleanup = c.DeinitKind.combine(c.deinitKind(Child), c.deinitKind(Follow));
+                const Child = operation_contract.ChildOf(S, *Op);
+                const Downstream = receivers.Receiver(V, R);
+                const Follow = child_slots.DynamicChild(Next, Downstream);
+
+                // Fixed inputs under repeat stay connected for reset.
+                const reuse = !receivers.isRepeated(R);
+                const suspend_cleanup = reuse and lifetime.DeinitResult(Child) != void;
+                // A factory may replace the predecessor in the union.
                 const Storage = if (!reuse) struct {
-                    pub const deinit_children = .{ "next", "child" };
-                    deinit_state: c.DeinitStorage(.{ Follow, Child }) = .{},
                     child: Child,
                     next: Follow = .{},
-                } else if (cleanup == .none) union {
+                    const Fixed = @This();
+                    const Parts = @Tuple(&.{ *Follow, *Child });
+                    pub const deinit = if (operation_contract.hasDeinit(Follow) or operation_contract.hasDeinit(Child)) releaseChildren else null;
+                    pub const reset = if (operation_contract.hasReset(Follow) or operation_contract.hasReset(Child)) resetChildren else null;
+                    fn releaseChildren(self: *Fixed) lifetime.DeinitAllResult(Parts) {
+                        return lifetime.cleanupOperations(.{ &self.next, &self.child });
+                    }
+                    fn resetChildren(self: *Fixed) lifetime.ResetAllResult(Parts) {
+                        return lifetime.resetOperations(.{ &self.next, &self.child });
+                    }
+                } else if (!operation_contract.hasDeinit(Child) and !operation_contract.hasDeinit(Follow)) union {
                     child: Child,
                     next: Follow.Operation,
                 } else union(enum) {
@@ -82,35 +92,40 @@ pub fn Let(comptime S: type, comptime F: type, comptime channel: Channel) type {
                     empty,
                     next: Follow.Operation,
 
-                    pub const deinit_kind = cleanup;
-                    pub fn deinitAsync(storage: *@This(), after: anytype) void {
-                        switch (storage.*) {
-                            .empty => after.run(),
-                            inline else => |*op| c.cleanupOperation(op, after),
-                        }
+                    const Children = &[_]type{ Child, Follow.Operation };
+                    const Release = lifetime.Visit(*@This(), .deinit, Children, selected);
+                    pub fn deinit(storage: *@This()) Release.Result {
+                        return Release.run(storage);
+                    }
+                    fn selected(storage: *@This(), comptime i: usize) ?*Children[i] {
+                        return switch (i) {
+                            0 => if (storage.* == .child) &storage.child else null,
+                            1 => if (storage.* == .next) &storage.next else null,
+                            else => unreachable,
+                        };
                     }
                 };
-                pub const needs_cleanup = discard_pending;
-                pub fn deinit(self: *Op) void {
+                pub const deinit = if (discard_pending or operation_contract.hasDeinit(Storage)) releaseStorage else null;
+                fn releaseStorage(self: *Op) lifetime.DeinitResult(Storage) {
                     if (discard_pending and self.pending) {
                         self.pending = false;
-                        c.discardSender(&self.callback);
+                        lifetime.discardSender(&self.callback);
                     }
+                    return lifetime.cleanupOperation(&self.storage);
                 }
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     self.storage.child.start();
                 }
-                pub fn getEnv(self: *Op) c.EnvOf(R) {
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 fn dispatch(self: *Op, args: Args) void {
                     if (suspend_cleanup) {
                         self.saved = args;
-                        return c.cleanupOperation(&self.storage.child, c.CleanupContinuation.init(self, retired));
+                        return self.cleanup_child.start(&self.storage.child, self);
                     }
-                    if (comptime reuse and c.needsCleanup(Child)) {
-                        c.cleanupOperation(&self.storage.child, c.CleanupContinuation.noop);
+                    if (comptime reuse and operation_contract.hasDeinit(Child)) {
+                        lifetime.cleanupOperation(&self.storage.child);
                         self.storage = .empty;
                     }
                     self.apply(args);
@@ -127,25 +142,26 @@ pub fn Let(comptime S: type, comptime F: type, comptime channel: Channel) type {
                         if (!self.pending) return self.receiver.setStopped();
                         self.pending = false;
                     }
-                    const result = if (concrete) self.callback else c.invokeStored(&self.callback, args);
+                    const result = if (concrete) self.callback else invocation.invokeStored(&self.callback, args);
                     const sender = if (comptime @typeInfo(@TypeOf(result)) == .error_union)
                         result catch |err| return self.receiver.setValue(err)
                     else
                         result;
                     if (reuse) {
                         self.storage = .{ .next = undefined };
-                        c.connectChild(&self.storage.next, sender, self.receiver);
+                        receivers.connectChild(&self.storage.next, sender, self.receiver);
                     } else self.storage.next.connect(sender, self.receiver);
                     self.storage.next.start();
                 }
                 pub fn setValue(self: *Op, result: anytype) void {
+                    if (channel == .stopped) return self.receiver.setValue(result);
                     const values = result catch |err| {
                         if (channel == .err) self.dispatch(.{err}) else self.receiver.setValue(err);
                         return;
                     };
                     if (channel != .value) return self.receiver.setValue(values);
-                    if (reuse) traits.assertDetached(values, &self.storage.child);
-                    self.dispatch(c.moveValue(values));
+                    ownership.assertDetached(&values, &self.storage.child);
+                    self.dispatch(values);
                 }
                 pub fn setStopped(self: *Op) void {
                     if (channel == .stopped) self.dispatch(.{}) else self.receiver.setStopped();
@@ -154,7 +170,7 @@ pub fn Let(comptime S: type, comptime F: type, comptime channel: Channel) type {
         }
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .callback = self.callback, .receiver = .init(receiver) };
-            c.connectChild(&out.storage.child, self.sender, out);
+            receivers.connectChild(&out.storage.child, self.sender, out);
         }
     };
 }

@@ -12,13 +12,13 @@ test "trampoline bounds reentrant heterogeneous work and preserves queued FIFO" 
         next_a: bool = true,
         fn runA(task: *ex.ScheduleTask) void {
             const self: *@This() = @fieldParentPtr("a", task);
-            std.debug.assert(self.next_a);
+            std.safety.assert(self.next_a);
             self.next_a = false;
             self.step(&self.b);
         }
         fn runB(task: *ex.ScheduleTask) void {
             const self: *@This() = @fieldParentPtr("b", task);
-            std.debug.assert(!self.next_a);
+            std.safety.assert(!self.next_a);
             self.next_a = true;
             self.step(&self.a);
         }
@@ -62,7 +62,7 @@ test "trampoline detaches queued nodes before callbacks destroy them" {
             const self: *@This() = @fieldParentPtr("task", task);
             (ex.TrampolineScheduler{}).submit(&self.first.task);
             (ex.TrampolineScheduler{}).submit(&self.second.task);
-            std.debug.assert(self.first.result.* == 0);
+            std.safety.assert(self.first.result.* == 0);
         }
     };
     var result: usize = 0;
@@ -92,7 +92,7 @@ test "nested syncWait inside trampoline frame does not deadlock" {
 }
 
 test "trampoline schedule checks cancellation when executed" {
-    var source: ex.StopSource = .{};
+    var source: ex.protocol.stop_token.StopSource = .{};
     defer source.deinit();
     _ = source.requestStop();
     try t.expectEqual(null, try (ex.TrampolineScheduler{}).schedule().withStopToken(source.token()).syncWait(.{}));

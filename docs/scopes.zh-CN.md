@@ -5,26 +5,26 @@
 分支数固定时用 `whenAll`，运行时陆续出现的新任务用 `letAsyncScope`。每次 `spawn` 只启动一次操作。下面这段代码用 `repeatUntil` 明确重复的是接入过程。
 
 ```zig
-// letAsyncScope receives its captured values as callback parameters.
-// See examples/async_echo.zig for the complete acceptLoop callback.
+// 简化自 examples/async_echo.zig 的 AcceptLoop.call。
 return ex.sequence(.{
     permits.acquireOwnedPermit(),
     listener.acceptOwned(),
 })
-    .then(spawnSession, .{ pool, echo, sessions })
-    .then(reachedSessionLimit, .{ remaining })
+    .then(Spawn, spawn)
     .uponError(printTransientAcceptError, .{})
     .repeatUntil();
 ```
 
-[async_echo.zig](../examples/async_echo.zig) 用 `pc.listen(...).letAsyncScope(accept, .{})` 保证最后一个会话清理结束前监听器一直有效。`spawnSession` 直接接收拥有型 Permit 和 Pending，随后启动会话。
+最外层的 `syncWait` 在创建 context 的线程上驱动 [io_uring](io_uring.zh-CN.md#驱动事件循环)。作用域复用这个循环，等待所有子任务收尾。
+
+[async_echo.zig](../examples/async_echo.zig) 用 `pc.listen(...).letValue(Serve, ...)` 保证最后一个会话清理结束前监听器一直有效。`Spawn.call` 接收拥有型 Permit 和 Pending，启动会话，再返回是否停止接入。
 
 ```zig
-const session = permit.hold()
-    .letValue(pending.open(), .{})
-    .letValue(echo, .{})
+var session = permit.move().hold()
+    .letValue(pending.move().open().letValue(Session, .{ .args = self.echo_args }), .{})
     .uponError(printError, .{});
-try sessions.spawn(session);
+errdefer ex.execution.cleanup.discardSender(&session);
+try self.sessions.spawn(session);
 ```
 
 ```sh
@@ -33,11 +33,11 @@ zig build run-async-echo -Dtls=false -- 9000 --max-connections 128
 
 [P3149R11 §4.4](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2025/p3149r11.html) 给出了逐连接 `spawn` 的监听循环。示例中，scope 负责等待会话结束，`sync.Semaphore` 限制同时占用的连接数。默认回显直接读写，只有 `--queued` 和 `--pooled` 才会在同一连接的读写分支之间创建[有界通道](coordination.zh-CN.md)。
 
-套接字清理完成后，许可才归还。若启动失败，调用方仍拥有两个句柄，由 `errdefer` 释放。默认模式每次借用一帧，等发送结束再读下一帧。排队模式先复制帧，再向通道移交所有权。`--sessions N` 可在接纳 N 次后停止接入，等待已有会话完成。
+套接字清理完成后，许可才归还。若启动失败，调用方用 `errdefer` 丢弃未启动的会话。默认模式在发送结束后释放帧，再读下一帧。排队模式将收到的帧直接移交给通道。`--sessions N` 可在接纳 N 次后停止接入，等待已有会话完成。
 
 ## 生命周期与错误
 
-- `letAsyncScope` 将 `ex.AsyncScopeToken` 和监听 sender 的成功值作为回调参数。回调可以返回 `void`、sender 或两者的错误联合。主体先完成清理，再等待整个作用域，避免等待自身持有的登记。编译期拒绝从主体带出借用结果。
+- `letAsyncScope` 将 `ex.AsyncScopeToken` 和作用域内的 listener 视图作为回调参数。回调可以返回 `void`、sender 或两者的错误联合。主体先完成清理，再等待整个作用域，避免等待自身持有的登记。编译期拒绝从主体带出借用结果。
 - `token.spawn(work)` 继承分配器和启动调度器，并接入作用域的取消请求。任务成功时返回空元组。第一个子任务错误会被记录并触发协作取消。连接错误应在会话内处理，避免影响其他连接。工厂失败、主体失败或停止时同样发出取消请求。主体成功后，已有子任务仍可派生新工作。
 - `token.spawnFuture(work)` 立即启动工作，返回只可等待一次的 sender。在作用域内取结果或调用 `deinit()` 放弃。等待方取消时，已有结果优先交付，未完成时等待方可先收到 stopped。后台任务仍受作用域保护，直到完成清理。已就绪但未消费的 future 也持有登记。
 - 保留显式的 `SimpleCountingScope` 和 `CountingScope`。`associate` 立即登记，延迟启动。`close` 结束接纳，`CountingScope.requestStop` 单独发出取消请求。销毁前启动并等待 `join()`。显式 `ex.spawn` 要求消化错误并提供分配器。接纳失败返回 `error.ScopeClosed`，调用方保留资源。`spawnFuture` 遇到关闭的作用域则接管输入并返回已停止的 future。

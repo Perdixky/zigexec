@@ -1,5 +1,7 @@
-const StartGuard = @import("start_guard.zig").StartGuard;
-const c = @import("../execution/protocol.zig");
+const scheduler_contract = @import("../protocol/scheduler.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const tokens = @import("../protocol/stop_token.zig");
+const receivers = @import("../execution/receiver.zig");
 const fluent = @import("../execution/sender.zig");
 const Task = @import("task.zig").Task;
 
@@ -12,19 +14,31 @@ pub fn schedule(scheduler: anytype) Schedule(@TypeOf(scheduler)) {
 }
 
 pub fn Scheduled(comptime Scheduler: type) type {
-    const submit_return = @typeInfo(@TypeOf(Scheduler.submit)).@"fn".return_type.?;
+    const submit_return = scheduler_contract.SubmitResult(Scheduler);
     const is_error_union = @typeInfo(submit_return) == .error_union;
     return struct {
         scheduler: Scheduler,
         pub const Values = @Tuple(&.{});
-        // Even queue-backed schedulers can reject submit() inline.
-        pub const completion_behaviour: @import("completion_behaviour.zig").CompletionBehaviour =
-            if (Scheduler == @import("../schedulers/inline.zig").InlineScheduler)
-                .inline_completion
-            else if (Scheduler == @import("../schedulers/trampoline.zig").TrampolineScheduler)
-                .{ .affinity = .same_thread }
-            else
-                .unknown;
+        pub const __zigexec_sync_cleanup = true;
+        pub const CompletionBehavior = struct {
+            const Base = if (@typeInfo(Scheduler) == .pointer) @typeInfo(Scheduler).pointer.child else Scheduler;
+            const immediate = Base == @import("../schedulers/inline.zig").InlineScheduler;
+            pub const timing: behavior.Timing = if (immediate) .synchronous else if (@hasDecl(Base, "submit_timing")) Base.submit_timing else .unknown;
+            pub const affinity: behavior.Affinity = if (immediate or Base == @import("../schedulers/trampoline.zig").TrampolineScheduler) .same_thread else .unknown;
+            pub const __zigexec_tail = immediate;
+
+            // Only submit can fail. Cancellation is observed by the accepted task.
+            pub const err = if (@import("../meta.zig").canError(submit_return)) struct {
+                pub const timing: behavior.Timing = .synchronous;
+                pub const affinity: behavior.Affinity = .same_thread;
+                pub const __zigexec_tail = true;
+            } else .never;
+            pub const stopped = struct {
+                pub fn reachable(comptime E: type) bool {
+                    return E == void or @FieldType(E, "stop_token") != tokens.NeverStopToken;
+                }
+            };
+        };
         const Self = @This();
         pub fn getCompletionScheduler(self: Self) Scheduler {
             return self.scheduler;
@@ -32,12 +46,10 @@ pub fn Scheduled(comptime Scheduler: type) type {
         pub fn Operation(comptime R: type) type {
             return struct {
                 scheduler: Scheduler,
-                receiver: c.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 task: Task = .{ .run = execute },
-                started: StartGuard = .{},
                 const Op = @This();
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     if (comptime is_error_union) {
                         self.scheduler.submit(&self.task) catch |err| {
                             self.receiver.setValue(err);
@@ -51,7 +63,7 @@ pub fn Scheduled(comptime Scheduler: type) type {
                     if (self.receiver.getEnv().stop_token.stopRequested())
                         self.receiver.setStopped()
                     else
-                        self.receiver.setValue(&.{});
+                        self.receiver.setValue(.{});
                 }
             };
         }
@@ -61,36 +73,20 @@ pub fn Scheduled(comptime Scheduler: type) type {
     };
 }
 
-/// Unwrap the fluent `Sender(Impl)` facade to its concrete implementation type.
-fn unwrap(comptime S: type) type {
-    if (@typeInfo(S) == .@"struct" and @hasDecl(S, "__zigexec_facade")) return S.Implementation;
-    return S;
-}
-
-pub fn hasCompletionScheduler(comptime S: type) bool {
-    const I = unwrap(S);
-    if (@hasDecl(I, "__zigexec_known_scheduler")) return I.__zigexec_known_scheduler;
-    if (@hasDecl(I, "getCompletionScheduler")) return true;
-    if (@hasDecl(I, "forwards_value_scheduler") and I.forwards_value_scheduler)
-        return hasCompletionScheduler(@FieldType(I, "sender"));
-    return false;
-}
-
-/// The success scheduler is a property of the sender, not the environment
-/// of the receiver. An adaptor must explicitly opt in to forwarding it.
-pub fn CompletionScheduler(comptime S: type) type {
-    const I = unwrap(S);
-    if (@hasDecl(I, "getCompletionScheduler"))
-        return @TypeOf(@as(I, undefined).getCompletionScheduler());
-    if (@hasDecl(I, "forwards_value_scheduler") and I.forwards_value_scheduler)
-        return CompletionScheduler(@FieldType(I, "sender"));
-    @compileError("zigexec.getCompletionScheduler: unknown success scheduler; use schedule or continuesOn before onWith");
-}
-
-pub fn getCompletionScheduler(sender: anytype) CompletionScheduler(@TypeOf(sender)) {
+pub fn getCompletionScheduler(sender: anytype) scheduler_contract.CompletionScheduler(@TypeOf(sender)) {
     const S = @TypeOf(sender);
-    const I = unwrap(S);
+    const I = @import("../protocol/sender.zig").Implementation(S);
     const impl = if (S == I) sender else sender.inner;
-    if (@hasDecl(I, "getCompletionScheduler")) return impl.getCompletionScheduler();
-    return getCompletionScheduler(impl.sender);
+    return impl.getCompletionScheduler();
+}
+
+/// Forward only when the child has a success scheduler.
+pub fn ForwardScheduler(comptime Parent: type) type {
+    const Child = @FieldType(Parent, "sender");
+    return struct {
+        pub const get = if (scheduler_contract.hasCompletionScheduler(Child)) forward else null;
+        fn forward(self: Parent) scheduler_contract.CompletionScheduler(Child) {
+            return getCompletionScheduler(self.sender);
+        }
+    };
 }

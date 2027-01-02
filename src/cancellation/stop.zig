@@ -3,7 +3,7 @@ const std = @import("std");
 const Slot = @import("slot.zig").Slot;
 const blocking = @import("../detail/blocking.zig");
 
-const check_lifetime = std.debug.runtime_safety;
+const check_lifetime = @import("builtin").optimize.runtimeSafety();
 
 const Invocation = struct {
     thread: std.Thread.Id,
@@ -47,7 +47,7 @@ pub const StopSource = struct {
         if (!check_lifetime) return;
         self.mutex.lock();
         defer self.mutex.unlock();
-        std.debug.assert(self.callbacks.first == null and self.running == 0 and self.registrations == 0);
+        std.safety.assert(self.callbacks.first == null and self.running == 0 and self.registrations == 0);
     }
 
     fn unlinkLocked(self: *StopSource, callback: *StopCallback) void {
@@ -87,6 +87,8 @@ pub const StopToken = struct {
 /// Register in place; never move/copy a registered callback. init may invoke
 /// immediately. deinit waits for a foreign invocation, but supports self-removal.
 pub const StopCallback = struct {
+    // The source stores a pointer to our intrusive link until deinit.
+    pinned: std.safety.Pinned = .unbound,
     source: ?*StopSource = null,
     link: std.DoublyLinkedList.Node = .{},
     // Only a direct registration has a non-null source. Its state is
@@ -102,16 +104,21 @@ pub const StopCallback = struct {
     /// caller skip submission or forward stop directly to a private source.
     pub fn initIn(self: *StopCallback, env: anytype, context: *anyopaque, function: *const fn (*anyopaque) void) bool {
         const token = env.stop_token;
-        if (comptime @TypeOf(token) == @import("../execution/environment.zig").NeverStopToken) return true;
+        if (comptime @TypeOf(token) == @import("../protocol/stop_token.zig").NeverStopToken) return true;
         if (!token.stopPossible()) return true;
         if (@hasField(@TypeOf(env), "cancel_slot")) {
             if (env.cancel_slot) |slot| {
-                std.debug.assert(self.source == null and self.state == .idle);
+                std.safety.assert(self.source == null and self.state == .idle);
+                self.pinned.bind();
                 self.state = .{ .shared = slot };
                 switch (slot.install(token, context, function)) {
                     .installed => return true,
-                    .busy => self.state = .idle,
+                    .busy => {
+                        self.pinned.unbind();
+                        self.state = .idle;
+                    },
                     .stopped => {
+                        self.pinned.unbind();
                         self.state = .idle;
                         return false;
                     },
@@ -123,8 +130,9 @@ pub const StopCallback = struct {
     }
 
     pub fn init(self: *StopCallback, token: StopToken, context: *anyopaque, function: *const fn (*anyopaque) void) void {
-        std.debug.assert(self.source == null and self.state == .idle);
+        std.safety.assert(self.source == null and self.state == .idle);
         const source = token.source orelse return;
+        self.pinned.bind();
         self.source = source;
         self.state = .{ .registered = .{ .context = context, .function = function } };
         source.mutex.lock();
@@ -138,9 +146,11 @@ pub const StopCallback = struct {
     }
 
     pub fn deinit(self: *StopCallback) void {
+        self.pinned.assertUnchangedOrUnbound();
         const source = self.source orelse {
             if (self.state == .shared) {
                 self.state.shared.clear();
+                self.pinned.unbind();
                 self.state = .idle;
             }
             return;
@@ -157,6 +167,7 @@ pub const StopCallback = struct {
             source.finished.wait(&source.mutex);
         }
         if (check_lifetime) source.registrations -= 1;
+        self.pinned.unbind();
         self.source = null;
         self.state = .idle;
     }

@@ -1,50 +1,31 @@
-const value_traits = @import("value_traits.zig");
-const completion = @import("completion.zig");
+const std = @import("std");
+const contract = @import("../protocol/receiver.zig");
+const operation = @import("../protocol/operation.zig");
+const isFacade = @import("../protocol/sender.zig").isFacade;
+const value_traits = @import("../protocol/ownership.zig");
+const ownership = @import("ownership.zig");
+const Completion = @import("../protocol/completion.zig").Completion;
 const meta = @import("../meta.zig");
-const Completion = completion.Completion;
-const ValueRef = completion.ValueRef;
-/// Statically dispatched receiver handle. Stores only R, never a vtable or Env.
-/// Completion values borrow stable operation storage retained by its owner;
-/// completion may destroy the operation.
-pub fn TypedReceiver(comptime Values: type, comptime R: type) type {
+
+/// Statically dispatched receiver handle. Successful delivery transfers the
+/// tuple to the receiver, which may destroy the producing operation inline.
+pub fn Receiver(comptime Values: type, comptime R: type) type {
     return struct {
         pub const __zigexec_repeated = isRepeated(R);
         target: R,
         const Self = @This();
-        const T = if (@typeInfo(R) == .pointer) @typeInfo(R).pointer.child else R;
         pub fn init(target: R) Self {
-            if (!@hasDecl(T, "getEnv"))
-                @compileError("zigexec.receiver: provide getEnv() returning an Env");
-            if (!@hasDecl(T, "setValue"))
-                @compileError("zigexec.receiver: provide setValue(self, result: Errors!ValueRef(Values)) void");
-            const signature = @typeInfo(@TypeOf(T.setValue)).@"fn";
-            if (signature.param_types.len != 2 or signature.return_type != void)
-                @compileError("zigexec.receiver: expected setValue(self, result) void");
-            if (signature.param_types[1]) |Result| {
-                if (@typeInfo(Result) != .error_union)
-                    @compileError("zigexec.receiver: setValue must accept an error union");
-                const Payload = @typeInfo(Result).error_union.payload;
-                if (comptime Payload == *const Values and value_traits.containsOwned(Values))
-                    @compileError("zigexec.receiver: owned results require ValueRef(Values) or a by-value receiver");
-                if (Payload != ValueRef(Values) and Payload != Values)
-                    @compileError("zigexec.receiver: incompatible setValue success payload");
-            }
+            comptime contract.requireReceiver(Values, R);
             return .{ .target = target };
         }
-        pub fn getEnv(self: Self) EnvOf(R) {
+        pub fn getEnv(self: Self) contract.EnvOf(R) {
             return self.target.getEnv();
         }
-        /// Preserve the error set at each call site, including error{} for
-        /// a plain success. Only a by-value receiver takes the tuple by move.
+        /// Forward an existing error union unchanged. A plain success has
+        /// error{} and an error keeps its precise set for generic receivers.
         pub inline fn setValue(self: Self, result: anytype) void {
             const Errors = meta.ErrorSet(@TypeOf(result));
-            const normalized: Errors!ValueRef(Values) = result;
-            const Param = @typeInfo(@TypeOf(T.setValue)).@"fn".param_types[1];
-            if (comptime Param != null and @typeInfo(Param.?).error_union.payload == Values) {
-                const values = normalized catch |err| return self.target.setValue(err);
-                return self.target.setValue(value_traits.moveValue(values));
-            }
-            self.target.setValue(normalized);
+            self.target.setValue(@as(Errors!Values, result));
         }
         /// A delayed error must reach the receiver with the same error set
         /// it had at the call site. Capture the forwarding function only on
@@ -68,60 +49,72 @@ pub fn TypedReceiver(comptime Values: type, comptime R: type) type {
             }
         };
 
-        /// A handoff can either borrow stable child storage or take ownership
-        /// of the tuple before retiring the child.
-        pub fn Pending(comptime borrow: bool) type {
-            return union(enum) {
-                value: if (borrow) ValueRef(Values) else Values,
-                err: Failure,
-                stopped,
+        /// A delayed completion always owns its payload.
+        pub const Pending = union(enum) {
+            value: Values,
+            err: Failure,
+            stopped,
 
-                pub fn discardValue(self: *@This()) void {
-                    if (comptime value_traits.containsOwned(Values)) {
-                        if (self.* == .value)
-                            value_traits.discardOwned(if (borrow) self.value else &self.value);
-                    }
+            pub fn discardValue(self: *@This()) void {
+                if (comptime value_traits.containsOwned(Values)) {
+                    if (self.* == .value)
+                        ownership.discardOwned(&self.value);
                 }
+            }
 
-                pub fn deliver(self: *@This(), receiver: Self) void {
-                    switch (self.*) {
-                        .value => |*v| receiver.setValue(if (borrow) v.* else v),
-                        .err => |failure| failure.deliver(receiver),
-                        .stopped => receiver.setStopped(),
-                    }
+            pub fn deliver(self: @This(), receiver: Self) void {
+                switch (self) {
+                    .value => |v| receiver.setValue(v),
+                    .err => |failure| failure.deliver(receiver),
+                    .stopped => receiver.setStopped(),
                 }
-            };
-        }
+            }
+        };
 
-        /// Publish runtime fields from stable operation storage. The call
-        /// can destroy the operation, just like setValue.
-        pub fn setValueInto(self: Self, storage: *Values, values: Values) void {
-            _ = @import("../detail/workarounds.zig").tupleRefWorkaround(storage, values);
-            self.setValue(storage);
-        }
-        /// Move from owned source storage into stable completion storage. Both
-        /// slots must be distinct. Mark the source as no longer owning the
-        /// value before calling this method. The receiver takes ownership and
-        /// may destroy the operation inline.
-        pub fn setValueMove(self: Self, storage: *Values, source: *Values) void {
-            self.setValueInto(storage, value_traits.moveValue(source));
-        }
         pub fn setStopped(self: Self) void {
+            comptime contract.requireStopped(R);
             self.target.setStopped();
         }
-        pub fn completeRef(self: Self, result: @import("completion.zig").CompletionRef(Values)) void {
+        pub fn complete(self: Self, result: Completion(Values)) void {
             switch (result) {
                 .value => |v| self.setValue(v),
                 .err => |e| self.setValue(e),
                 .stopped => self.setStopped(),
             }
         }
-        pub fn complete(self: Self, result: ValueRef(Completion(Values))) void {
-            switch (result.*) {
-                .value => |*v| self.setValue(v),
-                .err => |e| self.setValue(e),
-                .stopped => self.setStopped(),
-            }
+    };
+}
+
+/// A child can connect long after its parent has started. Its own receiver
+/// must reject completion during connect, before it can run any user code.
+pub fn ChildReceiver(comptime Values: type, comptime R: type) type {
+    return struct {
+        const Self = @This();
+        const Status = std.safety.ConfigurableState(
+            enum { ready, started, completed, retired },
+            .{ .stack_trace_frames = 0, .thread_safe = true },
+            .{ .name = "child operation" },
+        );
+        pub const __zigexec_repeated = isRepeated(R);
+        receiver: Receiver(Values, R),
+        pinned: std.safety.Pinned = .unbound,
+        status: Status = .init(.ready),
+
+        pub fn getEnv(self: *const Self) contract.EnvOf(R) {
+            if (!@import("cleanup.zig").inLifecycleHook()) self.status.assertOneOf(&.{ .ready, .started });
+            return self.receiver.getEnv();
+        }
+        fn complete(self: *Self) void {
+            self.status.assertEql(.started);
+            self.status.transition(.completed);
+        }
+        pub fn setValue(self: *Self, result: anytype) void {
+            self.complete();
+            self.receiver.setValue(result);
+        }
+        pub fn setStopped(self: *Self) void {
+            self.complete();
+            self.receiver.setStopped();
         }
     };
 }
@@ -133,46 +126,57 @@ pub fn isRepeated(comptime R: type) bool {
     return @hasDecl(T, "__zigexec_repeated") and T.__zigexec_repeated;
 }
 
-/// Every sender specializes its operation on the concrete receiver type; the
-/// node state (F, schedulers, scope) is statically visible inside it.
-pub fn OperationOf(comptime S: type, comptime R: type) type {
-    return S.Operation(R);
-}
-
 /// Consume the original slot. The facade delegates to its implementation
 /// without moving it twice. The implementation receives the owned value.
 pub fn connectFrom(out: anytype, source: anytype, receiver: anytype) void {
     const S = @TypeOf(source.*);
-    const checked: *OperationOf(S, @TypeOf(receiver)) = out;
-    if (comptime @hasDecl(S, "__zigexec_facade")) return source.connectInto(checked, receiver);
-    value_traits.moveSlot(source).connectInto(checked, receiver);
+    const checked: *operation.OperationOf(S, @TypeOf(receiver)) = out;
+    if (comptime isFacade(S)) return source.connectInto(checked, receiver);
+    connectRaw(checked, ownership.moveSlot(source), receiver);
 }
 
 /// An adaptor already owns its child by value. Forward plain temporaries
 /// directly, materializing a mutable slot only for a custom move hook.
 pub fn connectChild(out: anytype, sender: anytype, receiver: anytype) void {
     const S = @TypeOf(sender);
-    const checked: *OperationOf(S, @TypeOf(receiver)) = out;
-    if (comptime @hasDecl(S, "__zigexec_facade")) return connectChild(checked, sender.inner, receiver);
+    if (comptime isFacade(S)) return connectChild(out, sender.inner, receiver);
     if (comptime value_traits.hasMove(S)) {
         var owned = sender;
-        return connectFrom(checked, &owned, receiver);
+        return connectRaw(out, ownership.moveSlot(&owned), receiver);
     }
-    sender.connectInto(checked, receiver);
+    connectRaw(out, sender, receiver);
 }
 
-pub fn EnvOf(comptime R: type) type {
-    const T = if (@typeInfo(R) == .pointer) @typeInfo(R).pointer.child else R;
-    return @typeInfo(@TypeOf(T.getEnv)).@"fn".return_type.?;
+fn connectRaw(out: anytype, sender: anytype, target: anytype) void {
+    const S = @TypeOf(sender);
+    const R = @TypeOf(target);
+    const Node = @TypeOf(out.*);
+    if (comptime operation.isCheckedChild(Node)) {
+        const checked: *operation.ChildOf(S, R) = out;
+        // Initialize before entering user code. Even an inline completion
+        // from connectInto must observe the initial ready state.
+        checked.target = .{ .receiver = .init(target) };
+        checked.target.pinned.bind();
+        sender.connectInto(&checked.inner, &checked.target);
+    } else if (comptime operation.isManaged(Node)) {
+        const checked: *operation.OperationOf(S, R) = out;
+        checked.target = target;
+        sender.connectInto(&checked.inner, target);
+    } else {
+        // Transparent adaptors can delegate directly into their raw slot.
+        const checked: *operation.RawType(operation.OperationOf(S, R)) = out;
+        sender.connectInto(checked, target);
+    }
 }
+
 pub fn StopCallbackFor(comptime R: type) type {
-    const Token = @FieldType(EnvOf(R), "stop_token");
-    return if (Token == @import("environment.zig").NeverStopToken) NoStopCallback else @import("../cancellation/stop.zig").StopCallback;
+    const Token = @FieldType(contract.EnvOf(R), "stop_token");
+    return if (Token == @import("../protocol/stop_token.zig").NeverStopToken) NoStopCallback else @import("../cancellation/stop.zig").StopCallback;
 }
 const NoStopCallback = struct {
     pub fn initIn(_: *@This(), _: anytype, _: *anyopaque, _: *const fn (*anyopaque) void) bool {
         return true;
     }
-    pub fn init(_: *@This(), _: @import("environment.zig").NeverStopToken, _: *anyopaque, _: *const fn (*anyopaque) void) void {}
+    pub fn init(_: *@This(), _: @import("../protocol/stop_token.zig").NeverStopToken, _: *anyopaque, _: *const fn (*anyopaque) void) void {}
     pub fn deinit(_: *@This()) void {}
 };

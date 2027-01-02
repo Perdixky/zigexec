@@ -2,6 +2,7 @@
 //! Framing/decoding lives in `frame_cursor.zig`, receive scheduling in
 //! `receive.zig`, and encoding/write scheduling in `send.zig`.
 const std = @import("std");
+const contract = @import("protocol.zig");
 const fluent = @import("../execution/sender.zig");
 const IoUring = @import("../backends/io_uring/context.zig");
 const resource = @import("../io/resource.zig");
@@ -18,16 +19,16 @@ const Address = @import("endpoint.zig").Address;
 const tls_coalesce_capacity = send_ops.tls_coalesce_capacity;
 
 pub fn Connection(comptime C: type, comptime F: type) type {
-    const stream = F.transport == .reliable_stream;
+    const stream = contract.isStream(F);
     const has_tls = stream and tls.available();
     const has_pool = stream and C == *IoUring;
-    const custom_encoder = stream and @hasDecl(F, "encodeMessage");
     return struct {
         slot: Owner = .{},
         const Self = @This();
-        pub const Outgoing = if (custom_encoder) F.Outgoing else []const u8;
-        pub const Frame = message.Message(F.Metadata);
-        pub const Received = message.Received(F.Metadata);
+        pub const Outgoing = contract.Outgoing(F);
+        pub const Frame = message.Message(contract.Metadata(F));
+        pub const Received = message.Received(contract.Metadata(F));
+        pub const OwnedReceive = message.OwnedReceive(contract.Metadata(F));
         const Owner = owner.Slot(C, Data);
         pub const Close = Owner.Close;
 
@@ -50,6 +51,9 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             pool: if (has_pool) ?*IoUring.ProvidedBufferPool else void = if (has_pool) null else {},
             receive_failure: ?anyerror = null,
 
+            pub fn canRegister(self: *const Data) bool {
+                return F == framing.ByteStream and !self.hasSession();
+            }
             pub fn hasSession(self: *const Data) bool {
                 return if (comptime has_tls) self.session != null else false;
             }
@@ -92,7 +96,10 @@ pub fn Connection(comptime C: type, comptime F: type) type {
         /// for plaintext stream receives. Silently ignored for non-io_uring
         /// backends, datagram transports, and TLS sessions.
         pub fn preferReceivePool(self: *Self, pool: ?*IoUring.ProvidedBufferPool) void {
-            if (comptime has_pool) self.slot.data.pool = pool;
+            if (comptime has_pool) {
+                if (pool) |p| p.pinned.bindOrAssertUnchanged();
+                self.slot.data.pool = pool;
+            }
         }
         /// Compatibility alias for `preferReceivePool`.
         pub const setReceivePool = preferReceivePool;
@@ -105,6 +112,9 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             return if (!self.slot.data.hasSession() and ctx.isReactorThread()) ctx else null;
         }
 
+        pub fn discard(self: *Self) void {
+            self.slot.discard();
+        }
         pub fn close(self: *Self) Close {
             return self.slot.close();
         }
@@ -122,7 +132,6 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             pub const ConnectionOwner = Self;
             pub const Receive = fluent.Sender(ReceiveOp);
             pub const ReceiveInto = Protected(fluent.Sender(Rx.ReceiveInto));
-            pub const Borrowed = message.Borrowed(F.Metadata);
             pub const Send = Protected(fluent.Sender(Tx.Write));
             pub const ShutdownWrite = if (stream) Protected(fluent.Sender(Tx.ShutdownWriteOp)) else void;
             pub const Message = Frame;
@@ -134,8 +143,7 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             pub fn remoteEndpoint(self: V) !Address {
                 return self.owner.slot.peerEndpoint();
             }
-            /// Receive one frame into connection storage. The frame stays
-            /// valid through downstream cleanup and is consumed on delivery.
+            /// Transfer one frame with its backing storage to the receiver.
             pub fn receive(self: V, options: message.ReceiveOptions) Receive {
                 return fluent.asSender(ReceiveOp{ .owner = self.owner, .options = options });
             }
@@ -153,7 +161,6 @@ pub fn Connection(comptime C: type, comptime F: type) type {
         };
 
         const StreamView = struct {
-            pub const borrowed_result = true;
             owner: *Self,
             pub const ConnectionOwner = Self;
             pub const Message = Frame;
@@ -161,9 +168,9 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             pub const Send = CommonView.Send;
             pub const Receive = CommonView.Receive;
             pub const ReceiveInto = CommonView.ReceiveInto;
-            pub const Borrowed = CommonView.Borrowed;
+            pub const OwnedReceive = Self.OwnedReceive;
             pub const receiveInto = CommonView.receiveInto;
-            pub const OwnedMessage = message.OwnedMessage(F.Metadata);
+            pub const OwnedMessage = message.OwnedMessage(contract.Metadata(F));
             pub const ShutdownWrite = CommonView.ShutdownWrite;
             pub const send = CommonView.send;
             pub const receive = CommonView.receive;
@@ -175,7 +182,6 @@ pub fn Connection(comptime C: type, comptime F: type) type {
         };
 
         const BytesView = struct {
-            pub const borrowed_result = true;
             owner: *Self,
             pub const ConnectionOwner = Self;
             pub const Message = Frame;
@@ -183,9 +189,9 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             pub const Send = CommonView.Send;
             pub const Receive = CommonView.Receive;
             pub const ReceiveInto = CommonView.ReceiveInto;
-            pub const Borrowed = CommonView.Borrowed;
+            pub const OwnedReceive = Self.OwnedReceive;
             pub const receiveInto = CommonView.receiveInto;
-            pub const OwnedMessage = message.OwnedMessage(F.Metadata);
+            pub const OwnedMessage = message.OwnedMessage(contract.Metadata(F));
             pub const ShutdownWrite = CommonView.ShutdownWrite;
             pub const send = CommonView.send;
             pub const receive = CommonView.receive;
@@ -222,7 +228,6 @@ pub fn Connection(comptime C: type, comptime F: type) type {
         };
 
         const DatagramView = struct {
-            pub const borrowed_result = true;
             owner: *Self,
             pub const ConnectionOwner = Self;
             pub const Message = Frame;
@@ -230,9 +235,9 @@ pub fn Connection(comptime C: type, comptime F: type) type {
             pub const Send = CommonView.Send;
             pub const Receive = CommonView.Receive;
             pub const ReceiveInto = CommonView.ReceiveInto;
-            pub const Borrowed = CommonView.Borrowed;
+            pub const OwnedReceive = Self.OwnedReceive;
             pub const receiveInto = CommonView.receiveInto;
-            pub const OwnedMessage = message.OwnedMessage(F.Metadata);
+            pub const OwnedMessage = message.OwnedMessage(contract.Metadata(F));
             pub const send = CommonView.send;
             pub const receive = CommonView.receive;
             pub const localEndpoint = CommonView.localEndpoint;

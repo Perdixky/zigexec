@@ -12,14 +12,14 @@
 
 **[进入官网 ↗](https://perdixky.github.io/zigexec/zh/)** · [API](https://perdixky.github.io/zigexec/zh/docs/reference/) · [English](README.md)
 
-**在 Zig 中组合并发任务和异步 I/O。** zigexec 面向 Linux。你可以用同一套 sender/receiver 接口调度线程池任务、设置超时、读写文件，或处理 TCP、UDP 和 Unix 套接字。
+**在 Zig 中组合并发任务和异步 I/O。** zigexec 的 sender/receiver 核心可以独立使用。Linux 版还提供定时器、文件读写和 TCP、UDP、Unix 套接字等异步操作。可用 [`-Dcore=true`](docs/getting_started.zh-CN.md#只使用执行核心) 单独构建核心。
 
 ## 先运行一个例子
 
 在 Linux 上使用 **Zig 0.18.0-dev.2015+515fccac4**。这个例子只需要线程池，可以关闭 TLS。
 
 ```sh
-git clone --depth 1 --branch v0.3.0 https://github.com/Perdixky/zigexec.git
+git clone --depth 1 --branch v0.4.0 https://github.com/Perdixky/zigexec.git
 cd zigexec
 zig build run -Dtls=false
 ```
@@ -57,13 +57,13 @@ pub fn main() !void {
 
 ```zig
 _ = try pc.listen(context, options.listen)
-    .then(announce, .{})
-    .letAsyncScope(AcceptLoop, .{
-        .pool = pool,
-        .echo_args = echo_args,
+    .letValue(Serve, .{ .loop = AcceptLoop{
         .permits = &permits,
         .remaining = &remaining,
-    })
+        .cancel_on_last = options.cancel_on_last,
+        .pool = pool,
+        .echo_args = echo_args,
+    } })
     .syncWait(env);
 ```
 
@@ -76,7 +76,7 @@ _ = try pc.listen(context, options.listen)
 | 启动 TCP 回显服务或读写文件 | [网络](docs/networking.zh-CN.md) · [文件与管道](docs/files.zh-CN.md) |
 | 查询类型、排查内核错误 | [API 索引](docs/reference.zh-CN.md) · [io_uring](docs/io_uring.zh-CN.md) |
 
-**从 0.2 升级**　请先查看[升级指南](docs/migration.zh-CN.md)，了解如何迁移流水线、转移 sender 所有权和处理错误。
+**从 0.3 升级**　请先查看[升级指南](docs/migration.zh-CN.md)，了解 io_uring 事件循环、自定义 sender 和操作清理接口的变化。
 
 ## 验证环境
 

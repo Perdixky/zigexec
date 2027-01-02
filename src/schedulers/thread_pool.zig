@@ -169,6 +169,7 @@ const Worker = struct {
 pub const ThreadPool = struct {
     pub const Scheduler = struct {
         pool: *ThreadPool,
+        pub const submit_timing = .asynchronous;
         pub const Schedule = scheduled.Schedule(Scheduler);
         pub fn schedule(self: Scheduler) Schedule {
             return scheduled.schedule(self);
@@ -341,14 +342,14 @@ pub const ThreadPool = struct {
         const closed = self.closed.load(.seq_cst);
         if (self.hasWork()) {
             const popped = self.popSleeperLocked();
-            std.debug.assert(popped == worker);
+            std.safety.assert(popped == worker);
             _ = self.searching.fetchAdd(1, .seq_cst);
             self.park_mutex.unlock();
             return true;
         }
         if (closed) {
             const popped = self.popSleeperLocked();
-            std.debug.assert(popped == worker);
+            std.safety.assert(popped == worker);
             self.park_mutex.unlock();
             return false;
         }

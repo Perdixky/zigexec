@@ -41,7 +41,7 @@ pub const ByteStream = struct {
             return .{ .message = .{ .consumed = count, .payload = bytes[0..count] } };
         }
         pub fn eof(_: *const @This(), buffered: usize) !void {
-            std.debug.assert(buffered == 0);
+            std.safety.assert(buffered == 0);
         }
     };
     pub fn validate(self: ByteStream) !void {

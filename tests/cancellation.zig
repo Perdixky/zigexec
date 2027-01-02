@@ -1,5 +1,6 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const tokens = ex.protocol.stop_token;
 const testing = std.testing;
 const support = @import("support.zig");
 const Empty = support.Empty;
@@ -9,7 +10,7 @@ const Event = support.Event;
 const double = support.double;
 
 test "stop request is one-shot and checked by schedule; just remains unconditional" {
-    var source: ex.StopSource = .{};
+    var source: tokens.StopSource = .{};
     try testing.expect(!source.token().stopRequested());
     try testing.expect(source.requestStop());
     try testing.expect(!source.requestStop());
@@ -20,9 +21,9 @@ test "stop request is one-shot and checked by schedule; just remains uncondition
 }
 
 test "withStopToken preserves both nested and downstream cancellation" {
-    var first: ex.StopSource = .{};
-    var second: ex.StopSource = .{};
-    var root: ex.StopSource = .{};
+    var first: tokens.StopSource = .{};
+    var second: tokens.StopSource = .{};
+    var root: tokens.StopSource = .{};
     _ = root.requestStop();
     const work = ex.schedule(ex.InlineScheduler{}).withStopToken(first.token()).withStopToken(second.token());
     try testing.expectEqual(null, try ex.syncWait(work, .{ .allocator = std.testing.allocator, .stop_token = root.token() }));
@@ -51,7 +52,7 @@ test "whenAll requests stop and waits for already running nested siblings" {
     const Work = struct {
         entered: *Event,
         finished: *std.atomic.Value(bool),
-        pub fn call(self: @This(), env: ex.Env) void {
+        pub fn call(self: @This(), env: ex.protocol.environment.Env) void {
             self.entered.set();
             while (!env.stop_token.stopRequested()) std.Thread.yield() catch {};
             self.finished.store(true, .release);
@@ -77,10 +78,10 @@ test "whenAll requests stop and waits for already running nested siblings" {
 }
 
 test "bulk observes cancellation between iterations" {
-    var source: ex.StopSource = .{};
+    var source: tokens.StopSource = .{};
     var count: usize = 0;
     const Cancel = struct {
-        source: *ex.StopSource,
+        source: *tokens.StopSource,
         count: *usize,
         pub fn call(self: @This(), index: usize) void {
             self.count.* += 1;
@@ -93,7 +94,7 @@ test "bulk observes cancellation between iterations" {
 }
 
 test "cancellation during transfer can replace a stored value with stopped" {
-    var source: ex.StopSource = .{};
+    var source: tokens.StopSource = .{};
     _ = source.requestStop();
     const work = ex.just(.{1}).continuesOn(ex.InlineScheduler{}).withStopToken(source.token());
     try testing.expectEqual(null, try work.syncWait(.{ .allocator = std.testing.allocator }));

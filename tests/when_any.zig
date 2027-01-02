@@ -1,5 +1,8 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const tokens = ex.protocol.stop_token;
+const connections = ex.execution.connect;
+const receivers = ex.execution.receiver;
 const t = std.testing;
 const support = @import("support.zig");
 const Empty = ex.Values(.{});
@@ -24,7 +27,7 @@ test "whenAll passes separate arguments and normal then tuple return stays one v
 test "whenAny returns a named tagged union of each branch completion tuple" {
     const task = ex.whenAny(.{ .number = ex.just(.{42}), .text = ex.just(.{@as([]const u8, "hi")}) });
     const Read = struct {
-        pub fn call(_: @This(), result: ex.meta.ValueOf(@TypeOf(task))) i64 {
+        pub fn call(_: @This(), result: ex.protocol.sender.ValueOf(@TypeOf(task))) i64 {
             return switch (result) {
                 .number => |values| values[0],
                 .text => |values| @intCast(values[0].len),
@@ -51,7 +54,7 @@ test "whenAny starts every branch cancels losers and first error or stopped wins
 }
 
 test "whenAny external cancellation drains all pending branches" {
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
     try t.expect((try ex.whenAny(.{ support.AwaitStop{}, support.AwaitStop{} }).syncWait(.{ .stop_token = stop.token() })) == null);
@@ -60,14 +63,14 @@ test "whenAny external cancellation drains all pending branches" {
 test "whenAny skips starts on prior stop and honours stop while draining a winner" {
     const Mark = struct {
         calls: *usize,
-        stop: *ex.StopSource,
+        stop: *tokens.StopSource,
         pub fn call(self: @This()) void {
             self.calls.* += 1;
             _ = self.stop.requestStop();
         }
     };
     inline for (.{ true, false }) |pre_stopped| {
-        var stop: ex.StopSource = .{};
+        var stop: tokens.StopSource = .{};
         defer stop.deinit();
         if (pre_stopped) _ = stop.requestStop();
         var calls: usize = 0;
@@ -85,7 +88,7 @@ test "whenAny coalesces duplicate success signatures" {
     try t.expectEqual(2, @typeInfo(Result).@"union".field_names.len);
     try t.expect(!@hasField(Result, "second"));
     try t.expect((try race.syncWait(.{})).?[0].text[0]);
-    const never = ex.asSender(support.AwaitStop{}).letValue(ex.just(0), .{});
+    const never = ex.execution.sender.asSender(support.AwaitStop{}).letValue(ex.just(0), .{});
     const later = ex.whenAny(.{ .pending = support.AwaitStop{}, .first = never, .second = ex.just(42) });
     try t.expectEqual(42, (try later.syncWait(.{})).?[0].first[0]);
 }
@@ -97,11 +100,11 @@ test "whenAny observes loser cleanup performed before completion" {
         pub fn Operation(comptime R: type) type {
             return struct {
                 exited: *bool,
-                receiver: ex.TypedReceiver(Empty, R),
+                receiver: receivers.Receiver(Empty, R),
                 output: Empty = .{},
                 pub fn start(self: *@This()) void {
                     self.exited.* = true;
-                    self.receiver.setValue(&self.output);
+                    self.receiver.setValue(self.output);
                 }
             };
         }
@@ -147,7 +150,7 @@ test "whenAny waits for all source completions and permits root destruction" {
         pub fn Operation(comptime R: type) type {
             return struct {
                 source: Self,
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 output: Values = .{42},
                 pub fn start(self: *@This()) void {
                     const thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
@@ -159,8 +162,8 @@ test "whenAny waits for all source completions and permits root destruction" {
                 fn run(self: *@This()) void {
                     self.source.published.set();
                     self.source.proceed.wait();
-                    std.debug.assert(self.output[0] == 42);
-                    self.receiver.setValue(&self.output);
+                    std.safety.assert(self.output[0] == 42);
+                    self.receiver.setValue(self.output);
                 }
             };
         }
@@ -175,20 +178,20 @@ test "whenAny waits for all source completions and permits root destruction" {
         .pending = support.AwaitStop{},
     });
     const Capture = struct {
-        const Op = ex.Connection(@TypeOf(task), *@This());
+        const Op = connections.Connection(@TypeOf(task), *@This());
         op: *Op,
         called: std.atomic.Value(bool) = .init(false),
         done: support.Event = .{},
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) ex.protocol.environment.Env {
             return .{};
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const @TypeOf(task).Values) void {
+        pub fn setValue(self: *@This(), result: anyerror!@TypeOf(task).Values) void {
             const value = result catch {
                 defer self.completeOwnership();
                 @panic("unexpected error");
             };
             defer self.completeOwnership();
-            std.debug.assert(value[0].source[0] == 42);
+            std.safety.assert(value[0].source[0] == 42);
             self.called.store(true, .release);
         }
         pub fn setStopped(self: *@This()) void {
@@ -203,7 +206,7 @@ test "whenAny waits for all source completions and permits root destruction" {
     const Op = Capture.Op;
     const op = try t.allocator.create(Op);
     var capture: Capture = .{ .op = op };
-    ex.connectInto(op, &task, &capture);
+    connections.connectInto(op, &task, &capture);
     op.start();
     published.wait();
     const early = capture.called.load(.acquire);
@@ -214,11 +217,11 @@ test "whenAny waits for all source completions and permits root destruction" {
 }
 
 test "whenAny forwards mid-flight external cancellation and drains registrations" {
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     var entered: [2]support.Event = .{ .{}, .{} };
     const Cancel = struct {
-        fn run(source: *ex.StopSource, events: *[2]support.Event) void {
+        fn run(source: *tokens.StopSource, events: *[2]support.Event) void {
             for (events) |*event| event.wait();
             _ = source.requestStop();
         }

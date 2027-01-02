@@ -41,13 +41,13 @@ const by_type = input.then(Time, .{2});
 
 显式声明类型时，函数写作 `.Then(time, .{u32})`。结构体字段已经声明了捕获类型，写作 `.Then(Time, .{})`。无捕获函数和 sender 也传 `.{}`。
 
-局部变量可以推导 sender 类型。函数返回值和结构体字段可使用 `ex.Just(.{i64}).Then(Double, .{})` 等命名类型。 `ex.meta.ValuesOf`、`OperationOf` 与 `ReturnOf` 可在编译期查询具体类型。参见[类型示例](../tests/type_api.zig)和[并行任务示例](../examples/when_all.zig)。
+局部变量可以推导 sender 类型。函数返回值和结构体字段可使用 `ex.Just(.{i64}).Then(Double, .{})` 等命名类型。 `ex.protocol.sender.ValuesOf`、`ex.protocol.operation.OperationOf` 与 `ex.meta.ReturnOf` 可在编译期查询具体类型。参见[类型示例](../tests/type_api.zig)和[并行任务示例](../examples/when_all.zig)。
 
 ## 顺序执行与运行时分支
 
-`ex.sequence(.{ a, b, c })` 按顺序运行三个独立步骤，拼接全部步骤的成功元组。连接时先连接 `a`。每个中间步骤成功后，先释放没用到的唯一句柄，等异步清理完成，再连接并启动下一步。这样两个步骤可以依次取得同一份许可。后续步骤需要借用上游资源或根据结果构造时，用 `letValue` 保持上游存活。
+`ex.sequence(.{ a, b, c })` 先连接第一步，把每步成功值移入输出元组，等清理结束后再连接下一步。用 `sequenceLast` 丢弃中间结果，用 `then` 同步消费，或用 `letValue` 将所有权移交给异步任务。
 
-- 任一步骤出错或停止都会跳过余下步骤，释放它们在连接前持有的资源。最后一步的借用结果仍然有效，直到外层清理。
+- 出错或停止时释放已收集的结果，并丢弃后续尚未连接的 sender。
 - 空序列等价于 `just(.{})`，单个步骤直接转发。若最后一步的成功调度器已知，`getCompletionScheduler` 可以查询它。
 - 需要在两步之间检查取消时，写 `ex.sequence(.{ prepare, ex.unlessStopRequested(), work })`。检查只发生在该步骤启动时。构造元组时已经执行的代码不会被跳过。要推迟计算，可以用 `ex.unlessStopRequested().then(compute, .{})`。
 
@@ -74,7 +74,7 @@ fn lookup(value: ?i64) ex.VariantSender(Lookup) {
 
 - `startsOn(scheduler)` 将启动交给调度器，`continuesOn(scheduler)` 将上游完成信号交给调度器。用 `schedule` 插入显式调度步骤。
 - `work.on(scheduler)` 切换到指定调度器启动整个操作，完成后回到调用方的启动调度器。
-- `work.affine()` 将完成信号交回启动调度器。即使没有 `startsOn`，等待中的操作也可能由其他线程唤醒。已知会内联完成或保证在原执行上下文交付时，可省去这次调度。参见[完成行为查询](lifetimes.zh-CN.md#可选的完成行为查询)。
+- `work.affine()` 将完成信号交回启动调度器。即使没有 `startsOn`，等待中的操作也可能由其他线程唤醒。已知会内联完成或保证在原执行上下文交付时，可省去这次调度。参见[完成属性](lifetimes.zh-CN.md#完成时机亲和性与拓扑)。
 - `whenAll(.{ a, b })` 按输入顺序拼接子任务的成功值。失败或停止时会请求取消其他子任务并等待它们收尾。`whenAll` 和 `whenAllWithVariant` 至少需要两个 sender。没有任务时用 `just(.{})`，单个任务直接使用原 sender，需要保留元组时用 `.intoVariant()`。所有分支都保证同步完成时，由启动线程汇总结果，省去原子计数。
 - `whenAny` 接受 sender 元组或命名结构体。分支的成功元组类型相同时直接转发该元组。存在多种成功元组时，Zig 使用带标签的 union，每种元组类型用首次出现的分支名标记。获胜分支出错或停止时，直接转发对应信号。启动前已取消会直接停止。所有分支收尾时若已收到外部取消，则以 stopped 完成。命名字段便于编写分支处理。
 - `repeat()` 重复运行成功值为空的 sender，直至其出错或停止。 `repeatUntil()` 在 sender 返回 `false` 时继续，返回 `true` 时以空元组完成。默认复用已连接的 operation，下一轮启动前调用可选的 [`reset()`](lifetimes.zh-CN.md#在-repeat-中复用-operation)。同步循环可用 `setRepeatInlineRounds` 调节每个 trampoline 栈帧的执行轮数。

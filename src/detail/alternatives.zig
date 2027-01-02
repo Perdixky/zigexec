@@ -1,13 +1,5 @@
 //! Shared representation for mutually exclusive operations and success tuples.
 const std = @import("std");
-const cleanup = @import("../execution/cleanup.zig");
-
-pub fn needsCleanup(comptime Storage: type) bool {
-    for (@typeInfo(Storage).@"union".field_types) |Op| {
-        if (cleanup.needsCleanup(Op)) return true;
-    }
-    return false;
-}
 
 pub fn Tagged(comptime names: []const [:0]const u8, comptime types: []const type) type {
     const TagInt = std.math.IntFittingRange(0, names.len - 1);
@@ -40,11 +32,10 @@ pub fn Success(comptime fields: anytype) type {
         pub const uniform = common;
 
         pub fn pack(values: anytype) V {
-            const moveValue = @import("../execution/value_traits.zig").moveValue;
-            if (common) return moveValue(values);
+            if (common) return values;
             inline for (senders, fields.field_names) |S, name| {
-                if (@TypeOf(values.*) == S.Values)
-                    return .{@unionInit(@FieldType(V, "0"), name, moveValue(values))};
+                if (@TypeOf(values) == S.Values)
+                    return .{@unionInit(@FieldType(V, "0"), name, values)};
             }
             unreachable;
         }

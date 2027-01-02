@@ -1,6 +1,12 @@
 //! Borrow-guarding sender wrapper that pins a resource Control block through
 //! child execution and cleanup, forwarding owner-close cancellation.
-const core = @import("../../execution/protocol.zig");
+const completions = @import("../../protocol/completion.zig");
+const environment = @import("../../protocol/environment.zig");
+const receiver_contract = @import("../../protocol/receiver.zig");
+const tokens = @import("../../protocol/stop_token.zig");
+const child_slots = @import("../../execution/child_slot.zig");
+const lifetime = @import("../../execution/cleanup.zig");
+const receivers = @import("../../execution/receiver.zig");
 const fluent = @import("../../execution/sender.zig");
 const StopBridge = @import("../../detail/stop_bridge.zig").StopBridge;
 const Control = @import("control.zig").Control;
@@ -8,12 +14,12 @@ const Control = @import("control.zig").Control;
 // Only internal I/O operations that run entirely on the owning reactor can
 // borrow both tokens directly. General children still see one merged token.
 const IoEnv = struct {
-    stop_token: core.StopToken,
-    owner_stop: core.StopToken = .{},
-    cancel_slot: @FieldType(core.Env, "cancel_slot") = null,
+    stop_token: tokens.StopToken,
+    owner_stop: tokens.StopToken = .{},
+    cancel_slot: @FieldType(environment.Env, "cancel_slot") = null,
 };
 
-pub fn ownerStop(env: anytype) core.StopToken {
+pub fn ownerStop(env: anytype) tokens.StopToken {
     return if (@TypeOf(env) == IoEnv) env.owner_stop else .{};
 }
 
@@ -29,23 +35,29 @@ pub fn Guard(comptime Child: type) type {
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
-            const outer_stoppable = @FieldType(core.EnvOf(R), "stop_token") != core.NeverStopToken;
+            const outer_stoppable = @FieldType(receiver_contract.EnvOf(R), "stop_token") != tokens.NeverStopToken;
             const Mode = enum(u8) { passthrough, direct_control, merged, watched };
             return struct {
-                receiver: core.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 control: ?*Control,
-                child: core.RetiringChild(Child, *Op) = .{},
+                child: ChildOp = .{},
+                retirement: lifetime.Cleanup(ChildOp, Op, retired) = .{},
                 bridge: if (outer_stoppable) StopBridge(R, 1) else void = if (outer_stoppable) .{} else {},
-                owner_stop: if (outer_stoppable) core.StopCallback else void = if (outer_stoppable) .{} else {},
-                result: core.Completion(Values) = undefined,
+                owner_stop: if (outer_stoppable) tokens.StopCallback else void = if (outer_stoppable) .{} else {},
+                result: if (outer_stoppable or !synchronous) completions.Completion(Values) else void = undefined,
                 mode: if (outer_stoppable) Mode else void = if (outer_stoppable) .passthrough else {},
                 const Op = @This();
-                const local_io = outer_stoppable and @hasDecl(core.OperationOf(Child, *Op), "ioReactor");
-                pub const deinit_children = .{"child"};
-                pub const __zigexec_repeated = core.isRepeated(R);
+                const ChildOp = child_slots.RetiringChild(Child, *Op);
+                const synchronous = lifetime.DeinitResult(ChildOp) == void;
+                // Query the raw operation before lifecycle inference asks for our environment.
+                const Impl = @import("../../protocol/sender.zig").Implementation(Child);
+                const local_io = outer_stoppable and @hasDecl(Impl.Operation(*Op), "ioReactor");
 
-                pub fn getEnv(self: *Op) if (local_io) IoEnv else core.Env {
-                    const token: core.StopToken = if (comptime outer_stoppable) switch (self.mode) {
+                pub const __zigexec_repeated = receivers.isRepeated(R);
+                pub const deinit = lifetime.ForwardChild(Op).deinit;
+
+                pub fn getEnv(self: *Op) if (local_io) IoEnv else environment.WithToken(receiver_contract.EnvOf(R), tokens.StopToken) {
+                    const token: tokens.StopToken = if (comptime outer_stoppable) switch (self.mode) {
                         .passthrough, .watched => self.receiver.getEnv().stop_token,
                         .direct_control => self.control.?.stop.token(),
                         .merged => self.bridge.token(),
@@ -59,11 +71,12 @@ pub fn Guard(comptime Child: type) type {
                     };
                 }
 
-                pub fn reset(self: *Op) void {
+                pub fn reset(self: *Op) lifetime.ResetResult(ChildOp) {
                     if (comptime outer_stoppable) {
                         if (self.mode == .merged) self.bridge = .{};
                         if (self.mode == .watched) self.mode = .merged;
                     }
+                    return lifetime.resetOperation(&self.child);
                 }
 
                 pub fn start(self: *Op) void {
@@ -76,7 +89,8 @@ pub fn Guard(comptime Child: type) type {
                             // Acquire the resource before inspecting the backend or TLS
                             // state. A reset may resume on a different thread.
                             if (comptime local_io) {
-                                if (self.child.op.ioReactor()) |ctx| {
+                                const child = lifetime.nodePtr(&self.child.op);
+                                if (child.ioReactor()) |ctx| {
                                     if (ctx.watches.canWatchBoth(env.stop_token, control.stop.token())) {
                                         self.mode = .watched;
                                         return self.child.start();
@@ -108,37 +122,45 @@ pub fn Guard(comptime Child: type) type {
                     self.owner_stop.deinit();
                     self.bridge.deinit();
                     if (self.control) |control| control.drop();
-                    self.receiver.complete(&self.result);
+                    self.receiver.complete(self.result);
                 }
 
-                const Retired = struct {
-                    op: *Op,
-                    pub fn run(self: @This()) void {
-                        if (comptime outer_stoppable) {
-                            if (self.op.mode == .merged) return self.op.completeOne();
-                        }
-                        if (self.op.control) |control| control.drop();
-                        self.op.receiver.complete(&self.op.result);
+                fn retired(self: *Op) void {
+                    if (comptime outer_stoppable) {
+                        if (self.mode == .merged) return self.completeOne();
                     }
-                };
-
-                fn retire(self: *Op, result: core.Completion(Values)) void {
-                    self.result = result;
-                    self.child.retire(Retired{ .op = self });
+                    if (self.control) |control| control.drop();
+                    self.receiver.complete(self.result);
                 }
-                pub fn setValue(self: *Op, result: anyerror!core.ValueRef(Values)) void {
-                    const val = result catch |err| return self.retire(.{ .err = err });
-                    self.retire(.{ .value = core.moveValue(val) });
+
+                // A merged cancellation callback may be the last to release
+                // the borrow even when the child has no asynchronous cleanup.
+                fn retire(self: *Op, result: anytype) void {
+                    const stopped = @TypeOf(result) == void;
+                    if (synchronous and (!outer_stoppable or self.mode != .merged)) {
+                        lifetime.cleanupOperation(&self.child);
+                        if (self.control) |control| control.drop();
+                        if (stopped) return self.receiver.setStopped();
+                        return self.receiver.setValue(result);
+                    }
+                    self.result = if (stopped) .stopped else if (result) |values|
+                        .{ .value = values }
+                    else |err|
+                        .{ .err = err };
+                    self.retirement.start(&self.child, self);
+                }
+                pub fn setValue(self: *Op, result: anyerror!Values) void {
+                    self.retire(result);
                 }
                 pub fn setStopped(self: *Op) void {
-                    self.retire(.stopped);
+                    self.retire({});
                 }
             };
         }
 
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .receiver = .init(receiver), .control = self.control };
-            if (comptime @FieldType(core.EnvOf(@TypeOf(receiver)), "stop_token") != core.NeverStopToken) {
+            if (comptime @FieldType(receiver_contract.EnvOf(@TypeOf(receiver)), "stop_token") != tokens.NeverStopToken) {
                 const token = out.receiver.getEnv().stop_token;
                 out.mode = if (self.control) |control|
                     if (!token.stopPossible())

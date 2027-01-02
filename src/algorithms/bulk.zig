@@ -1,46 +1,66 @@
-const behaviour = @import("../detail/completion_behaviour.zig");
 const workarounds = @import("../detail/workarounds.zig");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const c = @import("../execution/protocol.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const tokens = @import("../protocol/stop_token.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const ownership = @import("../execution/ownership.zig");
+const receivers = @import("../execution/receiver.zig");
+const callback_contract = @import("../protocol/callback.zig");
+const callable = @import("../meta/callable.zig");
+const invocation = @import("../callbacks/invoke.zig");
+const scheduling = @import("../detail/scheduled.zig");
 pub fn Bulk(comptime S: type, comptime F: type) type {
-    const Args = workarounds.tupleConcatTypeWorkaround(@Tuple(&.{usize}), S.Values);
-    if (c.Payload(c.CheckedResult(F, Args, "bulk")) != void) @compileError("bulk callback must return void or !void");
+    const Args = workarounds.TupleConcatTypeWorkaround(@Tuple(&.{usize}), S.Values);
+    const Result = callback_contract.CheckedResult(F, Args, "bulk");
+    if (callable.Payload(Result) != void) @compileError("bulk callback must return void or !void");
     return struct {
         sender: S,
         count: usize,
         callback: F,
         pub const Values = S.Values;
-        pub const forwards_value_scheduler = true;
-        pub const getCompletionBehaviour = behaviour.forward(S);
+        pub const getCompletionScheduler = scheduling.ForwardScheduler(@This()).get;
+        pub const __zigexec_sync_cleanup = !lifetime.cleanupMaySuspend(S, void);
+        pub const CompletionBehavior = behavior.Routes(Route, behavior.bind(behavior.topology, S));
+        fn Route(comptime E: type, comptime out: behavior.Channel) type {
+            const pass = behavior.ChannelOf(S, E, out);
+            const from_value = switch (out) {
+                .value => false,
+                .err => @import("../meta.zig").canError(Result),
+                .stopped => E == void or @FieldType(E, "stop_token") != tokens.NeverStopToken,
+            };
+            return if (from_value) behavior.Either(pass, behavior.ChannelOf(S, E, .value)) else pass;
+        }
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {
-                pub const deinit_children = .{"child"};
                 count: usize,
                 callback: F,
-                receiver: c.TypedReceiver(Values, R),
-                child: c.OperationOf(S, *Op) = undefined,
-                started: StartGuard = .{},
+                receiver: receivers.Receiver(Values, R),
+                child: ChildOp = undefined,
                 const Op = @This();
-                pub const __zigexec_repeated = c.isRepeated(R);
+                const ChildOp = operation_contract.ChildOf(S, *Op);
+                pub const __zigexec_repeated = receivers.isRepeated(R);
+                pub const deinit = lifetime.ForwardChild(Op).deinit;
+                pub const reset = lifetime.ForwardChild(Op).reset;
+
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     self.child.start();
                 }
-                pub fn getEnv(self: *Op) c.EnvOf(R) {
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn setValue(self: *Op, outcome: anytype) void {
-                    const values = outcome catch |err| return self.receiver.setValue(err);
+                    var values = outcome catch |err| return self.receiver.setValue(err);
                     for (0..self.count) |i| {
                         if (self.receiver.getEnv().stop_token.stopRequested()) {
-                            c.discardOwned(values);
+                            ownership.discardOwned(&values);
                             return self.receiver.setStopped();
                         }
-                        const result = c.invokeStored(&self.callback, .{i} ++ values.*);
+                        const result = invocation.invokeStored(&self.callback, .{i} ++ values);
                         if (comptime @typeInfo(@TypeOf(result)) == .error_union) {
                             result catch |err| {
-                                c.discardOwned(values);
+                                ownership.discardOwned(&values);
                                 return self.receiver.setValue(err);
                             };
                         }
@@ -54,7 +74,7 @@ pub fn Bulk(comptime S: type, comptime F: type) type {
         }
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .count = self.count, .callback = self.callback, .receiver = .init(receiver) };
-            c.connectChild(&out.child, self.sender, out);
+            receivers.connectChild(&out.child, self.sender, out);
         }
     };
 }

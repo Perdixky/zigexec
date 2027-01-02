@@ -1,27 +1,32 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const cleanup = ex.execution.cleanup;
+const traits = ex.protocol.ownership;
+const tokens = ex.protocol.stop_token;
+const connections = ex.execution.connect;
+const fluent = ex.execution.sender;
 const t = std.testing;
 
 fn Connection(comptime S: type) type {
-    return ex.Connection(S, *Terminal(S.Values));
+    return connections.Connection(S, *Terminal(S.Values));
 }
 fn Terminal(comptime Values: type) type {
     return struct {
-        stop: ex.StopToken = .{},
+        stop: tokens.StopToken = .{},
         scheduler: ex.StartScheduler = .init(ex.InlineScheduler{}),
-        result: ?ex.Completion(Values) = null,
+        result: ?ex.protocol.completion.Completion(Values) = null,
         completions: usize = 0,
-        pub fn getEnv(self: *@This()) ex.Env {
+        pub fn getEnv(self: *@This()) ex.protocol.environment.Env {
             return .{ .stop_token = self.stop, .start_scheduler = self.scheduler };
         }
-        pub fn setValue(self: *@This(), outcome: anyerror!*const Values) void {
+        pub fn setValue(self: *@This(), outcome: anyerror!Values) void {
             const value = outcome catch |err| {
                 self.completions += 1;
                 self.result = .{ .err = err };
                 return;
             };
             self.completions += 1;
-            self.result = .{ .value = value.* };
+            self.result = .{ .value = value };
         }
         pub fn setStopped(self: *@This()) void {
             self.completions += 1;
@@ -42,12 +47,12 @@ test "owned channel transfers only admitted items and drains remaining ownership
     defer b.deinit();
     _ = try queue.sendOwned(&a).syncWait(.{});
     try t.expect(!a.isOwned());
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     var pending = queue.sendOwned(&b);
     var result: Terminal(@TypeOf(pending).Values) = .{ .stop = stop.token() };
     var operation: Connection(@TypeOf(pending)) = undefined;
-    ex.connectInto(&operation, &pending, &result);
+    connections.connectInto(&operation, &pending, &result);
     operation.start();
     try t.expectEqual(0, result.completions);
     _ = stop.requestStop();
@@ -64,10 +69,10 @@ test "owned channel transfers only admitted items and drains remaining ownership
 
 test "sync.channel drains owned items after child cleanup on every completion path" {
     const Owned = ex.net.OwnedMessage(void);
-    const QueueView = ex.sync.ChannelView(Owned);
+    const Queue = ex.sync.Channel(Owned);
     const Outcome = enum { value, err, stopped, factory_error };
     const Work = struct {
-        queue: QueueView,
+        queue: *Queue,
         cleaned: *usize,
         outcome: Outcome,
         pub const Values = ex.Values(.{usize});
@@ -82,16 +87,15 @@ test "sync.channel drains owned items after child cleanup on every completion pa
                 receiver: R,
                 pub fn start(self: *@This()) void {
                     switch (self.work.outcome) {
-                        .value => self.receiver.setValue(&Values{42}),
+                        .value => self.receiver.setValue(Values{42}),
                         .err => self.receiver.setValue(error.WorkFailed),
                         .stopped => self.receiver.setStopped(),
                         .factory_error => unreachable,
                     }
                 }
-                pub fn cleanup(self: *@This(), continuation: anytype) void {
-                    std.debug.assert(self.work.queue.channel.count == 1);
+                pub fn deinit(self: *@This()) void {
+                    std.safety.assert(self.work.queue.count == 1);
                     self.work.cleaned.* += 1;
-                    continuation.run();
                 }
             };
         }
@@ -99,12 +103,17 @@ test "sync.channel drains owned items after child cleanup on every completion pa
     const Handler = struct {
         cleaned: *usize,
         outcome: Outcome,
-        pub fn call(self: @This(), queue: QueueView) !ex.Sender(Work) {
+        storage: Queue = undefined,
+        pub fn call(self: *@This(), input: Queue) !cleanup.OnDeinit(Queue.deinit).LetValue(fluent.Sender(Work), .{}) {
+            self.storage = input;
+            const queue = &self.storage;
+            errdefer queue.deinit();
             var item = try Owned.init(t.allocator, .{ .payload = "queued" });
             defer item.deinit();
             _ = try queue.sendOwned(&item).syncWait(.{});
             if (self.outcome == .factory_error) return error.FactoryFailed;
-            return ex.asSender(Work{ .queue = queue, .cleaned = self.cleaned, .outcome = self.outcome });
+            const work = fluent.asSender(Work{ .queue = queue, .cleaned = self.cleaned, .outcome = self.outcome });
+            return cleanup.onDeinit(queue, Queue.deinit).letValue(work, .{});
         }
     };
 
@@ -115,7 +124,7 @@ test "sync.channel drains owned items after child cleanup on every completion pa
         .retire();
     var result: Terminal(@TypeOf(scope).Values) = .{};
     var operation: Connection(@TypeOf(scope)) = undefined;
-    ex.connectInto(&operation, &scope, &result);
+    connections.connectInto(&operation, &scope, &result);
     try t.expectEqual(0, allocator.allocations);
     operation.start();
     try t.expectEqual(1, result.completions);
@@ -176,7 +185,7 @@ test "try operations never run a pending continuation or steal a reserved slot" 
     var read: Terminal(Q.AsyncPop.Values) = .{};
     var pop: Connection(Q.AsyncPop) = undefined;
     var pop_sender = q.asyncPop();
-    ex.connectInto(&pop, &pop_sender, &read);
+    connections.connectInto(&pop, &pop_sender, &read);
     pop.start();
     try t.expectError(error.ChannelBusyAsync, q.tryPush(1));
     try t.expectEqual(0, read.completions);
@@ -187,7 +196,7 @@ test "try operations never run a pending continuation or steal a reserved slot" 
     var written: Terminal(Q.AsyncPush.Values) = .{};
     var push: Connection(Q.AsyncPush) = undefined;
     var push_sender = q.asyncPush(4);
-    ex.connectInto(&push, &push_sender, &written);
+    connections.connectInto(&push, &push_sender, &written);
     push.start();
     try t.expectError(error.ChannelBusyAsync, q.tryPop());
     try t.expectEqual(0, written.completions);
@@ -202,12 +211,12 @@ test "asyncPop hands a committed item back on the receiver scheduler even after 
     var q = try Q.init(t.allocator, 1);
     defer q.deinit();
     var loop: ex.RunLoop = .{};
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     var read: Terminal(Q.AsyncPop.Values) = .{ .stop = stop.token(), .scheduler = .init(loop.getScheduler()) };
     var op: Connection(Q.AsyncPop) = undefined;
     var sender = q.asyncPop();
-    ex.connectInto(&op, &sender, &read);
+    connections.connectInto(&op, &sender, &read);
     op.start();
     _ = try q.send(42).syncWait(.{});
     _ = stop.requestStop();
@@ -232,13 +241,13 @@ test "async close and cancellation return through the scheduler and leave inputs
         try q.tryPush(&first);
         try t.expect(!first.isOwned());
         try t.expectError(error.ChannelFull, q.tryPush(&second));
-        var stop: ex.StopSource = .{};
+        var stop: tokens.StopSource = .{};
         defer stop.deinit();
         var loop: ex.RunLoop = .{};
         var result: Terminal(Q.AsyncPush.Values) = .{ .stop = stop.token(), .scheduler = .init(loop.getScheduler()) };
         var op: Connection(Q.AsyncPush) = undefined;
         var sender = q.asyncPush(&second);
-        ex.connectInto(&op, &sender, &result);
+        connections.connectInto(&op, &sender, &result);
         op.start();
         if (cancel) _ = stop.requestStop() else q.close();
         try t.expectEqual(0, result.completions);
@@ -254,18 +263,23 @@ test "async close and cancellation return through the scheduler and leave inputs
 }
 
 test "scoped queue exposes the same strict operations and preserves optional payloads" {
-    const View = ex.sync.ChannelView(?u32);
+    const Q = ex.sync.Channel(?u32);
     const Work = struct {
-        fn run(q: View) !View.AsyncPush.LetValue(View.AsyncPop, .{}) {
+        queue: Q = undefined,
+        const Body = Q.AsyncPush.LetValue(Q.AsyncPop, .{});
+        pub fn call(self: *@This(), input: Q) !cleanup.OnDeinit(Q.deinit).LetValue(Body, .{}) {
+            self.queue = input;
+            const q = &self.queue;
+            errdefer q.deinit();
             try t.expect(!q.isClosed());
             try t.expectEqual(2, q.capacity());
             try t.expectEqual(t.allocator.ptr, q.getAllocator().ptr);
             try q.tryPush(12);
             try t.expectEqual(12, (try q.tryPop()).?);
-            return q.asyncPush(null).letValue(q.asyncPop(), .{});
+            return cleanup.onDeinit(q, Q.deinit).letValue(q.asyncPush(null).letValue(q.asyncPop(), .{}), .{});
         }
     };
-    const result = try ex.sync.channel(?u32, .{ .capacity = 2 }).letValue(Work.run, .{}).syncWait(.{ .allocator = t.allocator });
+    const result = try ex.sync.channel(?u32, .{ .capacity = 2 }).letValue(Work, .{}).syncWait(.{ .allocator = t.allocator });
     try t.expect(result.?[0] == null);
 }
 
@@ -279,9 +293,9 @@ test "direct handoff preserves FIFO across strict and end-of-stream receivers" {
     var legacy: Connection(Q.Receive) = undefined;
     var strict: Connection(Q.AsyncPop) = undefined;
     var legacy_sender = q.receive();
-    ex.connectInto(&legacy, &legacy_sender, &legacy_result);
+    connections.connectInto(&legacy, &legacy_sender, &legacy_result);
     var strict_sender = q.asyncPop();
-    ex.connectInto(&strict, &strict_sender, &strict_result);
+    connections.connectInto(&strict, &strict_sender, &strict_result);
     legacy.start();
     strict.start();
 
@@ -318,7 +332,7 @@ test "asyncPop releases an owned value when the return scheduler rejects deliver
 test "a pre-cancelled asynchronous operation preserves the queue" {
     var q = try ex.sync.Channel(u8).init(t.allocator, 2);
     defer q.deinit();
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
     const env = .{ .stop_token = stop.token() };
@@ -399,17 +413,22 @@ test "channel endpoints share the FIFO, close state and backpressure" {
 
 test "scoped channel endpoints transfer owned messages without extending the loan" {
     const Owned = ex.net.OwnedMessage(void);
-    const Q = ex.sync.ChannelView(Owned);
+    const Q = ex.sync.Channel(Owned);
     const Work = struct {
-        fn transfer(item: *Owned, view: Q) ex.Sequence(.{ Q.Producer.SendOwned, Q.Consumer.Receive }) {
-            return ex.sequence(.{ view.producer().sendOwned(item), view.consumer().receive() });
+        item: *Owned,
+        queue: Q = undefined,
+        const Body = ex.Sequence(.{ Q.Producer.SendOwned, Q.Consumer.Receive });
+        pub fn call(self: *@This(), queue: Q) cleanup.OnDeinit(Q.deinit).LetValue(Body, .{}) {
+            self.queue = queue;
+            const body = ex.sequence(.{ self.queue.producer().sendOwned(self.item), self.queue.consumer().receive() });
+            return cleanup.onDeinit(&self.queue, Q.deinit).letValue(body, .{});
         }
     };
-    try t.expect(ex.meta.borrowsOperation(Q.Producer));
-    try t.expect(ex.meta.borrowsOperation(Q.Consumer));
+    try t.expect(!traits.isTransferable(Q.Producer));
+    try t.expect(!traits.isTransferable(Q.Consumer));
     var item = try Owned.init(t.allocator, .{ .payload = "hello" });
     defer item.deinit();
-    const work = ex.sync.channel(Owned, .{ .capacity = 1 }).letValue(Work.transfer, .{&item});
+    const work = ex.sync.channel(Owned, .{ .capacity = 1 }).letValue(Work, .{ .item = &item });
     var result = (try work.syncWait(.{ .allocator = t.allocator })).?[0].?;
     defer result.deinit();
     try t.expect(!item.isOwned());

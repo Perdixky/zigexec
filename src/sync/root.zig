@@ -1,5 +1,8 @@
 //! Intrusive FIFO semaphore and bounded channels.
 const std = @import("std");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const receivers = @import("../execution/receiver.zig");
 const blocking = @import("../detail/blocking.zig");
 const fluent = @import("../execution/sender.zig");
 const wait = @import("wait_queue.zig");
@@ -8,16 +11,11 @@ const scoped = @import("scoped_channel.zig");
 pub const Channel = @import("channel.zig").Channel;
 pub const ChannelOptions = scoped.ChannelOptions;
 
-pub fn ChannelView(comptime T: type) type {
-    return scoped.View(Channel(T));
-}
-
 pub fn OpenChannel(comptime T: type) type {
     return fluent.Sender(scoped.Open(Channel(T)));
 }
 
-/// Resource-owning sender that allocates a bounded channel on start, publishes
-/// a borrowed ChannelView on the value channel, and drains + frees on cleanup.
+/// The receiver owns the channel. Call deinit() after all waiters retire.
 /// Uses `options.allocator` or falls back to the receiver environment allocator.
 pub fn channel(comptime T: type, options: ChannelOptions) OpenChannel(T) {
     return .{ .inner = .{ .options = options } };
@@ -29,18 +27,20 @@ pub const Semaphore = struct {
     available: usize,
     maximum: usize,
 
-    /// Owned semaphore permit transferred out of a `PermitTicket`. Call
+    /// Owned semaphore permit. Call
     /// `hold()` to tie its lifetime to a sender operation's cleanup, or
     /// `release()` manually (for example in `errdefer`).
     pub const Permit = struct {
         semaphore: ?*Semaphore = null,
+        guard: @import("../detail/move_guard.zig").MoveGuard = .init(.live),
 
         pub const Hold = fluent.Sender(HoldImpl);
-        pub const owned_value = true;
         pub const deinit = @This().release;
 
         pub fn move(self: *Permit) Permit {
+            self.guard.assertEql(.live);
             const result: Permit = .{ .semaphore = self.semaphore };
+            self.guard.transition(.moved);
             self.semaphore = null;
             return result;
         }
@@ -49,6 +49,7 @@ pub const Semaphore = struct {
         pub fn release(self: *Permit) void {
             if (self.semaphore) |sem| {
                 self.semaphore = null;
+                self.guard.transition(.released);
                 sem.release() catch unreachable;
             }
         }
@@ -56,6 +57,7 @@ pub const Semaphore = struct {
         /// Resource-owning sender that holds this permit until operation cleanup,
         /// releasing it automatically on value, error, or stopped completion.
         pub fn hold(self: Permit) Hold {
+            self.guard.assertEql(.live);
             return fluent.asSender(HoldImpl{ .permit = self });
         }
 
@@ -69,19 +71,14 @@ pub const Semaphore = struct {
             }
 
             pub fn Operation(comptime R: type) type {
-                const Core = @import("../execution/protocol.zig");
-                const StartGuard = @import("../detail/start_guard.zig").StartGuard;
                 return struct {
                     permit: Permit,
-                    receiver: Core.TypedReceiver(Values, R),
-                    output: Values = .{},
-                    started: StartGuard = .{},
+                    receiver: receivers.Receiver(Values, R),
                     const Op = @This();
 
                     pub fn start(self: *Op) void {
-                        self.started.begin();
                         if (self.receiver.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
-                        self.receiver.setValue(&self.output);
+                        self.receiver.setValue(.{});
                     }
                     pub fn deinit(self: *Op) void {
                         self.permit.release();
@@ -95,38 +92,17 @@ pub const Semaphore = struct {
         };
     };
 
-    /// One-shot borrowed ticket yielded by `acquirePermit()`. If never taken,
-    /// the enclosing `acquirePermit()` operation automatically releases the
-    /// permit on cleanup. Call `take()` in a continuation to transfer ownership
-    /// to another task via `Permit.hold()`.
-    pub const PermitTicket = struct {
-        slot: *TicketSlot,
-        pub const borrowed_result = true;
-
-        const TicketSlot = struct {
-            semaphore: std.atomic.Value(?*Semaphore) = .init(null),
-        };
-
-        pub const take = move;
-        pub fn move(self: PermitTicket) !Permit {
-            const sem = self.slot.semaphore.swap(null, .acq_rel) orelse return error.ResourceAlreadyTaken;
-            return .{ .semaphore = sem };
-        }
-    };
-
     pub fn init(available: usize, maximum: usize) !Semaphore {
         if (maximum == 0 or available > maximum) return error.InvalidPermitCount;
         return .{ .available = available, .maximum = maximum };
     }
     pub const Acquire = fluent.Sender(wait.Wait(AcquireSpec));
-    pub const AcquirePermit = fluent.Sender(AcquirePermitImpl(false));
-    pub const AcquireOwnedPermit = fluent.Sender(AcquirePermitImpl(true));
+    pub const AcquirePermit = fluent.Sender(AcquirePermitImpl);
+    pub const AcquireOwnedPermit = AcquirePermit;
     pub fn acquire(self: *Semaphore) Acquire {
         return fluent.asSender(wait.Wait(AcquireSpec){ .spec = .{ .semaphore = self } });
     }
-    /// Resource-owning acquire: yields a one-shot `PermitTicket` whose permit
-    /// is automatically released on operation cleanup unless transferred via
-    /// `ticket.move()`.
+    /// The permit belongs to the receiver until released or transferred.
     pub fn acquirePermit(self: *Semaphore) AcquirePermit {
         return .{ .inner = .{ .semaphore = self } };
     }
@@ -147,63 +123,43 @@ pub const Semaphore = struct {
         batch.run();
     }
 
-    fn AcquirePermitImpl(comptime owned: bool) type {
-        return struct {
-            semaphore: *Semaphore,
-            pub const Values = @Tuple(&.{if (owned) Permit else PermitTicket});
-            const Self = @This();
+    const AcquirePermitImpl = struct {
+        semaphore: *Semaphore,
+        pub const Values = @Tuple(&.{Permit});
+        const Self = @This();
 
-            pub fn Operation(comptime R: type) type {
-                const Core = @import("../execution/protocol.zig");
-                return struct {
-                    semaphore: *Semaphore,
-                    receiver: Core.TypedReceiver(Values, R),
-                    slot: if (owned) void else PermitTicket.TicketSlot = if (owned) {} else .{},
-                    output: Values = undefined,
-                    child: Core.OperationOf(Acquire, *Op) = undefined,
-                    const Op = @This();
+        pub fn Operation(comptime R: type) type {
+            return struct {
+                semaphore: *Semaphore,
+                receiver: receivers.Receiver(Values, R),
+                child: operation_contract.ChildOf(Acquire, *Op) = undefined,
+                const Op = @This();
 
-                    pub fn getEnv(self: *Op) Core.EnvOf(R) {
-                        return self.receiver.getEnv();
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
+                    return self.receiver.getEnv();
+                }
+                pub fn start(self: *Op) void {
+                    receivers.connectChild(&self.child, self.semaphore.acquire(), self);
+                    self.child.start();
+                }
+                pub fn setValue(self: *Op, result: anytype) void {
+                    _ = result catch |err| return self.receiver.setValue(err);
+                    if (self.getEnv().stop_token.stopRequested()) {
+                        self.semaphore.release() catch unreachable;
+                        return self.receiver.setStopped();
                     }
-                    pub fn start(self: *Op) void {
-                        Core.connectChild(&self.child, self.semaphore.acquire(), self);
-                        self.child.start();
-                    }
-                    pub const needs_cleanup = !owned;
-                    // An untaken ticket must return its permit before the next acquire.
-                    pub const reset = deinit;
-                    pub fn deinit(self: *Op) void {
-                        if (owned) return;
-                        if (self.slot.semaphore.swap(null, .acq_rel)) |sem| {
-                            sem.release() catch unreachable;
-                        }
-                    }
-                    pub fn setValue(self: *Op, result: anytype) void {
-                        _ = result catch |err| return self.receiver.setValue(err);
-                        if (self.getEnv().stop_token.stopRequested()) {
-                            self.semaphore.release() catch unreachable;
-                            return self.receiver.setStopped();
-                        }
-                        if (owned) {
-                            self.output = .{.{ .semaphore = self.semaphore }};
-                        } else {
-                            self.slot.semaphore.store(self.semaphore, .release);
-                            self.output = .{.{ .slot = &self.slot }};
-                        }
-                        self.receiver.setValue(&self.output);
-                    }
-                    pub fn setStopped(self: *Op) void {
-                        self.receiver.setStopped();
-                    }
-                };
-            }
+                    self.receiver.setValue(Values{.{ .semaphore = self.semaphore }});
+                }
+                pub fn setStopped(self: *Op) void {
+                    self.receiver.setStopped();
+                }
+            };
+        }
 
-            pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
-                out.* = .{ .semaphore = self.semaphore, .receiver = .init(receiver) };
-            }
-        };
-    }
+        pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
+            out.* = .{ .semaphore = self.semaphore, .receiver = .init(receiver) };
+        }
+    };
 
     const AcquireSpec = struct {
         semaphore: *Semaphore,
@@ -220,8 +176,8 @@ pub const Semaphore = struct {
             batch.add(node, .success);
             return true;
         }
-        pub fn result(_: @This(), _: wait.Outcome) error{}!*const Values {
-            return &.{};
+        pub fn result(_: @This(), _: wait.Outcome) error{}!Values {
+            return .{};
         }
     };
 };

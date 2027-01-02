@@ -1,23 +1,28 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const tokens = ex.protocol.stop_token;
+const connections = ex.execution.connect;
+const receivers = ex.execution.receiver;
+const fluent = ex.execution.sender;
 const t = std.testing;
 const support = @import("support.zig");
 const Empty = support.Empty;
 const inline_scheduler: ex.InlineScheduler = .{};
-const alloc_env: ex.Env = .{ .allocator = t.allocator };
+const alloc_env: environment.Env = .{ .allocator = t.allocator };
 
 const Capture = struct {
     completions: usize = 0,
     finished: bool = false,
     stopped: bool = false,
     err: ?anyerror = null,
-    token: ex.StopToken = .{},
+    token: tokens.StopToken = .{},
     done: support.Event = .{},
     scheduler: ex.StartScheduler = ex.StartScheduler.init(&inline_scheduler),
-    pub fn getEnv(self: *@This()) ex.Env {
+    pub fn getEnv(self: *@This()) environment.Env {
         return .{ .stop_token = self.token, .start_scheduler = self.scheduler };
     }
-    pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+    pub fn setValue(self: *@This(), result: anyerror!Empty) void {
         _ = result catch |err| {
             defer self.completeOwnership();
             self.err = err;
@@ -38,7 +43,7 @@ const Capture = struct {
     }
 };
 /// Completes only when the test calls finish(), which happens before or while
-/// the spawned operation is still live. The typed receiver lives inside the
+/// the spawned operation is still live. The receiver lives inside the
 /// operation, so the gate keeps a small erasing bridge to reach it later.
 const Gate = struct {
     context: ?*anyopaque = null,
@@ -51,17 +56,17 @@ const Gate = struct {
         pub fn Operation(comptime R: type) type {
             const Bridge = struct {
                 fn accept(ctx: *anyopaque) void {
-                    const receiver: *ex.TypedReceiver(Empty, R) = @ptrCast(@alignCast(ctx));
-                    receiver.setValue(&.{});
+                    const receiver: *receivers.Receiver(Empty, R) = @ptrCast(@alignCast(ctx));
+                    receiver.setValue(.{});
                 }
                 fn stopped(ctx: *anyopaque) bool {
-                    const receiver: *ex.TypedReceiver(Empty, R) = @ptrCast(@alignCast(ctx));
+                    const receiver: *receivers.Receiver(Empty, R) = @ptrCast(@alignCast(ctx));
                     return receiver.getEnv().stop_token.stopRequested();
                 }
             };
             return struct {
                 gate: *Gate,
-                receiver: ex.TypedReceiver(Empty, R),
+                receiver: receivers.Receiver(Empty, R),
                 pub fn start(self: *@This()) void {
                     self.gate.context = &self.receiver;
                     self.gate.complete = Bridge.accept;
@@ -90,8 +95,8 @@ const NeverError = struct {
         std.debug.panic("unexpected error: {s}", .{@errorName(err)});
     }
 };
-fn awaitStop() @TypeOf(ex.asSender(support.AwaitStop{}).uponError(NeverError, .{})) {
-    return ex.asSender(support.AwaitStop{}).uponError(NeverError, .{});
+fn awaitStop() @TypeOf(fluent.asSender(support.AwaitStop{}).uponError(NeverError, .{})) {
+    return fluent.asSender(support.AwaitStop{}).uponError(NeverError, .{});
 }
 
 test "counting scopes unused destruction empty join and repeated joins allocate nothing" {
@@ -118,8 +123,8 @@ test "association ownership transfer and independent association after join star
     first.deinit(); // Empty is harmless.
     var capture: Capture = .{};
     var join_sender = scope.join();
-    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, &join_sender, &capture);
+    var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+    connections.connectInto(&join, &join_sender, &capture);
     join.start();
     var second = moved.tryAssociate();
     try t.expect(second.isEngaged());
@@ -139,8 +144,8 @@ test "join permits further spawn until last association retires" {
         try ex.spawn(first.sender(), scope.getToken(), alloc_env);
         var capture: Capture = .{};
         var join_sender = scope.join();
-        var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
-        ex.connectInto(&join, &join_sender, &capture);
+        var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+        connections.connectInto(&join, &join_sender, &capture);
         join.start();
         try ex.spawn(second.sender(), scope.getToken(), alloc_env);
         first.finish();
@@ -162,8 +167,8 @@ test "close rejects new work without canceling existing work" {
     try t.expectError(error.ScopeClosed, ex.spawn(ex.just(.{}), scope.getToken(), alloc_env));
     var capture: Capture = .{};
     var join_sender = scope.join();
-    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, &join_sender, &capture);
+    var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+    connections.connectInto(&join, &join_sender, &capture);
     join.start();
     gate.finish();
     try t.expect(capture.finished and !capture.stopped);
@@ -196,14 +201,14 @@ test "stopped child does not cancel peers or close scope" {
 test "join cancellation never cancels scope children or skips waiting" {
     var scope: ex.CountingScope = .{};
     defer scope.deinit();
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     var gate: Gate = .{};
     try ex.spawn(gate.sender(), scope.getToken(), alloc_env);
     var capture: Capture = .{ .token = stop.token() };
     var join_sender = scope.join();
-    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, &join_sender, &capture);
+    var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+    connections.connectInto(&join, &join_sender, &capture);
     join.start();
     _ = stop.requestStop();
     try t.expect(!capture.finished);
@@ -224,11 +229,11 @@ test "multiple joiners schedule on their own environments" {
     var left: Capture = .{ .scheduler = ex.StartScheduler.init(&left_scheduler) };
     var right: Capture = .{ .scheduler = ex.StartScheduler.init(&right_scheduler) };
     var first_join = scope.join();
-    var one: ex.Connection(@TypeOf(first_join), @TypeOf(&left)) = undefined;
-    ex.connectInto(&one, &first_join, &left);
+    var one: connections.Connection(@TypeOf(first_join), @TypeOf(&left)) = undefined;
+    connections.connectInto(&one, &first_join, &left);
     var second_join = scope.join();
-    var two: ex.Connection(@TypeOf(second_join), @TypeOf(&right)) = undefined;
-    ex.connectInto(&two, &second_join, &right);
+    var two: connections.Connection(@TypeOf(second_join), @TypeOf(&right)) = undefined;
+    connections.connectInto(&two, &second_join, &right);
     one.start();
     two.start();
     association.deinit();
@@ -259,8 +264,8 @@ test "async join reports scheduler failure only after retirement" {
     const scheduler = loop.getScheduler();
     var capture: Capture = .{ .scheduler = ex.StartScheduler.init(&scheduler) };
     var join_sender = scope.join();
-    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, &join_sender, &capture);
+    var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+    connections.connectInto(&join, &join_sender, &capture);
     join.start();
     try t.expect(!capture.finished);
     association.deinit();
@@ -286,7 +291,7 @@ test "spawn forwards explicit Env and reclaims synchronous completions" {
     const Check = struct {
         count: *usize,
         pub fn call(self: @This(), allocator: std.mem.Allocator) void {
-            std.debug.assert(allocator.ptr == t.allocator.ptr);
+            std.safety.assert(allocator.ptr == t.allocator.ptr);
             self.count.* += 1;
         }
     };
@@ -302,7 +307,7 @@ test "handled child error stays local and join has no error aggregation" {
     const Handle = struct {
         handled: *bool,
         pub fn call(self: @This(), err: anyerror) void {
-            std.debug.assert(err == error.ChildFailed);
+            std.safety.assert(err == error.ChildFailed);
             self.handled.* = true;
         }
     };
@@ -320,12 +325,12 @@ test "handled child error stays local and join has no error aggregation" {
 test "token wrap combines receiver and scope cancellation without acquiring association" {
     var scope: ex.CountingScope = .{};
     defer scope.deinit(); // Only wrap: scope remains unused.
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     var capture: Capture = .{ .token = stop.token() };
     var sender = scope.getToken().wrap(support.AwaitStop{});
-    var op: ex.Connection(@TypeOf(sender), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&op, &sender, &capture);
+    var op: connections.Connection(@TypeOf(sender), @TypeOf(&capture)) = undefined;
+    connections.connectInto(&op, &sender, &capture);
     op.start();
     _ = stop.requestStop();
     try t.expect(capture.finished and capture.stopped);
@@ -335,10 +340,10 @@ test "scope may be destroyed by first joiner while remaining joiners are notifie
     const Destroy = struct {
         scope: *ex.SimpleCountingScope,
         done: bool = false,
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{ .start_scheduler = ex.StartScheduler.init(&inline_scheduler) };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+        pub fn setValue(self: *@This(), result: anyerror!Empty) void {
             _ = result catch {
                 defer self.completeOwnership();
                 @panic("error");
@@ -361,11 +366,11 @@ test "scope may be destroyed by first joiner while remaining joiners are notifie
     var last: Capture = .{};
     var first: Destroy = .{ .scope = scope };
     var first_join = scope.join();
-    var one: ex.Connection(@TypeOf(first_join), @TypeOf(&last)) = undefined;
-    ex.connectInto(&one, &first_join, &last);
+    var one: connections.Connection(@TypeOf(first_join), @TypeOf(&last)) = undefined;
+    connections.connectInto(&one, &first_join, &last);
     var second_join = scope.join();
-    var two: ex.Connection(@TypeOf(second_join), @TypeOf(&first)) = undefined;
-    ex.connectInto(&two, &second_join, &first);
+    var two: connections.Connection(@TypeOf(second_join), @TypeOf(&first)) = undefined;
+    connections.connectInto(&two, &second_join, &first);
     one.start();
     two.start();
     association.deinit();
@@ -376,10 +381,10 @@ test "counting scope survives synchronous cancellation dispatch until join retir
     const Destroy = struct {
         scope: *ex.CountingScope,
         done: bool = false,
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{ .start_scheduler = ex.StartScheduler.init(&inline_scheduler) };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+        pub fn setValue(self: *@This(), result: anyerror!Empty) void {
             _ = result catch {
                 defer self.completeOwnership();
                 @panic("error");
@@ -401,8 +406,8 @@ test "counting scope survives synchronous cancellation dispatch until join retir
     for (0..32) |_| try ex.spawn(awaitStop(), scope.getToken(), alloc_env);
     var capture: Destroy = .{ .scope = scope };
     var join_sender = scope.join();
-    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, &join_sender, &capture);
+    var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+    connections.connectInto(&join, &join_sender, &capture);
     join.start();
     scope.requestStop();
     try t.expect(capture.done);
@@ -428,8 +433,8 @@ test "concurrent spawn and completions while join is active" {
     var count: std.atomic.Value(usize) = .init(0);
     var capture: Capture = .{};
     var join_sender = scope.join();
-    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, &join_sender, &capture);
+    var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+    connections.connectInto(&join, &join_sender, &capture);
     join.start();
     var producers: [4]std.Thread = undefined;
     for (&producers) |*thread| thread.* = try std.Thread.spawn(.{}, Producer.run, .{ scope.getToken(), pool.getScheduler(), &count });
@@ -467,10 +472,10 @@ test "spawn infers no-error property through factories and recovery" {
 test "invalid join environment still waits for child retirement before reporting" {
     const Receiver = struct {
         err: ?anyerror = null,
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{};
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+        pub fn setValue(self: *@This(), result: anyerror!Empty) void {
             _ = result catch |err| {
                 self.err = err;
                 return;
@@ -487,8 +492,8 @@ test "invalid join environment still waits for child retirement before reporting
     try ex.spawn(gate.sender(), scope.getToken(), alloc_env);
     var receiver: Receiver = .{};
     var join_sender = scope.join();
-    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&join, &join_sender, &receiver);
+    var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&receiver)) = undefined;
+    connections.connectInto(&join, &join_sender, &receiver);
     join.start();
     try t.expectEqual(null, receiver.err);
     gate.finish();
@@ -510,8 +515,8 @@ test "syncWait asynchronous join resumes on waiting thread by default" {
         pub fn Operation(comptime R: type) type {
             return struct {
                 sender: Self,
-                receiver: ex.TypedReceiver(Empty, R),
-                join_op: ex.SimpleCountingScope.Join.Operation(ex.TypedReceiver(Empty, R)) = undefined,
+                receiver: receivers.Receiver(Empty, R),
+                join_op: ex.SimpleCountingScope.Join.Operation(receivers.Receiver(Empty, R)) = undefined,
                 pub fn start(self: *@This()) void {
                     var join = self.sender.scope.join();
                     join.connectInto(&self.join_op, self.receiver);
@@ -536,16 +541,16 @@ test "syncWait asynchronous join resumes on waiting thread by default" {
     var scope: ex.SimpleCountingScope = .{};
     defer scope.deinit();
     try ex.spawn(ex.schedule(pool.getScheduler()).then(Work, .{&entered}).uponError(NeverError, .{}), scope.getToken(), alloc_env);
-    _ = try ex.asSender(BeginJoin{ .entered = &entered, .scope = &scope }).then(CheckThread, .{std.Thread.getCurrentId()}).syncWait(.{});
+    _ = try fluent.asSender(BeginJoin{ .entered = &entered, .scope = &scope }).then(CheckThread, .{std.Thread.getCurrentId()}).syncWait(.{});
 }
 
 test "spawn deallocates operation before releasing the scope association" {
     const Check = struct {
         allocator: *t.FailingAllocator,
         pub fn call(self: @This()) void {
-            std.debug.assert(self.allocator.allocations == 1);
-            std.debug.assert(self.allocator.deallocations == 1);
-            std.debug.assert(self.allocator.allocated_bytes == self.allocator.freed_bytes);
+            std.safety.assert(self.allocator.allocations == 1);
+            std.safety.assert(self.allocator.deallocations == 1);
+            std.safety.assert(self.allocator.allocated_bytes == self.allocator.freed_bytes);
         }
     };
     var allocator = t.FailingAllocator.init(t.allocator, .{});
@@ -555,8 +560,8 @@ test "spawn deallocates operation before releasing the scope association" {
     try ex.spawn(gate.sender(), scope.getToken(), .{ .allocator = allocator.allocator() });
     var capture: Capture = .{};
     var join_sender = scope.join().then(Check, .{&allocator});
-    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, &join_sender, &capture);
+    var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+    connections.connectInto(&join, &join_sender, &capture);
     join.start();
     try t.expectEqual(0, allocator.deallocations);
     gate.finish();
@@ -566,14 +571,11 @@ test "spawn deallocates operation before releasing the scope association" {
 test "associate and syncWait keep scope join pending until deferred child cleanup finishes" {
     const DeferredCleanup = struct {
         const DeferredGate = struct {
-            resume_fn: ?*const fn (*@This()) void = null,
-            context: ?*anyopaque = null,
-            cleaned: bool = false,
+            pending: ?*ex.ScheduleTask = null,
             fn finish(self: *@This()) void {
-                const f = self.resume_fn.?;
-                self.resume_fn = null;
-                self.cleaned = true;
-                f(self);
+                const after = self.pending.?;
+                self.pending = null;
+                after.run(after);
             }
         };
         gate: *DeferredGate,
@@ -581,24 +583,15 @@ test "associate and syncWait keep scope join pending until deferred child cleanu
         pub fn Operation(comptime R: type) type {
             return struct {
                 gate: *DeferredGate,
-                receiver: ex.TypedReceiver(Empty, R),
+                receiver: receivers.Receiver(Empty, R),
                 pub fn start(self: *@This()) void {
-                    self.receiver.setValue(&.{});
+                    self.receiver.setValue(.{});
                 }
-                pub fn cleanup(self: *@This(), continuation: anytype) void {
-                    const Box = struct {
-                        after: @TypeOf(continuation),
-                        fn run(gate: *DeferredGate) void {
-                            const box: *@This() = @ptrCast(@alignCast(gate.context.?));
-                            const after = box.after;
-                            t.allocator.destroy(box);
-                            after.run();
-                        }
-                    };
-                    const box = t.allocator.create(Box) catch unreachable;
-                    box.* = .{ .after = continuation };
-                    self.gate.context = box;
-                    self.gate.resume_fn = Box.run;
+                pub fn deinit(self: *@This()) support.HookSender(@This()) {
+                    return .{ .owner = self };
+                }
+                pub fn submitHook(self: *@This(), task: *ex.ScheduleTask) void {
+                    self.gate.pending = task;
                 }
             };
         }
@@ -607,38 +600,48 @@ test "associate and syncWait keep scope join pending until deferred child cleanu
         }
     };
 
-    // 1. Associated.cleanup with deferred child cleanup must hold association until continuation runs.
+    // 1. Associated.deinit with deferred child cleanup must hold association until the cleanup receiver fires.
     {
         var scope: ex.SimpleCountingScope = .{};
         defer scope.deinit();
         var gate: DeferredCleanup.DeferredGate = .{};
         const DirectReceiver = struct {
-            pub fn getEnv(_: @This()) ex.Env {
+            pub fn getEnv(_: @This()) environment.Env {
                 return .{};
             }
-            pub fn setValue(_: @This(), _: anyerror!*const Empty) void {}
+            pub fn setValue(_: @This(), _: anyerror!Empty) void {}
             pub fn setStopped(_: @This()) void {}
         };
-        var s2 = ex.asSender(DeferredCleanup{ .gate = &gate }).associate(scope.getToken());
+        var s2 = fluent.asSender(DeferredCleanup{ .gate = &gate }).associate(scope.getToken());
         var join_capture: Capture = .{};
         var join_op_sender = scope.join();
-        var join_op: ex.Connection(@TypeOf(join_op_sender), @TypeOf(&join_capture)) = undefined;
-        ex.connectInto(&join_op, &join_op_sender, &join_capture);
+        var join_op: connections.Connection(@TypeOf(join_op_sender), @TypeOf(&join_capture)) = undefined;
+        connections.connectInto(&join_op, &join_op_sender, &join_capture);
         join_op.start();
 
-        var raw_op: ex.meta.OperationOf(@TypeOf(s2), DirectReceiver) = undefined;
+        var raw_op: ex.protocol.operation.OperationOf(@TypeOf(s2), DirectReceiver) = undefined;
         s2.connectInto(&raw_op, DirectReceiver{});
         raw_op.start();
         try t.expect(!join_capture.finished);
 
         const After = struct {
             ran: *bool,
-            pub fn run(self: @This()) void {
+            pub fn getEnv(_: @This()) environment.Env {
+                return .{};
+            }
+            pub fn setStopped(_: @This()) void {
+                unreachable;
+            }
+            pub fn setValue(self: @This(), result: error{}!Empty) void {
+                _ = result catch unreachable;
                 self.ran.* = true;
             }
         };
         var cleanup_ran = false;
-        ex.cleanupOperation(&raw_op, After{ .ran = &cleanup_ran });
+        var cleanup = ex.execution.cleanup.cleanupOperation(&raw_op);
+        var release: connections.Connection(@TypeOf(cleanup), After) = undefined;
+        connections.connectInto(&release, &cleanup, After{ .ran = &cleanup_ran });
+        release.start();
         // Deferred cleanup has NOT finished yet: join must remain pending!
         try t.expect(!cleanup_ran);
         try t.expect(!join_capture.finished);
@@ -655,27 +658,17 @@ test "associate and syncWait keep scope join pending until deferred child cleanu
             pub fn Operation(comptime R: type) type {
                 return struct {
                     cleaned: *std.atomic.Value(bool),
-                    receiver: ex.TypedReceiver(Empty, R),
+                    receiver: receivers.Receiver(Empty, R),
                     pub fn start(self: *@This()) void {
-                        self.receiver.setValue(&.{});
+                        self.receiver.setValue(.{});
                     }
-                    pub fn cleanup(self: *@This(), continuation: anytype) void {
-                        const Job = struct {
-                            task: ex.ScheduleTask = .{ .run = finish },
-                            cleaned: *std.atomic.Value(bool),
-                            after: @TypeOf(continuation),
-                            fn finish(task: *ex.ScheduleTask) void {
-                                const job: *@This() = @fieldParentPtr("task", task);
-                                job.cleaned.store(true, .release);
-                                const after = job.after;
-                                t.allocator.destroy(job);
-                                after.run();
-                            }
-                        };
-                        const job = t.allocator.create(Job) catch unreachable;
-                        job.* = .{ .cleaned = self.cleaned, .after = continuation };
+                    const Cleanup = environment.StartSchedulerOf(ex.protocol.receiver.EnvOf(R)).Schedule.Then(finish, .{*std.atomic.Value(bool)}).UponError(NeverError, .{});
+                    pub fn deinit(self: *@This()) Cleanup {
                         const scheduler = self.receiver.getEnv().getStartScheduler() catch unreachable;
-                        scheduler.submit(&job.task) catch unreachable;
+                        return scheduler.schedule().then(finish, .{self.cleaned}).uponError(NeverError, .{});
+                    }
+                    fn finish(cleaned: *std.atomic.Value(bool)) void {
+                        cleaned.store(true, .release);
                     }
                 };
             }
@@ -692,10 +685,10 @@ test "associate and syncWait keep scope join pending until deferred child cleanu
         };
         const JoinDone = struct {
             done: support.Event = .{},
-            pub fn getEnv(_: *@This()) ex.Env {
+            pub fn getEnv(_: *@This()) environment.Env {
                 return .{ .start_scheduler = ex.StartScheduler.init(&inline_scheduler) };
             }
-            pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+            pub fn setValue(self: *@This(), result: anyerror!Empty) void {
                 _ = result catch |err| {
                     std.debug.panic("unexpected join error {s}", .{@errorName(err)});
                     return;
@@ -712,11 +705,11 @@ test "associate and syncWait keep scope join pending until deferred child cleanu
         defer scope.deinit();
         var cleaned = std.atomic.Value(bool).init(false);
         var saw_cleaned = false;
-        const associated = ex.asSender(CleanupTracker{ .cleaned = &cleaned }).startsOn(pool.getScheduler()).associate(scope.getToken());
+        const associated = fluent.asSender(CleanupTracker{ .cleaned = &cleaned }).startsOn(pool.getScheduler()).associate(scope.getToken());
         var join_done: JoinDone = .{};
         var join_sender = scope.join().then(CheckCleaned, .{ &cleaned, &saw_cleaned });
-        var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&join_done)) = undefined;
-        ex.connectInto(&join, &join_sender, &join_done);
+        var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&join_done)) = undefined;
+        connections.connectInto(&join, &join_sender, &join_done);
         join.start();
         _ = try associated.syncWait(.{});
         join_done.done.wait();
@@ -730,15 +723,15 @@ test "associate and syncWait keep scope join pending until deferred child cleanu
         var inner_scope: ex.SimpleCountingScope = .{};
         defer inner_scope.deinit();
         var gate: DeferredCleanup.DeferredGate = .{};
-        var associated = ex.asSender(DeferredCleanup{ .gate = &gate }).associate(inner_scope.getToken());
+        var associated = fluent.asSender(DeferredCleanup{ .gate = &gate }).associate(inner_scope.getToken());
         errdefer associated.deinit();
         var inner_join_capture: Capture = .{};
         var inner_join_sender = inner_scope.join();
-        var inner_join: ex.Connection(@TypeOf(inner_join_sender), @TypeOf(&inner_join_capture)) = undefined;
-        ex.connectInto(&inner_join, &inner_join_sender, &inner_join_capture);
+        var inner_join: connections.Connection(@TypeOf(inner_join_sender), @TypeOf(&inner_join_capture)) = undefined;
+        connections.connectInto(&inner_join, &inner_join_sender, &inner_join_capture);
         inner_join.start();
         try ex.spawn(associated, outer_scope.getToken(), alloc_env);
-        // Child completed and spawn entered DeferredCleanup.cleanup, which has not resumed yet.
+        // The child completed, but its cleanup sender is waiting on the gate.
         try t.expect(!inner_join_capture.finished);
         gate.finish();
         try t.expect(inner_join_capture.finished);

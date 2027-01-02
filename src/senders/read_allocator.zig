@@ -1,22 +1,23 @@
-const behaviour = @import("../detail/completion_behaviour.zig");
 const std = @import("std");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const c = @import("../execution/protocol.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const receivers = @import("../execution/receiver.zig");
 
 /// Query lazily, after connection to the final receiver's execution environment.
 pub const ReadAllocator = struct {
-    pub const completion_behaviour: behaviour.CompletionBehaviour = .inline_completion;
+    pub const __zigexec_sync_cleanup = true;
+    pub const CompletionBehavior = struct {
+        pub const timing: behavior.Timing = .synchronous;
+        pub const affinity: behavior.Affinity = .same_thread;
+        pub const __zigexec_tail = true;
+        pub const stopped = .never;
+    };
     pub const Values = @Tuple(&.{std.mem.Allocator});
     pub fn Operation(comptime R: type) type {
         return struct {
-            receiver: c.TypedReceiver(Values, R),
-            output: Values = undefined,
-            started: StartGuard = .{},
+            receiver: receivers.Receiver(Values, R),
             pub fn start(self: *@This()) void {
-                self.started.begin();
                 const allocator = self.receiver.getEnv().getAllocator() catch |err| return self.receiver.setValue(err);
-                self.output = .{allocator};
-                self.receiver.setValue(&self.output);
+                self.receiver.setValue(Values{allocator});
             }
         };
     }

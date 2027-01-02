@@ -7,7 +7,7 @@
 
 ## 实现范围
 
-- 内建图中的 receiver 保留具体类型。`TypedReceiver(Values, R)` 只保存 R；
+- 内建图中的 receiver 保留具体类型。`ex.execution.receiver.Receiver(Values, R)` 只保存 R；
   指针 receiver 的句柄为 8 字节，不再为每层存储 context、完成函数表和 Env。
 - `connectInto` 在最终存储地址初始化节点和已知子 operation。`then`、恢复、
   bulk、调度、取消包装、join、root 不再为延迟连接保留整棵上游 sender。
@@ -53,13 +53,13 @@ guaranteed copy elision，而由显式原地构造建立地址稳定性。
 链式组合、syncWait 和 spawn 的调用方式不变。手工连接改为：
 
 ```zig
-var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
-ex.connectInto(&operation, &sender, &receiver);
+var operation: ex.execution.connect.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
+ex.execution.connect.connectInto(&operation, &sender, &receiver);
 operation.start();
 ```
 
 `sender` 必须为可变变量，连接时转移所有权。
-`meta.OperationOf(S, R)` 查询具体 raw operation；内建 sender 提供
+`ex.protocol.operation.OperationOf(S, R)` 查询具体 operation。内建 sender 提供
 `Operation(R)` 与 `sender.connectInto(&child, receiver)`。
 连接后禁止移动或复制，即使尚未 start；连接不执行业务回调、不分配运行资源。
 `setValue/error/stopped` 仍只发布结果，`setFinished` 才允许回收根存储。

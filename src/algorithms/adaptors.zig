@@ -1,5 +1,6 @@
 const types = @import("../types.zig");
-const meta = @import("../meta.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const sender_contract = @import("../protocol/sender.zig");
 const asSender = @import("../execution/sender.zig").asSender;
 const syncWait = @import("../consumers/sync_wait.zig").syncWait;
 const WriteEnv = types.WriteEnv;
@@ -27,7 +28,7 @@ pub fn onWith(input: anytype, scheduler: anytype, expression: anytype) types.OnW
     return expression.call(scheduleFrom(scheduler, input)).continuesOn(back);
 }
 pub fn affine(input: anytype) Affine(@TypeOf(input)) {
-    if (comptime meta.getCompletionBehaviour(@TypeOf(input), void).preservesContext()) return asSender(input);
+    if (comptime behavior.preservesContext(@TypeOf(input), void)) return asSender(input);
     return .{ .inner = .{ .sender = input } };
 }
 pub fn scheduleFrom(scheduler: anytype, input: anytype) ScheduleFrom(@TypeOf(scheduler), @TypeOf(input)) {
@@ -49,7 +50,7 @@ pub fn whenAllWithVariant(inputs: anytype) WhenAllWithVariant(@typeInfo(@TypeOf(
     inline for (inputs, 0..) |input, i| children[i] = intoVariant(input);
     return asSender(@import("when_all.zig").whenAll(children));
 }
-pub fn syncWaitWithVariant(input: anytype, env: anytype) anyerror!?meta.ValueOf(IntoVariant(@TypeOf(input))) {
+pub fn syncWaitWithVariant(input: anytype, env: anytype) anyerror!?sender_contract.ValueOf(IntoVariant(@TypeOf(input))) {
     const result = try syncWait(intoVariant(input), env) orelse return null;
     return result[0];
 }

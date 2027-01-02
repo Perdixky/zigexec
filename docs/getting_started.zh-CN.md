@@ -2,14 +2,14 @@
 
 [English](getting_started.md) · **简体中文** · [文档目录](README.zh-CN.md)
 
-以下步骤使用 Linux、Zig 0.18.0-dev.2015+515fccac4 和 zigexec v0.3.0。从 v0.2.0 升级时，先查阅[升级指南](migration.zh-CN.md)。
+以下步骤使用 Linux、Zig 0.18.0-dev.2015+515fccac4 和 zigexec v0.4.0。从旧版本升级时，先查阅[升级指南](migration.zh-CN.md)。
 
 ## 构建仓库
 
 第一次运行可以关闭 TLS。这个示例只用线程池，无需创建 io_uring。
 
 ```sh
-git clone --depth 1 --branch v0.3.0 https://github.com/Perdixky/zigexec.git
+git clone --depth 1 --branch v0.4.0 https://github.com/Perdixky/zigexec.git
 cd zigexec
 zig build run -Dtls=false
 ```
@@ -42,6 +42,19 @@ exe.root_module.addImport("zigexec", dep.module("zigexec"));
 ```
 
 要启用 TLS，去掉 `.tls = false` 并安装 OpenSSL 开发头文件。构建脚本使用 `ziglang/translate-c` 生成绑定。
+
+## 只使用执行核心
+
+在上面的依赖配置中设置 `.core = true`，应用仍用 `@import("zigexec")`。非 Linux 目标默认选择核心。核心不导入 Linux I/O，也不要求链接 libc 或 OpenSSL。
+
+在 zigexec 仓库运行下面两条命令。第一条在主机上运行核心测试，第二条将[模拟设备 sender](../tests/device_sender.zig) 编译为 Cortex-M4 目标文件。
+
+```sh
+zig build test -Dcore=true
+zig build -Dtarget=thumb-freestanding-eabi -Dcpu=cortex_m4 -Doptimize=ReleaseSmall
+```
+
+示例的 `start` 登记一次读取并返回。调用方随后用 `device.finish` 模拟设备完成，结果经 receiver 传给 `then`。接入 DMA 或 FPGA 时，设备实现负责启动传输、处理完成通知和管理缓冲区寿命。裸机上可以直接连接并启动 operation。线程池和阻塞等待等功能仍需要目标平台支持。
 
 ## 运行第一个 sender
 

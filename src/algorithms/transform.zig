@@ -1,10 +1,13 @@
-const behaviour = @import("../detail/completion_behaviour.zig");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const c = @import("../execution/protocol.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const receivers = @import("../execution/receiver.zig");
+const callback_contract = @import("../protocol/callback.zig");
+const invocation = @import("../callbacks/invoke.zig");
+const scheduling = @import("../detail/scheduled.zig");
 
-pub const Channel = enum { value, err, stopped };
-
-pub fn Transform(comptime S: type, comptime F: type, comptime channel: Channel) type {
+pub fn Transform(comptime S: type, comptime F: type, comptime channel: behavior.Channel) type {
     const Args = switch (channel) {
         .value => S.Values,
         .err => @Tuple(&.{anyerror}),
@@ -15,49 +18,61 @@ pub fn Transform(comptime S: type, comptime F: type, comptime channel: Channel) 
         .err => "uponError",
         .stopped => "uponStopped",
     };
-    const V = c.ReturnedValues(c.CheckedResult(F, Args, stage));
+    const Result = callback_contract.CheckedResult(F, Args, stage);
+    const fallible = @typeInfo(Result) == .error_union and @import("../meta.zig").canError(Result);
+    const V = callback_contract.ReturnedValues(Result);
     if (channel != .value and V != S.Values)
         @compileError("recovery callback must return the sender's success type (or void for an empty tuple)");
     return struct {
         sender: S,
         callback: F,
         pub const Values = V;
-        pub const forwards_value_scheduler = channel == .value;
-        pub const getCompletionBehaviour = behaviour.forward(S);
+        pub const getCompletionScheduler = if (channel == .value) scheduling.ForwardScheduler(@This()).get else null;
+        pub const __zigexec_sync_cleanup = !lifetime.cleanupMaySuspend(S, void);
+        pub const CompletionBehavior = if (channel == .value and !fallible)
+            behavior.CompletionBehaviorOf(S)
+        else
+            behavior.Routes(Route, behavior.bind(behavior.topology, S));
+
+        fn Route(comptime E: type, comptime out: behavior.Channel) type {
+            const pass = if (out == channel) behavior.Never else behavior.ChannelOf(S, E, out);
+            if (out == .value or (out == .err and fallible))
+                return behavior.Either(pass, behavior.ChannelOf(S, E, channel));
+            return pass;
+        }
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {
-                pub const deinit_children = .{"child"};
                 callback: F,
-                receiver: c.TypedReceiver(V, R),
-                output: V = undefined,
-                child: c.OperationOf(S, *Op) = undefined,
-                started: StartGuard = .{},
+                receiver: receivers.Receiver(V, R),
+                child: ChildOp = undefined,
                 const Op = @This();
-                pub const __zigexec_repeated = c.isRepeated(R);
+                const ChildOp = operation_contract.ChildOf(S, *Op);
+                pub const __zigexec_repeated = receivers.isRepeated(R);
+                pub const deinit = lifetime.ForwardChild(Op).deinit;
+                pub const reset = lifetime.ForwardChild(Op).reset;
+
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     self.child.start();
                 }
-                pub fn getEnv(self: *Op) c.EnvOf(R) {
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 fn apply(self: *Op, args: anytype) void {
-                    const result = c.invokeStored(&self.callback, args);
-                    if (comptime @typeInfo(@TypeOf(result)) == .error_union) {
-                        const value = result catch |err| return self.receiver.setValue(err);
-                        self.output = c.resultValues(value);
-                    } else {
-                        self.output = c.resultValues(result);
-                    }
-                    self.receiver.setValue(&self.output);
+                    const result = invocation.invokeStored(&self.callback, args);
+                    const value = if (comptime @typeInfo(@TypeOf(result)) == .error_union)
+                        result catch |err| return self.receiver.setValue(err)
+                    else
+                        result;
+                    self.receiver.setValue(invocation.resultValues(value));
                 }
                 pub fn setValue(self: *Op, result: anytype) void {
+                    if (channel == .stopped) return self.receiver.setValue(result);
                     const values = result catch |err| {
                         if (channel == .err) self.apply(.{err}) else self.receiver.setValue(err);
                         return;
                     };
-                    if (channel == .value) self.apply(c.moveValue(values)) else self.receiver.setValue(values);
+                    if (channel == .value) self.apply(values) else self.receiver.setValue(values);
                 }
                 pub fn setStopped(self: *Op) void {
                     if (channel == .stopped) self.apply(.{}) else self.receiver.setStopped();
@@ -66,7 +81,7 @@ pub fn Transform(comptime S: type, comptime F: type, comptime channel: Channel) 
         }
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .callback = self.callback, .receiver = .init(receiver) };
-            c.connectChild(&out.child, self.sender, out);
+            receivers.connectChild(&out.child, self.sender, out);
         }
     };
 }

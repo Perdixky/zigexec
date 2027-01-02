@@ -37,7 +37,7 @@ switch (result[0]) {
 
 ## 限制队列与资源数量
 
-`sync.Channel(T)` 和 `sync.channel(T, options)` 是 zigexec 提供的有界 FIFO。后者返回管理队列生命周期的 sender。两者共用[一份实现](../src/sync/channel.zig)。C++26 的 [`<execution>`](https://eel.is/c++draft/execution.syn) 没有 `async_channel`。这里采用了独立提案 P0260R23 的[非等待操作](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-concurrent-concept)和[异步操作](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-async-concept)，保留了 Zig 的错误联合和显式所有权。需要阻塞等待时可以用 `syncWait`，没有另加阻塞接口和 `emplace` 系列。
+`sync.Channel(T)` 和 `sync.channel(T, options)` 是 zigexec 提供的有界 FIFO。后者通过 sender 移交队列。队列只能在发布端点前移动。在 `letValue` 中把队列移入稳定存储，再创建端点。两者共用[一份实现](../src/sync/channel.zig)。C++26 的 [`<execution>`](https://eel.is/c++draft/execution.syn) 没有 `async_channel`。这里采用了独立提案 P0260R23 的[非等待操作](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-concurrent-concept)和[异步操作](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-async-concept)，保留了 Zig 的错误联合和显式所有权。需要阻塞等待时可以用 `syncWait`，没有另加阻塞接口和 `emplace` 系列。
 
 ```zig
 var q = try ex.sync.Channel(u32).init(allocator, 32);
@@ -59,15 +59,15 @@ const second = (try q.asyncPop().syncWait(.{})).?[0]; // 42
 
 把 `q.producer()` 传给写入任务，把 `q.consumer()` 传给读取任务。生产端提供 `tryPush`、`asyncPush`、`send`、`sendOwned`，消费端提供 `tryPop`、`asyncPop`、`receive`。两端都可以查询 `capacity()`、`isClosed()` 或显式调用 `close()` 关闭整个队列。关闭后仍可读完缓冲区。
 
-`Channel` 和 `ChannelView` 都支持这两个端点。每个端点只借用一个指针，复制端点不会延长队列寿命。手动管理队列时，等所有任务清理完再调用 `deinit()`。使用 `sync.channel` 时，在持有视图的子链里完成所有读写。参见[回显示例](../examples/async_echo.zig)。
+每个端点只保存一个指针，复制端点不会延长队列寿命。等所有读写任务清理完再调用 `deinit()`。参见[回显示例](../examples/async_echo.zig)。
 
 `try` 操作不会等待锁或执行其他等待者的回调。`ChannelBusy` 表示内部锁被占用。`ChannelBusyAsync` 表示需要唤醒异步等待者。遇到后者应转用异步操作，持续重试可能永远无法推进。`isClosed()` 只反映查询时的状态。`close()` 可重复调用，它拒绝新写入并唤醒等待者。`capacity()` 只限制队列中的元素数量。并发任务、已取出的消息和正在等候入队的消息都要单独控制。
 
 `asyncPush` 和 `asyncPop` 交给接收方的启动调度器交付结果。`syncWait` 自动提供调度器，手动连接时须设置 `start_scheduler`。等待期间取消会收到 stopped，已确定的交接不会被迟到的取消撤销。调度器若拒绝交付则报告调度错误，已经出队的唯一句柄由框架释放。`send`、`sendOwned`、`receive` 保留原来的内联完成语义。`receive` 在关闭并排空时成功交付 `null`。当 `T` 本身可选时，`asyncPop` 可以明确区分值 `null` 和队列关闭。
 
-普通值直接传 `item`。对 `channel_owned` 类型，使用 `tryPush(&item)` 或 `asyncPush(&item)` 并让句柄保持有效到操作完成。只有接纳时才调用 `take()`，失败的 `tryPush` 不改变句柄。自定义 `take()` 应只移交句柄，避免阻塞或重入队列。队列在初始化时分配一次环形缓冲区，等待节点嵌在操作状态中。等所有使用者退出后再 `deinit()`，它会释放剩余的唯一句柄。[队列测试](../tests/channel.zig)覆盖了取消、线程竞争、关闭和所有权。
+普通值直接传 `item`。对 `channel_owned` 类型，使用 `tryPush(&item)` 或 `asyncPush(&item)` 并让句柄保持有效到操作完成。只有接纳时才移动句柄，失败的 `tryPush` 不改变句柄。自定义 `move()` 应只移交句柄，避免阻塞或重入队列。队列在初始化时分配一次环形缓冲区，等待节点嵌在操作状态中。等所有使用者退出后再 `deinit()`，它会释放剩余的唯一句柄。[队列测试](../tests/channel.zig)覆盖了取消、线程竞争、关闭和所有权。
 
-用 `sync.Semaphore.init(available, maximum)` 管理许可。做作用域限流或并发上限时优先用 `acquirePermit()`：它按 FIFO 排队并产出一次性 `PermitTicket`（`borrowed_result = true`），若未调用 `ticket.take()` 转移所有权，许可会在 operation 清理时（无论成功、报错还是取消）自动归还；需要移交给子任务时调用 `ticket.take()` 取出 `Permit`，再用 `permit.hold()` 绑定到子任务清理阶段自动归还。单纯的事件门通知（如 `init(0, 1)`）可使用 `acquire()` 与 `release()`。取消会摘除等待节点。
+用 `sync.Semaphore.init(available, maximum)` 管理许可。`acquirePermit()` 直接移交 `Permit`，用完调用 `deinit()` 或用 `permit.hold()` 绑定到任务。事件门可用 `acquire()` 和 `release()`。
 
 ## 限制阻塞任务
 

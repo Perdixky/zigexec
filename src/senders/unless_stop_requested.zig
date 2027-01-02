@@ -1,35 +1,40 @@
 //! Connect the child normally, then check cancellation just before start.
 //! In-flight cancellation remains the child's responsibility.
-const behaviour = @import("../detail/completion_behaviour.zig");
-const c = @import("../execution/protocol.zig");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const tokens = @import("../protocol/stop_token.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const receivers = @import("../execution/receiver.zig");
+const scheduling = @import("../detail/scheduled.zig");
 
 pub fn Guard(comptime S: type) type {
     return struct {
         sender: S,
         pub const Values = S.Values;
-        pub const forwards_value_scheduler = true;
-        pub fn getCompletionBehaviour(comptime E: type) behaviour.CompletionBehaviour {
-            const child = behaviour.getCompletionBehaviour(S, E);
-            if (E != void and @FieldType(E, "stop_token") == c.NeverStopToken) return child;
-            return child.common(.inline_completion);
+        pub const getCompletionScheduler = scheduling.ForwardScheduler(@This()).get;
+        pub const __zigexec_sync_cleanup = !lifetime.cleanupMaySuspend(S, void);
+        pub const CompletionBehavior = behavior.Routes(Route, behavior.bind(behavior.topology, S));
+        fn Route(comptime E: type, comptime out: behavior.Channel) type {
+            const path = behavior.ChannelOf(S, E, out);
+            if (out == .stopped and (E == void or @FieldType(E, "stop_token") != tokens.NeverStopToken)) return behavior.Either(path, behavior.Direct);
+            return path;
         }
 
         fn stoppable(comptime R: type) bool {
-            return @FieldType(c.EnvOf(R), "stop_token") != c.NeverStopToken;
+            return @FieldType(receiver_contract.EnvOf(R), "stop_token") != tokens.NeverStopToken;
         }
 
         pub fn Operation(comptime R: type) type {
-            const Child = c.OperationOf(S, R);
-            if (!stoppable(R)) return Child;
+            if (!stoppable(R)) return operation_contract.OperationOf(S, R);
+            const Child = operation_contract.ChildOf(S, R);
             return struct {
-                pub const deinit_children = .{"child"};
-                receiver: c.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 child: Child = undefined,
-                started: StartGuard = .{},
+                pub const deinit = lifetime.ForwardChild(@This()).deinit;
+                pub const reset = lifetime.ForwardChild(@This()).reset;
 
                 pub fn start(self: *@This()) void {
-                    self.started.begin();
                     if (self.receiver.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     self.child.start();
                 }
@@ -37,9 +42,9 @@ pub fn Guard(comptime S: type) type {
         }
 
         pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
-            if (comptime !stoppable(@TypeOf(receiver))) return c.connectChild(out, self.sender, receiver);
+            if (comptime !stoppable(@TypeOf(receiver))) return receivers.connectChild(out, self.sender, receiver);
             out.* = .{ .receiver = .init(receiver) };
-            c.connectChild(&out.child, self.sender, receiver);
+            receivers.connectChild(&out.child, self.sender, receiver);
         }
     };
 }

@@ -1,47 +1,58 @@
 const std = @import("std");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
 const lifetime = @import("cleanup.zig");
 const receiver = @import("receiver.zig");
 
 /// Eagerly connect at the final address.
-/// Callers managing a connection manually should run `cleanupOperation` before
-/// freeing or reusing storage if any sender in the graph owns async resources.
+/// Manual callers must finish cleanupOperation (including any returned
+/// sender) before freeing or reusing the connection's storage.
 pub fn Connection(comptime S: type, comptime R: type) type {
     return struct {
+        pinned: std.safety.Pinned = .unbound,
         state: State,
-        child: receiver.OperationOf(S, *State) = undefined,
-        started: StartGuard = .{},
+        child: Child = undefined,
         const Self = @This();
-        pub const deinit_kind = lifetime.deinitKind(receiver.OperationOf(S, *State));
-        pub const needs_cleanup = deinit_kind != .none;
+        const Child = operation_contract.OperationOf(S, *State);
 
-        /// After completion, or if never started. Asynchronous chains require
-        /// cleanupOperation so the caller knows when storage can be reclaimed.
-        pub fn deinit(self: *Self) void {
-            if (deinit_kind == .async_cleanup)
-                @compileError("zigexec.Connection.deinit: asynchronous cleanup requires cleanupOperation(&op, after)");
-            self.cleanup(lifetime.CleanupContinuation.noop);
+        /// A sender result must be driven to completion before reclaiming storage.
+        pub const deinit = if (operation_contract.hasDeinit(Child)) release else null;
+        fn release(self: *Self) lifetime.DeinitResult(Child) {
+            self.__zigexec_retire();
+            return lifetime.cleanupOperation(&self.child);
         }
-        pub fn cleanup(self: *Self, continuation: anytype) void {
-            lifetime.cleanupOperation(&self.child, continuation);
+        // The generic cleanup path also checks connections without a hook.
+        pub fn __zigexec_retire(self: *Self) void {
+            self.pinned.assertUnchanged();
+            self.state.status.assertOneOf(&.{ .ready, .completed });
+            self.state.status.transition(.retired);
         }
         const State = struct {
-            receiver: receiver.TypedReceiver(S.Values, R),
-            completed: bool = false,
-            pub fn getEnv(self: *@This()) receiver.EnvOf(R) {
+            // A connection starts once. Internal repeat rounds use their own
+            // operation hooks and never restart this connection.
+            const Status = std.safety.ConfigurableState(
+                enum { ready, started, completed, retired },
+                .{ .stack_trace_frames = 0, .thread_safe = true },
+                .{ .name = "connection" },
+            );
+            receiver: receiver.Receiver(S.Values, R),
+            status: Status = .init(.ready),
+            pub fn getEnv(self: *@This()) receiver_contract.EnvOf(R) {
+                if (!lifetime.inLifecycleHook()) self.status.assertOneOf(&.{ .ready, .started });
                 return self.receiver.getEnv();
             }
             fn complete(self: *@This()) void {
-                std.debug.assert(!self.completed);
-                self.completed = true;
+                const op: *Self = @fieldParentPtr("state", self);
+                op.pinned.assertUnchanged();
+                self.status.assertEql(.started);
+                self.status.transition(.completed);
             }
             pub fn setValue(self: *@This(), result: anytype) void {
                 self.complete();
-                if (std.debug.runtime_safety) {
-                    const outcome: anyerror!@import("completion.zig").ValueRef(S.Values) = result;
-                    if (outcome) |values| {
+                if (comptime @import("builtin").optimize.runtimeSafety()) {
+                    if (@as(anyerror!S.Values, result)) |values| {
                         const op: *Self = @fieldParentPtr("state", self);
-                        @import("value_traits.zig").assertDetached(values, &op.child);
+                        @import("ownership.zig").assertDetached(&values, &op.child);
                     } else |_| {}
                 }
                 self.receiver.setValue(result);
@@ -52,7 +63,9 @@ pub fn Connection(comptime S: type, comptime R: type) type {
             }
         };
         pub fn start(self: *Self) void {
-            self.started.begin();
+            self.pinned.assertUnchanged();
+            self.state.status.assertEql(.ready);
+            self.state.status.transition(.started);
             self.child.start(); // Tail: even synchronous completion may destroy self.
         }
     };
@@ -60,11 +73,10 @@ pub fn Connection(comptime S: type, comptime R: type) type {
 /// Consume a mutable sender slot before handing its resources to the
 /// operation. Without a custom move hook the slot becomes undefined.
 pub fn connectInto(out: anytype, source: anytype, r: anytype) void {
-    const ptr = @typeInfo(@TypeOf(source));
-    if (ptr != .pointer or ptr.pointer.size != .one or ptr.pointer.attrs.@"const")
-        @compileError("zigexec.connectInto: pass &sender pointing to a mutable sender variable");
-    const checked: *Connection(ptr.pointer.child, @TypeOf(r)) = out;
+    const S = @import("../protocol/sender.zig").Source(@TypeOf(source));
+    const checked: *Connection(S, @TypeOf(r)) = out;
     checked.* = .{ .state = .{ .receiver = .init(r) } };
+    checked.pinned.bind();
     receiver.connectFrom(&checked.child, source, &checked.state);
 }
 pub fn start(operation: anytype) void {

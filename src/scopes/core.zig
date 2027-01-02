@@ -1,10 +1,12 @@
 //! Shared association-counting core for SimpleCountingScope and CountingScope.
 const std = @import("std");
 const blocking = @import("../detail/blocking.zig");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const Task = @import("../detail/task.zig").Task;
-const StartScheduler = @import("../schedulers/start_scheduler.zig");
-const c = @import("../execution/protocol.zig");
+const scheduled = @import("../detail/scheduled.zig");
+const environment = @import("../protocol/environment.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const receivers = @import("../execution/receiver.zig");
 const fluent = @import("../execution/sender.zig");
 const Empty = @Tuple(&.{});
 
@@ -76,7 +78,7 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
 
         fn release(self: *Self) void {
             self.mutex.lock();
-            std.debug.assert(self.count != 0);
+            std.safety.assert(self.count != 0);
             self.count -= 1;
             const waiters = self.detachReadyLocked();
             self.mutex.unlock();
@@ -106,16 +108,16 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
         }
 
         pub fn beginDispatch(self: *Self) void {
-            comptime std.debug.assert(has_dispatch_guard);
+            comptime std.safety.assert(has_dispatch_guard);
             self.mutex.lock();
             self.dispatches += 1;
             self.mutex.unlock();
         }
 
         pub fn endDispatch(self: *Self) void {
-            comptime std.debug.assert(has_dispatch_guard);
+            comptime std.safety.assert(has_dispatch_guard);
             self.mutex.lock();
-            std.debug.assert(self.dispatches != 0);
+            std.safety.assert(self.dispatches != 0);
             self.dispatches -= 1;
             const waiters = self.detachReadyLocked();
             self.mutex.unlock();
@@ -134,20 +136,18 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
             pub fn Operation(comptime R: type) type {
                 return struct {
                     scope: *Self,
-                    receiver: c.TypedReceiver(Empty, R),
+                    receiver: receivers.Receiver(Empty, R),
                     waiter: Task = .{ .run = notifyReady },
-                    transfer: c.OperationOf(StartScheduler.Schedule, c.TypedReceiver(Empty, R)) = undefined,
+                    transfer: operation_contract.ChildOf(scheduled.Schedule(environment.StartSchedulerOf(receiver_contract.EnvOf(R))), receivers.Receiver(Empty, R)) = undefined,
                     scheduler_error: ?anyerror = null,
-                    started: StartGuard = .{},
                     pub fn start(self: *@This()) void {
-                        self.started.begin();
                         const scope = self.scope;
                         scope.mutex.lock();
                         if (scope.state == .joined or scope.isIdleLocked()) {
                             scope.state = .joined;
                             scope.mutex.unlock();
                             const receiver = self.receiver;
-                            if (self.scheduler_error) |err| receiver.setValue(err) else receiver.setValue(&.{});
+                            if (self.scheduler_error) |err| receiver.setValue(err) else receiver.setValue(.{});
                         } else {
                             scope.state = switch (scope.state) {
                                 .unused, .open, .open_and_joining => .open_and_joining,
@@ -167,7 +167,7 @@ pub fn Core(comptime has_dispatch_guard: bool) type {
             pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
                 out.* = .{ .scope = self.scope, .receiver = .init(receiver) };
                 if (out.receiver.getEnv().getStartScheduler()) |scheduler| {
-                    c.connectChild(&out.transfer, scheduler.schedule(), out.receiver);
+                    receivers.connectChild(&out.transfer, scheduled.schedule(scheduler), out.receiver);
                 } else |err| {
                     // A runtime Env cannot reject connect at compile time. Still
                     // drain associations before reporting an invalid environment.

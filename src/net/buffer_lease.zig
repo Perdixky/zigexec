@@ -1,17 +1,16 @@
-//! Reusable buffer lease and size-classed buffer pool for owned messages.
-//! Keeps payload ownership semantics decoupled from allocation strategy:
-//! allocator-backed, pool-backed (intrusive free lists with zero metadata
-//! allocations), or caller-supplied custom release hooks.
+//! A size-class allocator and a movable lease for owned message storage.
 const std = @import("std");
 const blocking = @import("../detail/blocking.zig");
+const Allocator = std.mem.Allocator;
+const Alignment = std.mem.Alignment;
 
 const min_class_shift: u6 = 6; // 64 bytes
 const class_count: usize = 11; // 64 B .. 64 KiB
 const max_pooled_bytes: usize = @as(usize, 1) << (min_class_shift + class_count - 1);
-const block_alignment: std.mem.Alignment = .of(*anyopaque);
+const block_alignment: Alignment = .of(*anyopaque);
 
 pub const BufferPool = struct {
-    allocator: std.mem.Allocator,
+    backing_allocator: Allocator,
     max_per_class: usize,
     max_cached_bytes: usize = std.math.maxInt(usize),
     cached_bytes: usize = 0,
@@ -32,12 +31,23 @@ pub const BufferPool = struct {
         max_cached_bytes: usize = std.math.maxInt(usize),
     };
 
-    pub fn init(allocator: std.mem.Allocator, options: Options) BufferPool {
+    pub fn init(backing_allocator: Allocator, options: Options) BufferPool {
         return .{
-            .allocator = allocator,
+            .backing_allocator = backing_allocator,
             .max_per_class = options.max_per_class,
             .max_cached_bytes = options.max_cached_bytes,
         };
+    }
+
+    /// Keep the pool at a stable address until all allocations have been freed.
+    /// Concurrent callers require a thread-safe backing allocator.
+    pub fn allocator(self: *BufferPool) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
     }
 
     pub fn deinit(self: *BufferPool) void {
@@ -48,7 +58,7 @@ pub const BufferPool = struct {
             while (head.*) |node| {
                 head.* = node.next;
                 const raw: [*]align(block_alignment.toByteUnits()) u8 = @ptrCast(@alignCast(node));
-                self.allocator.free(raw[0..block_size]);
+                self.backing_allocator.free(raw[0..block_size]);
             }
             count.* = 0;
         }
@@ -57,67 +67,73 @@ pub const BufferPool = struct {
 
     pub fn acquire(self: *BufferPool, len: usize) !BufferLease {
         if (len == 0) return .{};
-        if (len > max_pooled_bytes) {
-            const buf = try self.allocator.alloc(u8, len);
-            _ = self.allocations.fetchAdd(1, .monotonic);
-            return .{
-                .backing = buf,
-                .len = len,
-                .source = .{ .allocator = self.allocator },
-            };
-        }
-        const class_idx = classIndex(len);
-        const block_size = classSize(class_idx);
-        self.mutex.lock();
-        if (self.heads[class_idx]) |node| {
-            self.heads[class_idx] = node.next;
-            self.cached[class_idx] -= 1;
-            self.cached_bytes -= block_size;
-            self.mutex.unlock();
-            _ = self.reuses.fetchAdd(1, .monotonic);
-            const raw: [*]u8 = @ptrCast(node);
-            return .{
-                .backing = raw[0..block_size],
-                .len = len,
-                .source = .{ .pool = self },
-            };
-        }
-        self.mutex.unlock();
-        const raw = try self.allocator.alignedAlloc(u8, block_alignment, block_size);
-        _ = self.allocations.fetchAdd(1, .monotonic);
-        return .{
-            .backing = raw,
-            .len = len,
-            .source = .{ .pool = self },
-        };
+        const a = self.allocator();
+        return .{ .backing = try a.alloc(u8, len), .len = len, .source = .{ .allocator = a } };
     }
 
     pub fn dupe(self: *BufferPool, data: []const u8) !BufferLease {
-        var lease = try self.acquire(data.len);
-        if (data.len != 0) @memcpy(lease.bytes(), data);
-        return lease;
+        return BufferLease.dupeAllocator(self.allocator(), data);
     }
 
-    fn recycle(self: *BufferPool, backing: []u8) void {
-        const class_idx = classIndex(backing.len);
-        std.debug.assert(backing.len == classSize(class_idx));
+    fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+        const self: *BufferPool = @ptrCast(@alignCast(ctx));
+        const memory = if (classIndex(len, alignment)) |idx| blk: {
+            const size = classSize(idx);
+            self.mutex.lock();
+            if (self.heads[idx]) |node| {
+                self.heads[idx] = node.next;
+                self.cached[idx] -= 1;
+                self.cached_bytes -= size;
+                self.mutex.unlock();
+                _ = self.reuses.fetchAdd(1, .monotonic);
+                return @ptrCast(node);
+            }
+            self.mutex.unlock();
+            break :blk self.backing_allocator.rawAlloc(size, block_alignment, ra) orelse return null;
+        } else self.backing_allocator.rawAlloc(len, alignment, ra) orelse return null;
+        _ = self.allocations.fetchAdd(1, .monotonic);
+        return memory;
+    }
+
+    // free reconstructs the backing allocation from the last requested length.
+    // Never change classes in place, including transitions to or from bypass.
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, len: usize, ra: usize) bool {
+        const idx = classIndex(memory.len, alignment);
+        if (idx != classIndex(len, alignment)) return false;
+        if (idx != null) return true;
+        const self: *BufferPool = @ptrCast(@alignCast(ctx));
+        return self.backing_allocator.rawResize(memory, alignment, len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: Alignment, len: usize, ra: usize) ?[*]u8 {
+        const idx = classIndex(memory.len, alignment);
+        if (idx != classIndex(len, alignment)) return null;
+        if (idx != null) return memory.ptr;
+        const self: *BufferPool = @ptrCast(@alignCast(ctx));
+        return self.backing_allocator.rawRemap(memory, alignment, len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ra: usize) void {
+        const self: *BufferPool = @ptrCast(@alignCast(ctx));
+        const idx = classIndex(memory.len, alignment) orelse
+            return self.backing_allocator.rawFree(memory, alignment, ra);
+        const size = classSize(idx);
         self.mutex.lock();
-        if (self.cached[class_idx] < self.max_per_class and backing.len <= self.max_cached_bytes - self.cached_bytes) {
-            const node: *Node = @ptrCast(@alignCast(backing.ptr));
-            node.next = self.heads[class_idx];
-            self.heads[class_idx] = node;
-            self.cached[class_idx] += 1;
-            self.cached_bytes += backing.len;
+        if (self.cached[idx] < self.max_per_class and size <= self.max_cached_bytes - self.cached_bytes) {
+            const node: *Node = @ptrCast(@alignCast(memory.ptr));
+            node.next = self.heads[idx];
+            self.heads[idx] = node;
+            self.cached[idx] += 1;
+            self.cached_bytes += size;
             self.mutex.unlock();
             return;
         }
         self.mutex.unlock();
-        const aligned: []align(block_alignment.toByteUnits()) u8 = @alignCast(backing);
-        self.allocator.free(aligned);
+        self.backing_allocator.rawFree(memory.ptr[0..size], block_alignment, ra);
     }
 
-    fn classIndex(len: usize) usize {
-        std.debug.assert(len > 0 and len <= max_pooled_bytes);
+    fn classIndex(len: usize, alignment: Alignment) ?usize {
+        if (len > max_pooled_bytes or alignment.compare(.gt, block_alignment)) return null;
         const clamped = @max(len, @as(usize, 1) << min_class_shift);
         const ceil_pow2 = std.math.ceilPowerOfTwoAssert(usize, clamped);
         return @ctz(ceil_pow2) - min_class_shift;
@@ -127,6 +143,46 @@ pub const BufferPool = struct {
         return @as(usize, 1) << @intCast(min_class_shift + index);
     }
 };
+
+test "BufferPool supports the standard allocator contract" {
+    var pool = BufferPool.init(std.testing.allocator, .{});
+    defer pool.deinit();
+    const a = pool.allocator();
+    try std.heap.testAllocator(a);
+    try std.heap.testAllocatorAligned(a);
+    try std.heap.testAllocatorLargeAlignment(a);
+    try std.heap.testAllocatorAlignedShrink(a);
+}
+
+test "BufferPool preserves the backing class across resize, remap and free" {
+    const t = std.testing;
+    var pool = BufferPool.init(t.allocator, .{ .max_per_class = 1 });
+    defer pool.deinit();
+    const a = pool.allocator();
+    var bytes = try a.alloc(u8, 7);
+    bytes[0] = 42;
+    try t.expect(a.resize(bytes, 64));
+    bytes = bytes.ptr[0..64];
+    try t.expect(!a.resize(bytes, 65));
+    bytes = a.remap(bytes, 1) orelse return error.ExpectedInPlaceRemap;
+    try t.expectEqual(42, bytes[0]);
+    try t.expect(a.remap(bytes, 65) == null);
+    a.free(bytes);
+    try t.expectEqual(64, pool.cached_bytes);
+
+    var lease = try pool.acquire(31);
+    try t.expectEqual(1, pool.reuses.load(.monotonic));
+    try t.expectEqual(31, lease.bytes().len);
+    lease.release();
+    const aligned = try a.alignedAlloc(u8, .@"64", 31);
+    a.free(aligned);
+    const big = try a.alloc(u8, max_pooled_bytes + 1);
+    try t.expect(!a.resize(big, max_pooled_bytes));
+    try t.expect(a.remap(big, max_pooled_bytes) == null);
+    a.free(big);
+    try t.expectEqual(64, pool.cached_bytes);
+    try t.expectEqual(3, pool.allocations.load(.monotonic));
+}
 
 test "BufferPool bounds total idle capacity across size classes" {
     const t = std.testing;
@@ -151,6 +207,7 @@ pub const BufferLease = struct {
     pub const channel_owned = true;
     pub const deinit = release;
 
+    guard: @import("../detail/move_guard.zig").MoveGuard = .init(.live),
     backing: []u8 = "",
     len: usize = 0,
     source: Source = .none,
@@ -163,7 +220,6 @@ pub const BufferLease = struct {
     pub const Source = union(enum) {
         none,
         allocator: std.mem.Allocator,
-        pool: *BufferPool,
         custom: Custom,
     };
 
@@ -177,12 +233,8 @@ pub const BufferLease = struct {
         };
     }
 
-    pub fn dupePool(pool: *BufferPool, data: []const u8) !BufferLease {
-        return pool.dupe(data);
-    }
-
     pub fn fromCustom(backing: []u8, len: usize, context: *anyopaque, release_fn: *const fn (*anyopaque, []u8) void) BufferLease {
-        std.debug.assert(len <= backing.len);
+        std.safety.assert(len <= backing.len);
         return .{
             .backing = backing,
             .len = len,
@@ -190,7 +242,12 @@ pub const BufferLease = struct {
         };
     }
 
+    pub fn assertLive(self: *const BufferLease) void {
+        self.guard.assertEql(.live);
+    }
+
     pub fn bytes(self: BufferLease) []u8 {
+        self.assertLive();
         return self.backing[0..self.len];
     }
 
@@ -201,17 +258,19 @@ pub const BufferLease = struct {
     pub const take = move;
 
     pub fn move(self: *BufferLease) BufferLease {
+        self.assertLive();
         const moved = self.*;
-        self.* = .{};
+        self.* = .{ .guard = .init(.moved) };
         return moved;
     }
 
     pub fn release(self: *BufferLease) void {
-        const moved = self.move();
+        if (self.source == .none) return;
+        const moved = self.*;
+        self.* = .{ .guard = .init(.released) };
         switch (moved.source) {
             .none => {},
             .allocator => |allocator| allocator.free(moved.backing),
-            .pool => |pool| pool.recycle(moved.backing),
             .custom => |custom| custom.release_fn(custom.context, moved.backing),
         }
     }

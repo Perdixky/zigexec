@@ -28,16 +28,16 @@ pub const IntCapture = struct {
     err: ?anyerror = null,
     stopped: bool = false,
     completions: usize = 0,
-    pub fn getEnv(_: *@This()) ex.Env {
+    pub fn getEnv(_: *@This()) ex.protocol.environment.Env {
         return .{ .allocator = std.testing.allocator };
     }
-    pub fn setValue(self: *@This(), result: anyerror!*const Ints) void {
+    pub fn setValue(self: *@This(), result: anyerror!Ints) void {
         const values = result catch |err| {
             self.err = err;
             self.completions += 1;
             return;
         };
-        self.values = values.*;
+        self.values = values;
         self.completions += 1;
     }
     pub fn setStopped(self: *@This()) void {
@@ -52,9 +52,9 @@ pub const AwaitStop = struct {
     pub const Values = Empty;
     pub fn Operation(comptime R: type) type {
         return struct {
-            receiver: ex.TypedReceiver(Values, R),
+            receiver: ex.execution.receiver.Receiver(Values, R),
             entered: ?*Event,
-            callback: ex.StopCallback = .{},
+            callback: ex.protocol.stop_token.StopCallback = .{},
             pub fn start(self: *@This()) void {
                 const entered = self.entered;
                 if (entered) |event| event.set();
@@ -72,3 +72,29 @@ pub const AwaitStop = struct {
         out.* = .{ .receiver = .init(receiver), .entered = self.entered };
     }
 };
+
+/// The test scheduler may run the job inline, post it or hold it at a gate.
+pub fn HookSender(comptime Owner: type) type {
+    return struct {
+        owner: *Owner,
+        pub const Values = Empty;
+        pub fn Operation(comptime R: type) type {
+            return struct {
+                owner: *Owner,
+                receiver: R,
+                task: ex.ScheduleTask = .{ .run = finish },
+                pub fn start(self: *@This()) void {
+                    self.owner.submitHook(&self.task);
+                }
+                fn finish(task: *ex.ScheduleTask) void {
+                    const self: *@This() = @fieldParentPtr("task", task);
+                    if (@hasDecl(Owner, "hookFinished")) self.owner.hookFinished();
+                    self.receiver.setValue(Empty{});
+                }
+            };
+        }
+        pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
+            out.* = .{ .owner = self.owner, .receiver = receiver };
+        }
+    };
+}

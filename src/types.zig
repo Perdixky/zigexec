@@ -2,11 +2,13 @@
 //! their instances retain static operation layouts without allocation or erasure.
 const fluent = @import("execution/sender.zig");
 const meta = @import("meta.zig");
+const behavior = @import("protocol/completion_behavior.zig");
+const scheduler_contract = @import("protocol/scheduler.zig");
 const Transform = @import("algorithms/transform.zig").Transform;
 const Let = @import("algorithms/let.zig").Let;
 const cb = @import("callbacks/init.zig");
 
-pub const Sender = fluent.Sender;
+const Sender = fluent.Sender;
 pub fn Immediate(comptime Values: type) type {
     return Sender(@import("senders/immediate.zig").Immediate(Values));
 }
@@ -64,7 +66,7 @@ pub fn FinishWith(comptime Input: type, comptime Output: type) type {
     return Sender(@import("algorithms/finish_with.zig").FinishWith(Input, Output));
 }
 pub fn Schedule(comptime Scheduler: type) type {
-    return Sender(@TypeOf(@as(Scheduler, undefined).schedule()));
+    return Sender(scheduler_contract.ScheduleOf(Scheduler));
 }
 pub fn StartsOn(comptime Scheduler: type, comptime S: type) type {
     return Sender(@import("algorithms/starts_on.zig").StartsOn(Scheduler, S));
@@ -83,6 +85,7 @@ pub fn WhenAny(comptime Senders: type) type {
     return Sender(@import("algorithms/when_any.zig").WhenAny(Senders));
 }
 pub const Shared = @import("algorithms/split.zig").Shared;
+pub const SharedWithScheduler = @import("algorithms/split.zig").SharedWithScheduler;
 pub const Associated = @import("algorithms/associate.zig").Associated;
 pub const SpawnFuture = @import("consumers/spawn_future.zig").SpawnFuture;
 
@@ -100,12 +103,12 @@ pub fn On(comptime Scheduler: type, comptime S: type) type {
     return Sender(@import("algorithms/return_to_start.zig").ReturnToStart(StartsOn(Scheduler, S), false));
 }
 pub fn OnWith(comptime S: type, comptime Scheduler: type, comptime Expression: type) type {
-    const Return = @import("detail/scheduled.zig").CompletionScheduler(S);
+    const Return = scheduler_contract.CompletionScheduler(S);
     const Applied = @TypeOf(@as(Expression, undefined).call(@as(ContinuesOn(S, Scheduler), undefined)));
     return ContinuesOn(Applied, Return);
 }
 pub fn Affine(comptime S: type) type {
-    if (comptime meta.getCompletionBehaviour(S, void).preservesContext()) return Sender(S);
+    if (comptime behavior.preservesContext(S, void)) return Sender(S);
     return Sender(@import("algorithms/return_to_start.zig").ReturnToStart(S, true));
 }
 pub fn ScheduleFrom(comptime Scheduler: type, comptime S: type) type {

@@ -22,7 +22,7 @@ pub const Watches = struct {
     }
 
     pub fn check(self: *Watches, ctx: *Context) void {
-        std.debug.assert(ctx.isReactorThread());
+        std.safety.assert(ctx.isReactorThread());
         var cursor = self.active.first;
         while (cursor) |link| : (cursor = link.next) {
             const watch: *Watch = @fieldParentPtr("link", link);
@@ -39,7 +39,7 @@ const Watch = struct {
     request: *Request,
 
     fn trackLifetime(self: *const Watch, add: bool) void {
-        if (!std.debug.runtime_safety) return;
+        if (comptime !@import("builtin").optimize.runtimeSafety()) return;
         for ([_]stop.StopToken{ self.token, self.owner }) |token| {
             const source = token.source orelse continue;
             source.mutex.lock();
@@ -56,7 +56,7 @@ pub const Registration = union {
     direct: stop.StopCallback,
 
     pub fn bind(self: *Registration, ctx: *Context, request: *Request, env: anytype, ptr: *anyopaque, cancel: *const fn (*anyopaque) void) bool {
-        std.debug.assert(!request.cancellable);
+        std.safety.assert(!request.cancellable);
         const source = env.stop_token.source orelse {
             self.* = .{ .local = null };
             return true;
@@ -65,7 +65,7 @@ pub const Registration = union {
         if (owner.stopPossible()) {
             // The guard already bound both sources to this reactor. Neither
             // can migrate before we drop the resource borrow.
-            std.debug.assert(ctx.isReactorThread());
+            std.safety.assert(ctx.isReactorThread());
             if (env.stop_token.stopRequested() or owner.stopRequested()) return false;
             self.attach(ctx, request, env.stop_token, owner);
             return true;
@@ -97,7 +97,7 @@ pub const Registration = union {
     pub fn detach(self: *Registration, ctx: *Context, request: *const Request) void {
         if (request.cancellable) return self.direct.deinit();
         const watch = if (self.local) |*w| w else return;
-        std.debug.assert(ctx.isReactorThread());
+        std.safety.assert(ctx.isReactorThread());
         ctx.watches.active.remove(&watch.link);
         watch.trackLifetime(false);
     }

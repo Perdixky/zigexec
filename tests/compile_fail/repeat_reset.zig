@@ -5,9 +5,9 @@ const Invalid = struct {
 
     pub fn Operation(comptime R: type) type {
         return struct {
-            receiver: ex.TypedReceiver(Values, R),
+            receiver: ex.execution.receiver.Receiver(Values, R),
             pub fn start(self: *@This()) void {
-                self.receiver.setValue(&Values{true});
+                self.receiver.setValue(Values{true});
             }
             pub fn reset(_: @This()) void {}
         };
@@ -18,5 +18,5 @@ const Invalid = struct {
 };
 
 test "reset must receive a pointer to the connected operation" {
-    _ = try ex.asSender(Invalid{}).repeatUntil().syncWait(.{});
+    _ = try ex.execution.sender.asSender(Invalid{}).repeatUntil().syncWait(.{});
 }

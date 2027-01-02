@@ -1,5 +1,7 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const connections = ex.execution.connect;
 const testing = std.testing;
 const support = @import("support.zig");
 const Empty = support.Empty;
@@ -146,19 +148,19 @@ test "completion may destroy the connection including inline whenAll parent" {
         ex.just(.{}).startsOn(ex.InlineScheduler{}),
     });
     const Destroy = struct {
-        const Operation = ex.Connection(@TypeOf(sender), *@This());
+        const Operation = connections.Connection(@TypeOf(sender), *@This());
         operation: *Operation,
         called: bool = false,
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const Ints) void {
+        pub fn setValue(self: *@This(), result: anyerror!Ints) void {
             const values = result catch {
                 defer self.completeOwnership();
                 @panic("unexpected error");
             };
             defer self.completeOwnership();
-            std.debug.assert(values.*[0] == 42);
+            std.safety.assert(values[0] == 42);
         }
         fn completeOwnership(self: *@This()) void {
             testing.allocator.destroy(self.operation);
@@ -172,7 +174,7 @@ test "completion may destroy the connection including inline whenAll parent" {
     const Operation = Destroy.Operation;
     const operation = try testing.allocator.create(Operation);
     var receiver: Destroy = .{ .operation = operation };
-    ex.connectInto(operation, &sender, &receiver);
+    connections.connectInto(operation, &sender, &receiver);
     operation.start();
     try testing.expect(receiver.called);
 }
@@ -183,7 +185,7 @@ test "whenAll reports first observed error, not lowest input index" {
     var entered: Event = .{};
     const LateFailure = struct {
         entered: *Event,
-        pub fn call(self: @This(), env: ex.Env) error{Late}!void {
+        pub fn call(self: @This(), env: environment.Env) error{Late}!void {
             self.entered.set();
             while (!env.stop_token.stopRequested()) std.Thread.yield() catch {};
             return error.Late;

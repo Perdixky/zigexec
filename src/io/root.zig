@@ -1,3 +1,5 @@
+//! Ready-to-use Linux I/O senders. Device senders can implement the core
+//! sender/receiver contract directly, without using these request types.
 const std = @import("std");
 const linux = std.os.linux;
 const fluent = @import("../execution/sender.zig");
@@ -5,6 +7,7 @@ const raw = @import("sender.zig");
 const request = @import("request.zig");
 const transfer = @import("operations/transfer.zig");
 
+pub const protocol = @import("protocol.zig");
 pub const Handle = request.Handle;
 pub const current_offset = request.current_offset;
 pub const Description = request.Description;

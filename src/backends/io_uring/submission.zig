@@ -40,6 +40,13 @@ pub fn validate(request: *const Request) !void {
     if (length > std.math.maxInt(u32)) return error.InvalidBufferLength;
 }
 
+fn useFixedFile(sqe: *linux.io_uring_sqe, index: ?u16) void {
+    if (index) |slot| {
+        sqe.fd = slot;
+        sqe.flags |= linux.IOSQE_FIXED_FILE;
+    }
+}
+
 pub fn prepare(sqe: *linux.io_uring_sqe, request: *Request) void {
     switch (request.description) {
         .nop => sqe.prep_nop(),
@@ -53,13 +60,20 @@ pub fn prepare(sqe: *linux.io_uring_sqe, request: *Request) void {
                 sqe.buf_index = selection.group;
                 if (selection.multishot) sqe.ioprio |= linux.IORING_RECV_MULTISHOT;
             } else sqe.prep_recv(args.fd, args.buffer, args.flags);
+            useFixedFile(sqe, args.fixed_file);
         },
         // MSG_NOSIGNAL makes broken peers report errors without killing the process.
-        .send => |args| sqe.prep_send(args.fd, args.buffer, args.flags | linux.MSG.NOSIGNAL),
+        .send => |args| {
+            sqe.prep_send(args.fd, args.buffer, args.flags | linux.MSG.NOSIGNAL);
+            useFixedFile(sqe, args.fixed_file);
+        },
         .open_at => |args| sqe.prep_openat(args.dir, args.path.ptr, @bitCast(args.flags), args.mode),
         .close => |fd| sqe.prep_close(fd),
         .fsync => |fd| sqe.prep_fsync(fd, 0),
-        .accept => |args| sqe.prep_accept(args.fd, null, null, args.flags),
+        .accept => |args| {
+            sqe.prep_accept(args.fd, null, null, args.flags);
+            useFixedFile(sqe, args.fixed_file);
+        },
         .accept_peer => |a| sqe.prep_accept(a.fd, a.address, a.length, a.flags),
         .recvmsg => |a| sqe.prep_recvmsg(a.fd, a.msg, 0),
         .sendmsg => |a| sqe.prep_sendmsg(a.fd, a.msg, linux.MSG.NOSIGNAL),
@@ -75,6 +89,6 @@ pub fn prepare(sqe: *linux.io_uring_sqe, request: *Request) void {
         },
     }
     // Low bit is reserved for the cancellation CQE referring to the same request.
-    std.debug.assert(@intFromPtr(request) & 1 == 0);
+    std.safety.assert(@intFromPtr(request) & 1 == 0);
     sqe.user_data = @intFromPtr(request);
 }

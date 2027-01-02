@@ -1,6 +1,11 @@
-//! One-shot transfer tickets (Expose) and operation-owned fd senders (Owned).
+//! Movable descriptor tickets and independently allocated resource handles.
 const std = @import("std");
-const core = @import("../../execution/protocol.zig");
+const operation_contract = @import("../../protocol/operation.zig");
+const receiver_contract = @import("../../protocol/receiver.zig");
+const tokens = @import("../../protocol/stop_token.zig");
+const lifetime = @import("../../execution/cleanup.zig");
+const receivers = @import("../../execution/receiver.zig");
+const environment = @import("../../protocol/environment.zig");
 const fluent = @import("../../execution/sender.zig");
 const os = @import("../../os/linux.zig");
 const Owner = @import("control.zig").Owner;
@@ -12,66 +17,139 @@ pub fn Acquired(comptime Context: type, comptime Meta: type) type {
     return struct { context: Context, fd: i32, meta: Meta };
 }
 
-/// A one-shot transfer slot. Call take from a continuation before the
-/// acquisition's operation is cleaned up, for example in then.
+/// A small descriptor travels by value. No pointer into the acquisition is retained.
 pub fn Ticket(comptime Context: type, comptime View: type, comptime Meta: type) type {
     return struct {
-        slot: *std.atomic.Value(i32),
+        fd: i32,
         context: Context,
         metadata: Meta,
-        pub const borrowed_result = true;
+        guard: @import("../../detail/move_guard.zig").MoveGuard = .init(.live),
+        const Self = @This();
 
-        pub fn take(self: @This(), owner: *Owner(View, Context)) !void {
-            if (self.slot.load(.acquire) < 0) return error.ResourceAlreadyTaken;
+        pub fn take(self: *Self, owner: *Owner(View, Context)) !void {
+            if (self.fd < 0) return error.ResourceAlreadyTaken;
             if (!owner.tryReserve()) return error.ResourceBusy;
-            const fd = self.slot.swap(-1, .acq_rel);
-            if (fd < 0) {
-                owner.cancelReserve();
-                return error.ResourceAlreadyTaken;
-            }
-            owner.commitAdopt(self.context, fd);
+            owner.commitAdopt(self.context, self.fd);
+            self.guard.transition(.moved);
+            self.fd = -1;
+        }
+        pub fn move(self: *Self) Self {
+            self.guard.assertEql(.live);
+            const value = self.*;
+            self.guard.transition(.moved);
+            self.fd = -1;
+            return value;
+        }
+        pub fn deinit(self: *Self) void {
+            if (self.fd < 0) return;
+            os.close(self.fd) catch {};
+            self.guard.transition(.released);
+            self.fd = -1;
+        }
+    };
+}
+
+/// The pointed-to owner has a stable address even when a completion is
+/// relocated. Only the last receiver owns the allocation and its descriptor.
+pub fn Handle(comptime T: type, comptime View: type) type {
+    return struct {
+        guard: @import("../../detail/move_guard.zig").MoveGuard = .init(.live),
+        ptr: ?*T = null,
+        allocator: std.mem.Allocator = undefined,
+        const Self = @This();
+        const Drain = fluent.Sender(CloseAll(T, 1));
+
+        pub fn init(allocator: std.mem.Allocator) !Self {
+            const ptr = try allocator.create(T);
+            ptr.* = .{};
+            return .{ .ptr = ptr, .allocator = allocator };
+        }
+        pub fn view(self: Self) View {
+            self.guard.assertEql(.live);
+            if (comptime @hasDecl(View, "fromOwner")) return View.fromOwner(self.ptr.?);
+            return self.ptr.?.view();
+        }
+        pub fn move(self: *Self) Self {
+            self.guard.assertEql(.live);
+            const value = self.*;
+            self.ptr = null;
+            self.guard.transition(.moved);
+            return value;
+        }
+        fn destroy(self: *Self) void {
+            const ptr = self.ptr orelse return;
+            self.ptr = null;
+            self.guard.transition(.released);
+            self.allocator.destroy(ptr);
+        }
+        /// An undelivered handle has no outstanding users. For active work
+        /// use closeAsync to cancel and drain first.
+        pub fn deinit(self: *Self) void {
+            const ptr = self.ptr orelse return;
+            ptr.discard();
+            self.destroy();
+        }
+        /// Keep the handle in place until the close sender completes.
+        pub fn closeAsync(self: *Self) Drain.Then(destroy, .{*Self}) {
+            const drain: Drain = .{ .inner = if (self.ptr) |ptr| .{ .owners = .{ptr} } else .{} };
+            return drain.then(destroy, .{self});
         }
     };
 }
 
 pub fn Expose(comptime Context: type, comptime View: type, comptime Meta: type, comptime Acquire: type) type {
-    const Transfer = Ticket(Context, View, Meta);
+    return Open(Context, View, Meta, Acquire, false);
+}
+pub fn expose(comptime Context: type, comptime View: type, comptime Meta: type, sender: anytype) fluent.Sender(Expose(Context, View, Meta, @TypeOf(sender))) {
+    return .{ .inner = .{ .sender = sender } };
+}
+
+pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type) type {
+    return Open(Context, View, void, Acquire, true);
+}
+pub fn owned(comptime Context: type, comptime View: type, sender: anytype) fluent.Sender(Owned(Context, View, @TypeOf(sender))) {
+    return .{ .inner = .{ .sender = sender } };
+}
+
+fn Open(comptime Context: type, comptime View: type, comptime Meta: type, comptime Acquire: type, comptime stable: bool) type {
+    const Transfer = if (stable) Handle(Owner(View, Context), View) else Ticket(Context, View, Meta);
     return struct {
         sender: Acquire,
         pub const Values = @Tuple(&.{Transfer});
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {
-                pub const deinit_children = .{"child"};
-                slot: std.atomic.Value(i32) = .init(-1),
-                child: core.OperationOf(Acquire, *Op) = undefined,
-                receiver: core.TypedReceiver(Values, R),
-                output: Values = undefined,
+                child: operation_contract.ChildOf(Acquire, *Op) = undefined,
+                receiver: receivers.Receiver(Values, R),
                 const Op = @This();
-                pub const __zigexec_repeated = core.isRepeated(R);
+                pub const __zigexec_repeated = receivers.isRepeated(R);
+                pub const deinit = lifetime.ForwardChild(Op).deinit;
+                pub const reset = lifetime.ForwardChild(Op).reset;
 
                 pub fn start(self: *Op) void {
                     self.child.start();
                 }
-                pub fn getEnv(self: *Op) core.EnvOf(R) {
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
-                // Close any untaken descriptor before overwriting the ticket.
-                pub const reset = deinit;
-                pub fn deinit(self: *Op) void {
-                    const fd = self.slot.swap(-1, .acq_rel);
-                    if (fd >= 0) os.close(fd) catch {};
+                fn transfer(self: *Op, a: Acquired(Context, Meta)) !Transfer {
+                    if (!stable) return .{ .fd = a.fd, .context = a.context, .metadata = a.meta };
+                    const value = try Transfer.init(try self.getEnv().getAllocator());
+                    value.ptr.?.adopt(a.context, a.fd);
+                    return value;
                 }
-                pub fn setValue(self: *Op, result: anyerror!*const Acquire.Values) void {
+                pub fn setValue(self: *Op, result: anyerror!Acquire.Values) void {
                     const values = result catch |err| return self.receiver.setValue(err);
                     const a = values[0];
                     if (self.getEnv().stop_token.stopRequested()) {
                         os.close(a.fd) catch {};
                         return self.receiver.setStopped();
                     }
-                    self.slot.store(a.fd, .release);
-                    self.output = .{.{ .slot = &self.slot, .context = a.context, .metadata = a.meta }};
-                    self.receiver.setValue(&self.output);
+                    const handle = self.transfer(a) catch |err| {
+                        os.close(a.fd) catch {};
+                        return self.receiver.setValue(err);
+                    };
+                    self.receiver.setValue(.{handle});
                 }
                 pub fn setStopped(self: *Op) void {
                     self.receiver.setStopped();
@@ -80,98 +158,49 @@ pub fn Expose(comptime Context: type, comptime View: type, comptime Meta: type, 
         }
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .receiver = .init(receiver) };
-            core.connectChild(&out.child, self.sender, out);
+            receivers.connectChild(&out.child, self.sender, out);
         }
     };
 }
 
-pub fn expose(comptime Context: type, comptime View: type, comptime Meta: type, sender: anytype) fluent.Sender(Expose(Context, View, Meta, @TypeOf(sender))) {
-    return fluent.asSender(Expose(Context, View, Meta, @TypeOf(sender)){ .sender = sender });
-}
-
-/// Operation-owned resource sender. Publishes a borrowed View on the value
-/// channel and asynchronously closes the underlying Owner during cleanup.
-pub fn Owned(comptime Context: type, comptime View: type, comptime Acquire: type) type {
-    if (!@import("../../execution/borrowed_result.zig").contains(View))
-        @compileError("zigexec.io.resource.Owned: View must declare pub const borrowed_result = true");
+/// Implicit close is best effort. In particular a pipe writer may have
+/// already closed to signal EOF. Always drain every remaining owner.
+pub fn CloseAll(comptime T: type, comptime count: usize) type {
     return struct {
-        sender: Acquire,
-        pub const Values = @Tuple(&.{View});
+        owners: ?[count]*T = null,
+        pub const Values = Empty;
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
             return struct {
-                pub const deinit_children = .{"acquire"};
-                deinit_state: core.DeinitStorage(.{ core.DeinitKind.async_cleanup, core.OperationOf(Acquire, *Op) }) = .{},
-                owner: Owner(View, Context) = .{},
-                acquire: core.OperationOf(Acquire, *Op) = undefined,
-                close_op: core.OperationOf(Owner(View, Context).Close, CloseReceiver) = undefined,
-                close_after: core.CleanupContinuation = .noop,
-                opened: bool = false,
-                receiver: core.TypedReceiver(Values, R),
-                output: Values = undefined,
+                work: Self,
+                target: receivers.Receiver(Empty, R),
+                index: usize = 0,
+                child: operation_contract.ChildOf(T.Close, *Op) = undefined,
+                retirement: lifetime.Cleanup(operation_contract.ChildOf(T.Close, *Op), Op, start) = .{},
                 const Op = @This();
-                pub const __zigexec_repeated = core.isRepeated(R);
 
                 pub fn start(self: *Op) void {
-                    self.acquire.start();
+                    if (self.index == count or self.work.owners == null)
+                        return self.target.setValue(Empty{});
+                    const owner = self.work.owners.?[self.index];
+                    self.index += 1;
+                    receivers.connectChild(&self.child, owner.close(), self);
+                    self.child.start();
                 }
-                pub fn getEnv(self: *Op) core.EnvOf(R) {
-                    return self.receiver.getEnv();
+                pub fn getEnv(self: *Op) environment.WithToken(receiver_contract.EnvOf(R), tokens.NeverStopToken) {
+                    return self.target.getEnv().withStopToken(tokens.NeverStopToken{});
                 }
-                // Closing the borrowed view may have to wait for in-flight I/O.
-                pub const reset = deinitAsync;
-                pub fn deinitAsync(self: *Op, continuation: anytype) void {
-                    if (self.opened) {
-                        self.opened = false;
-                        self.close_after = core.CleanupContinuation.fromValue(continuation);
-                        core.connectChild(&self.close_op, self.owner.close(), CloseReceiver{ .op = self });
-                        self.close_op.start();
-                        return;
-                    }
-                    continuation.run();
-                }
-                pub fn setValue(self: *Op, result: anyerror!*const Acquire.Values) void {
-                    const values = result catch |err| return self.receiver.setValue(err);
-                    const value = values[0];
-                    if (self.getEnv().stop_token.stopRequested()) {
-                        os.close(value.fd) catch {};
-                        return self.receiver.setStopped();
-                    }
-                    self.owner.adopt(value.context, value.fd);
-                    self.opened = true;
-                    self.output = .{self.owner.view()};
-                    self.receiver.setValue(&self.output);
+                pub fn setValue(self: *Op, _: anyerror!Empty) void {
+                    self.retirement.start(&self.child, self);
                 }
                 pub fn setStopped(self: *Op) void {
-                    self.receiver.setStopped();
+                    self.setValue(.{});
                 }
-                const CloseReceiver = struct {
-                    op: *Op,
-                    pub fn getEnv(_: @This()) core.UnstoppableEnv {
-                        return .{};
-                    }
-                    pub fn setValue(self: @This(), _: anyerror!*const Empty) void {
-                        self.finish();
-                    }
-                    pub fn setStopped(_: @This()) void {
-                        unreachable;
-                    }
-                    fn finish(self: @This()) void {
-                        const after = self.op.close_after;
-                        after.run();
-                    }
-                };
             };
         }
-
-        pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
-            out.* = .{ .receiver = .init(receiver) };
-            core.connectChild(&out.acquire, self.sender, out);
+        pub fn connectInto(self: Self, out: anytype, target: anytype) void {
+            out.* = .{ .work = self, .target = .init(target) };
         }
     };
-}
-
-pub fn owned(comptime Context: type, comptime View: type, sender: anytype) fluent.Sender(Owned(Context, View, @TypeOf(sender))) {
-    return fluent.asSender(Owned(Context, View, @TypeOf(sender)){ .sender = sender });
 }

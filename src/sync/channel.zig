@@ -2,7 +2,8 @@
 //! The ring is allocated once. Waiters live in their operation states.
 const std = @import("std");
 const blocking = @import("../detail/blocking.zig");
-const traits = @import("../execution/value_traits.zig");
+const traits = @import("../protocol/ownership.zig");
+const ownership = @import("../execution/ownership.zig");
 const fluent = @import("../execution/sender.zig");
 const wait = @import("wait_queue.zig");
 
@@ -11,6 +12,8 @@ pub fn Channel(comptime T: type) type {
     return struct {
         allocator: std.mem.Allocator,
         slots: []T,
+        pinned: @import("../detail/move_guard.zig").SharedPin = .unbound,
+        guard: @import("../detail/move_guard.zig").MoveGuard = .init(.live),
         mutex: blocking.Mutex = .{},
         sending: wait.Queue = .{},
         receiving: wait.Queue = .{},
@@ -34,7 +37,6 @@ pub fn Channel(comptime T: type) type {
         };
         pub const Producer = struct {
             ptr: *Endpoint,
-            pub const borrowed_result = true;
             pub const AsyncPush = Self.AsyncPush;
             pub const Send = Self.Send;
             pub const SendOwned = Self.SendOwned;
@@ -63,7 +65,6 @@ pub fn Channel(comptime T: type) type {
         };
         pub const Consumer = struct {
             ptr: *Endpoint,
-            pub const borrowed_result = true;
             pub const AsyncPop = Self.AsyncPop;
             pub const Receive = Self.Receive;
 
@@ -86,10 +87,26 @@ pub fn Channel(comptime T: type) type {
                 return self.ptr.queue().capacity();
             }
         };
+        /// Move only before publishing endpoints or starting any operation.
+        pub fn move(self: *Self) Self {
+            std.safety.assert(self.sending.isEmpty() and self.receiving.isEmpty());
+            self.guard.assertEql(.live);
+            const moved = self.*;
+            // Relocation is allowed until the first stable view is published.
+            moved.pinned.assertUnchangedOrUnbound();
+            self.* = .{ .allocator = moved.allocator, .slots = &.{}, .closed = true, .guard = .init(.moved) };
+            return moved;
+        }
+        fn publish(self: *Self) void {
+            self.guard.assertEql(.live);
+            self.pinned.bindOrAssertUnchanged();
+        }
         pub fn producer(self: *Self) Producer {
+            self.publish();
             return .{ .ptr = @ptrCast(self) };
         }
         pub fn consumer(self: *Self) Consumer {
+            self.publish();
             return .{ .ptr = @ptrCast(self) };
         }
 
@@ -100,7 +117,9 @@ pub fn Channel(comptime T: type) type {
 
         /// Requires exclusive access. Any unclaimed owned values are released.
         pub fn deinit(self: *Self) void {
-            std.debug.assert(self.sending.isEmpty() and self.receiving.isEmpty());
+            if (self.slots.len == 0) return;
+            self.pinned.assertUnchangedOrUnbound();
+            std.safety.assert(self.sending.isEmpty() and self.receiving.isEmpty());
             if (owned) {
                 while (self.count != 0) {
                     var item = self.pop();
@@ -108,6 +127,8 @@ pub fn Channel(comptime T: type) type {
                 }
             }
             self.allocator.free(self.slots);
+            self.slots = &.{};
+            self.guard.transition(.released);
         }
         pub fn capacity(self: *const Self) usize {
             return self.slots.len;
@@ -179,6 +200,7 @@ pub fn Channel(comptime T: type) type {
             return self.submission(item).affine();
         }
         pub fn asyncPop(self: *Self) AsyncPop {
+            self.publish();
             const source: Pop = .{ .inner = .{ .spec = .{ .channel = self } } };
             return source.affine();
         }
@@ -199,9 +221,11 @@ pub fn Channel(comptime T: type) type {
             return self.submission(item);
         }
         pub fn receive(self: *Self) Receive {
+            self.publish();
             return .{ .inner = .{ .spec = .{ .channel = self } } };
         }
         fn submission(self: *Self, item: PushInput) Send {
+            self.publish();
             comptime requireTransferable();
             return .{ .inner = .{ .spec = .{ .channel = self, .item = item } } };
         }
@@ -211,7 +235,7 @@ pub fn Channel(comptime T: type) type {
         }
         fn take(item: PushInput) T {
             if (comptime !owned) return item;
-            return traits.moveValue(item);
+            return ownership.moveValue(item);
         }
         fn push(self: *Self, value: T) void {
             const tail = self.slots.len - self.head;
@@ -221,7 +245,7 @@ pub fn Channel(comptime T: type) type {
             if (self.peak_occupancy) |peak| _ = peak.fetchMax(self.count, .monotonic);
         }
         fn pop(self: *Self) T {
-            const value = traits.moveValue(&self.slots[self.head]);
+            const value = ownership.moveValue(&self.slots[self.head]);
             self.head += 1;
             if (self.head == self.slots.len) self.head = 0;
             self.count -= 1;
@@ -273,10 +297,10 @@ pub fn Channel(comptime T: type) type {
                 batch.add(node, .success);
                 return true;
             }
-            pub fn result(self: *@This(), outcome: wait.Outcome) !*const Values {
+            pub fn result(self: *@This(), outcome: wait.Outcome) !Values {
                 if (outcome == .closed) return error.ChannelClosed;
                 if (owned) self.consumed = true;
-                return &.{};
+                return .{};
             }
         };
 
@@ -312,12 +336,12 @@ pub fn Channel(comptime T: type) type {
                     batch.add(node, .closed);
                     return true;
                 }
-                pub fn result(self: *@This(), outcome: wait.Outcome) !@import("../execution/completion.zig").ValueRef(Values) {
+                pub fn result(self: *@This(), outcome: wait.Outcome) !Values {
                     if (outcome == .closed) {
                         if (strict) return error.ChannelClosed;
                         self.output[0] = null;
                     }
-                    return &self.output;
+                    return self.output;
                 }
             };
         }

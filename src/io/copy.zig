@@ -1,5 +1,5 @@
 const std = @import("std");
-const ex = @import("../root.zig");
+const ex = @import("../core.zig");
 const io = @import("root.zig");
 
 pub const Options = struct { max_bytes: ?u64 = null };
@@ -37,8 +37,8 @@ fn Transfer(comptime Source: type, comptime Destination: type) type {
         chunk: usize = 0,
 
         const Self = @This();
-        const Read = @TypeOf(@as(Source, undefined).readSome(undefined));
-        const Write = @TypeOf(@as(Destination, undefined).writeAll(undefined));
+        const Read = io.protocol.ReadSomeOf(Source);
+        const Write = io.protocol.WriteAllOf(Destination);
         const ReadChoice = union(enum) { limit: ex.Just(.{usize}), read: Read };
         const WriteChoice = union(enum) {
             eof: ex.Just(.{}),

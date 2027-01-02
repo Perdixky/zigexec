@@ -1,14 +1,18 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const scope_contract = ex.protocol.scope;
+const connections = ex.execution.connect;
+const fluent = ex.execution.sender;
 const t = std.testing;
 const Empty = ex.Values(.{});
 const inline_scheduler: ex.InlineScheduler = .{};
 const Capture = struct {
     finished: bool = false,
-    pub fn getEnv(_: *@This()) ex.Env {
+    pub fn getEnv(_: *@This()) environment.Env {
         return .{ .start_scheduler = ex.StartScheduler.init(&inline_scheduler) };
     }
-    pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+    pub fn setValue(self: *@This(), result: anyerror!Empty) void {
         _ = result catch {
             defer self.completeOwnership();
             @panic("unexpected error");
@@ -57,8 +61,8 @@ test "associate is eager association, lazy execution, and directly composable by
 
     var capture: Capture = .{};
     var join_sender = scope.join();
-    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&join, &join_sender, &capture);
+    var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&capture)) = undefined;
+    connections.connectInto(&join, &join_sender, &capture);
     join.start();
     try t.expect(!capture.finished);
 
@@ -85,11 +89,11 @@ test "associate refusal skips connecting child and stops; pre-close association 
         pub fn Operation(comptime R: type) type {
             return struct {
                 started: *usize,
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: ex.execution.receiver.Receiver(Values, R),
                 output: Values = .{42},
                 pub fn start(self: *@This()) void {
                     self.started.* += 1;
-                    self.receiver.setValue(&self.output);
+                    self.receiver.setValue(self.output);
                 }
             };
         }
@@ -104,7 +108,7 @@ test "associate refusal skips connecting child and stops; pre-close association 
     var connected: usize = 0;
     var started: usize = 0;
 
-    var pre_close = ex.associate(ex.asSender(ConnectProbe{ .connected = &connected, .started = &started }), scope.getToken());
+    var pre_close = ex.associate(fluent.asSender(ConnectProbe{ .connected = &connected, .started = &started }), scope.getToken());
     errdefer pre_close.deinit();
     scope.close();
 
@@ -116,7 +120,7 @@ test "associate refusal skips connecting child and stops; pre-close association 
     try t.expectEqual(0, connected);
     try t.expectEqual(0, started);
 
-    var direct_rejected = ex.associate(ex.asSender(ConnectProbe{ .connected = &connected, .started = &started }), scope.getToken());
+    var direct_rejected = ex.associate(fluent.asSender(ConnectProbe{ .connected = &connected, .started = &started }), scope.getToken());
     try t.expect(!direct_rejected.isEngaged());
     try t.expectEqual(null, try direct_rejected.syncWait(.{}));
     try t.expectEqual(0, connected);
@@ -136,11 +140,10 @@ test "associated operation retains association across downstream scheduling unti
     var task = associated.continuesOn(loop.getScheduler());
     const CleanupRoot = struct {
         finished: bool = false,
-        cleaned: bool = false,
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{ .start_scheduler = ex.StartScheduler.init(&inline_scheduler) };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+        pub fn setValue(self: *@This(), result: anyerror!Empty) void {
             _ = result catch @panic("unexpected error");
             self.finished = true;
         }
@@ -149,27 +152,21 @@ test "associated operation retains association across downstream scheduling unti
         }
     };
     var work_capture: CleanupRoot = .{};
-    var work: ex.Connection(@TypeOf(task), @TypeOf(&work_capture)) = undefined;
-    ex.connectInto(&work, &task, &work_capture);
+    var work: connections.Connection(@TypeOf(task), @TypeOf(&work_capture)) = undefined;
+    connections.connectInto(&work, &task, &work_capture);
     work.start();
     var joined: Capture = .{};
     var join_sender = scope.join();
-    var join: ex.Connection(@TypeOf(join_sender), @TypeOf(&joined)) = undefined;
-    ex.connectInto(&join, &join_sender, &joined);
+    var join: connections.Connection(@TypeOf(join_sender), @TypeOf(&joined)) = undefined;
+    connections.connectInto(&join, &join_sender, &joined);
     join.start();
     try t.expect(!joined.finished);
     loop.finish();
     loop.run();
     try t.expect(work_capture.finished);
     try t.expect(!joined.finished); // Association held until cleanup runs.
-    const After = struct {
-        cleaned: *bool,
-        pub fn run(self: @This()) void {
-            self.cleaned.* = true;
-        }
-    };
-    ex.cleanupOperation(&work, After{ .cleaned = &work_capture.cleaned });
-    try t.expect(work_capture.cleaned and joined.finished);
+    work.deinit();
+    try t.expect(joined.finished);
 }
 
 test "associated sender supports direct spawn, cancellation and errors" {
@@ -280,8 +277,8 @@ test "custom minimal P3815 scope_token and scope_association work with associate
         }
     };
 
-    try t.expect(ex.meta.isScopeAssociation(CustomScope.Assoc));
-    try t.expect(ex.meta.isScopeToken(CustomScope.Token));
+    try t.expect(scope_contract.isScopeAssociation(CustomScope.Assoc));
+    try t.expect(scope_contract.isScopeToken(CustomScope.Token));
 
     var custom: CustomScope = .{};
     const task = ex.associate(ex.just(@as(i64, 99)), custom.getToken());

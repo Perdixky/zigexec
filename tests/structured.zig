@@ -1,5 +1,10 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const behavior = ex.protocol.completion_behavior;
+const environment = ex.protocol.environment;
+const tokens = ex.protocol.stop_token;
+const connections = ex.execution.connect;
+const fluent = ex.execution.sender;
 const t = std.testing;
 const support = @import("support.zig");
 const Token = ex.AsyncScopeToken;
@@ -32,7 +37,7 @@ test "letAsyncScope inherits allocation, waits for nested spawn and returns the 
 test "letAsyncScope captures spawn errors, cancels siblings and joins on factory failure" {
     const Job = struct {
         fn wait(token: Token) !void {
-            try token.spawn(ex.asSender(support.AwaitStop{}));
+            try token.spawn(fluent.asSender(support.AwaitStop{}));
         }
         fn failed(token: Token) !void {
             try wait(token);
@@ -76,10 +81,10 @@ test "letAsyncScope retires a returned association and consumes its future befor
 test "async scope forwards a prior parent stop" {
     const Job = struct {
         fn run(token: Token) !void {
-            try token.spawn(ex.asSender(support.AwaitStop{}));
+            try token.spawn(fluent.asSender(support.AwaitStop{}));
         }
     };
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
     _ = try ex.just(.{}).letAsyncScope(Job.run, .{}).syncWait(.{ .stop_token = stop.token(), .allocator = t.allocator });
@@ -88,21 +93,21 @@ test "async scope forwards a prior parent stop" {
 test "parent cancellation reaches active children while joining and while the body is running" {
     const Job = struct {
         fn joined(token: Token) !void {
-            try token.spawn(ex.asSender(support.AwaitStop{}));
+            try token.spawn(fluent.asSender(support.AwaitStop{}));
         }
-        fn running(token: Token) !ex.Sender(support.AwaitStop) {
+        fn running(token: Token) !fluent.Sender(support.AwaitStop) {
             try joined(token);
-            return ex.asSender(support.AwaitStop{});
+            return fluent.asSender(support.AwaitStop{});
         }
     };
     const Capture = struct {
-        token: ex.StopToken,
+        token: tokens.StopToken,
         completed: usize = 0,
         stopped: bool = false,
-        pub fn getEnv(self: *const @This()) ex.Env {
+        pub fn getEnv(self: *const @This()) environment.Env {
             return .{ .allocator = t.allocator, .stop_token = self.token, .start_scheduler = .init(ex.InlineScheduler{}) };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+        pub fn setValue(self: *@This(), result: anyerror!Empty) void {
             _ = result catch unreachable;
             self.completed += 1;
         }
@@ -112,12 +117,12 @@ test "parent cancellation reaches active children while joining and while the bo
         }
     };
     inline for (.{ false, true }) |running| {
-        var stop: ex.StopSource = .{};
+        var stop: tokens.StopSource = .{};
         defer stop.deinit();
         var receiver: Capture = .{ .token = stop.token() };
         var work = ex.just(.{}).letAsyncScope(if (running) Job.running else Job.joined, .{});
-        var op: ex.Connection(@TypeOf(work), *Capture) = undefined;
-        ex.connectInto(&op, &work, &receiver);
+        var op: connections.Connection(@TypeOf(work), *Capture) = undefined;
+        connections.connectInto(&op, &work, &receiver);
         op.start();
         try t.expectEqual(0, receiver.completed);
         _ = stop.requestStop();
@@ -143,19 +148,19 @@ test "LWG 4504 join finishes when the last association was released before start
 
 test "environment overlay and unstoppable change only child queries" {
     const Check = struct {
-        fn shielded(child_env: ex.Env) !void {
+        fn shielded(child_env: environment.Env) !void {
             try t.expect(!child_env.stop_token.stopPossible());
             try t.expectEqual(t.failing_allocator.ptr, (try child_env.getSchedulerAllocator()).ptr);
         }
-        fn sibling(child_env: ex.Env) !void {
+        fn sibling(child_env: environment.Env) !void {
             try t.expect(child_env.stop_token.stopRequested());
             try t.expectEqual(t.allocator.ptr, (try child_env.getSchedulerAllocator()).ptr);
         }
     };
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
-    const outer: ex.Env = .{ .stop_token = stop.token(), .allocator = t.allocator };
+    const outer: environment.Env = .{ .stop_token = stop.token(), .allocator = t.allocator };
     const read = ex.readEnv().writeEnv(.{ .scheduler_allocator = t.failing_allocator }).unstoppable();
     // The sibling's token borrows whenAll's stop source until the branch completes.
     const checks = ex.whenAll(.{
@@ -163,7 +168,7 @@ test "environment overlay and unstoppable change only child queries" {
         ex.readEnv().then(Check.sibling, .{}),
     });
     try t.expect((try checks.syncWait(outer)) != null);
-    const sub = ex.just(1).writeEnv(.{ .stop_token = ex.NeverStopToken{} }).unstoppable();
+    const sub = ex.just(1).writeEnv(.{ .stop_token = tokens.NeverStopToken{} }).unstoppable();
     try t.expectEqual(1, (try sub.syncWait(outer)).?[0]);
 }
 
@@ -181,7 +186,7 @@ test "on restores the caller thread, affine shields only the return schedule" {
     const caller = Here.id();
     const work = ex.just(.{}).then(Here.id, .{}).on(pool.getScheduler()).then(Here.check, .{}).then(Here.id, .{});
     try t.expectEqual(caller, (try work.syncWait(.{})).?[0]);
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
     try t.expectEqual(42, (try ex.just(42).affine().syncWait(.{ .stop_token = stop.token() })).?[0]);
@@ -235,6 +240,35 @@ test "bulk policies cover every index once with no per-index allocation" {
     try t.expectError(error.SchedulerStopped, work.syncWait(.{}));
 }
 
+test "sequenced bulk checks stop once per nonempty lane and copies its callback on each round" {
+    const Visit = struct {
+        source: *tokens.StopSource,
+        visits: *usize,
+        index: usize = 0,
+        fn done(visits: *usize) bool {
+            return visits.* >= 9;
+        }
+        pub fn call(self: *@This(), i: usize) !void {
+            if (i != self.index) return error.StaleCallback;
+            self.index += 1;
+            self.visits.* += 1;
+            if (i == 0) _ = self.source.requestStop();
+        }
+    };
+    var source: tokens.StopSource = .{};
+    defer source.deinit();
+    var visits: usize = 0;
+    const options = .{ .stop_token = source.token(), .allocator = t.failing_allocator };
+    const args = .{ .source = &source, .visits = &visits };
+    const work = ex.just(.{}).bulkUnchunked(ex.sequenced, 3, Visit, args);
+    _ = (try work.syncWait(options)).?;
+    try t.expectEqual(3, visits);
+    try t.expectEqual(null, try work.syncWait(options));
+    _ = (try ex.just(.{}).bulkUnchunked(ex.sequenced, 0, Visit, args).syncWait(options)).?;
+    _ = (try work.then(Visit.done, .{&visits}).repeatUntil().syncWait(.{})).?;
+    try t.expectEqual(9, visits);
+}
+
 test "P3481 empty bulk has no calls, and partitions must be nonempty" {
     const Probe = struct {
         fn check(begin: usize, end: usize, calls: *usize) !void {
@@ -274,7 +308,7 @@ test "P3941 affine preserves synchronous sender types without an extra schedulin
     try t.expect((try ex.schedule(ex.InlineScheduler{}).affine().syncWait(closed)) != null);
     // A worker completion still needs the return scheduler.
     try t.expectError(error.SchedulerStopped, ex.schedule(pool.getScheduler()).affine().syncWait(closed));
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
     const shielded = ex.schedule(pool.getScheduler()).unstoppable().affine();
@@ -282,7 +316,7 @@ test "P3941 affine preserves synchronous sender types without an extra schedulin
 }
 
 test "P3887 whenAll forwards stop requests without replacing successful or failed completions" {
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
     const cancelled = .{ .stop_token = stop.token() };
@@ -292,6 +326,39 @@ test "P3887 whenAll forwards stop requests without replacing successful or faile
     try t.expectError(error.Failed, failed.syncWait(cancelled));
     const stopped = ex.whenAll(.{ ex.just(.{}), ex.justStopped(Empty) });
     try t.expectEqual(null, try stopped.syncWait(cancelled));
+}
+
+test "synchronous adaptors do not reserve a second result tuple" {
+    const Probe = struct {
+        pub fn getEnv(_: *@This()) environment.Env {
+            return .{};
+        }
+        pub fn setValue(_: *@This(), _: anytype) void {}
+        pub fn setStopped(_: *@This()) void {}
+
+        fn size(sender: anytype) usize {
+            return @sizeOf(@TypeOf(sender).Operation(*@This()));
+        }
+        fn sizes(comptime T: type) [5]usize {
+            const Call = struct {
+                fn produce() T {
+                    unreachable; // Only the layout is queried.
+                }
+                fn index(_: usize, _: T) void {}
+                fn chunk(_: usize, _: usize, _: T) void {}
+            };
+            // The producer has no slot for T. Any change is adaptor storage.
+            const source = ex.just(.{}).then(Call.produce, .{});
+            return .{
+                size(source.retire().retire()),
+                size(source.continuesOn(ex.InlineScheduler{})),
+                size(source.withStopToken(.{})),
+                size(source.bulkChunked(ex.sequenced, 2, Call.chunk, .{})),
+                size(source.bulkUnchunked(ex.sequenced, 2, Call.index, .{})),
+            };
+        }
+    };
+    try t.expectEqual(Probe.sizes(usize), Probe.sizes(struct { bytes: []const u8, allocator: std.mem.Allocator }));
 }
 
 test "P3373 let factories share child storage for independent cleanup-free values" {
@@ -306,10 +373,10 @@ test "P3373 let factories share child storage for independent cleanup-free value
     const input: Big = @splat(1);
     const work = ex.just(input).letValue(Work.next, .{});
     const Receiver = struct {
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{};
         }
-        pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{Big})) void {}
+        pub fn setValue(_: *@This(), _: anyerror!ex.Values(.{Big})) void {}
         pub fn setStopped(_: *@This()) void {}
     };
     const Operation = @TypeOf(work).Operation(*Receiver);
@@ -327,7 +394,7 @@ test "readEnv affine exposes the live wait scheduler until submitted work drains
             const self: *@This() = @fieldParentPtr("task", task);
             self.done = true;
         }
-        fn enqueue(self: *@This(), context: ex.Env) !void {
+        fn enqueue(self: *@This(), context: environment.Env) !void {
             try (try context.getStartScheduler()).submit(&self.task);
         }
     };
@@ -343,11 +410,13 @@ test "readEnv affine exposes the live wait scheduler until submitted work drains
 test "synchronous worker completion still needs affine to restore the caller" {
     const Worker = struct {
         pub const Values = ex.Values(.{std.Thread.Id});
-        pub const completion_behaviour: ex.CompletionBehaviour = .synchronous;
+        pub const CompletionBehavior = struct {
+            pub const timing: behavior.Timing = .synchronous;
+        };
 
         pub fn Operation(comptime R: type) type {
             return struct {
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: ex.execution.receiver.Receiver(Values, R),
                 result: Values = undefined,
                 pub fn start(self: *@This()) void {
                     const worker = std.Thread.spawn(.{}, run, .{self}) catch |err| return self.receiver.setValue(err);
@@ -355,7 +424,7 @@ test "synchronous worker completion still needs affine to restore the caller" {
                 }
                 fn run(self: *@This()) void {
                     self.result = .{std.Thread.getCurrentId()};
-                    self.receiver.setValue(&self.result);
+                    self.receiver.setValue(self.result);
                 }
             };
         }
@@ -372,15 +441,26 @@ test "synchronous worker completion still needs affine to restore the caller" {
             return remaining.* == 0;
         }
     };
-    const worker = ex.asSender(Worker{});
-    try t.expectEqual(ex.CompletionBehaviour.synchronous, ex.getCompletionBehaviour(@TypeOf(worker), ex.Env));
+    const worker = fluent.asSender(Worker{});
+    try t.expectEqual(.synchronous, behavior.timing(@TypeOf(worker), environment.Env));
+    try t.expect(!behavior.isInline(@TypeOf(worker), environment.Env));
     const work = worker.affine().then(Worker.resumed, .{});
     try t.expectEqual(std.Thread.getCurrentId(), (try work.syncWait(.{})).?[0]);
     var remaining: usize = 3;
     _ = try worker.then(Worker.tick, .{&remaining}).repeatUntil().syncWait(.{});
     try t.expectEqual(0, remaining);
+    var outer: tokens.StopSource = .{};
+    defer outer.deinit();
+    var added: tokens.StopSource = .{};
+    defer added.deinit();
+    const merged = worker.withStopToken(added.token());
+    try t.expectEqual(.synchronous, behavior.timing(@TypeOf(merged), environment.Env));
+    try t.expect(!behavior.isInline(@TypeOf(merged), environment.Env));
+    remaining = 3;
+    _ = try merged.then(Worker.tick, .{&remaining}).repeatUntil().syncWait(.{ .stop_token = outer.token() });
+    try t.expectEqual(0, remaining);
     const joined = ex.whenAll(.{ worker, ex.just(.{}) });
-    try t.expectEqual(ex.CompletionBehaviour.inline_completion, ex.getCompletionBehaviour(@TypeOf(joined), ex.Env));
+    try t.expect(behavior.isInline(@TypeOf(joined), environment.Env));
     try t.expectEqual(std.Thread.getCurrentId(), (try joined.then(Worker.resumed, .{}).syncWait(.{})).?[0]);
 }
 

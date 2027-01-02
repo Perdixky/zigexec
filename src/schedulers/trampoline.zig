@@ -2,7 +2,7 @@
 //! Nested submissions run inline within the outermost scheduler's limits, then
 //! enter a FIFO drained before that outermost submit returns. This is not an
 //! event loop: an infinite synchronous repeat can monopolize the calling thread.
-const std = @import("std");
+const check_submissions = @import("builtin").optimize.runtimeSafety();
 const Task = @import("../detail/task.zig").Task;
 const scheduled = @import("../detail/scheduled.zig");
 
@@ -32,11 +32,11 @@ pub const TrampolineScheduler = struct {
 
     /// Counts this thread's submit() calls in safety-checked builds so tests can
     /// assert that synchronous chains do not pay a hop per round. Zero otherwise.
-    threadlocal var submission_count: if (std.debug.runtime_safety) usize else void =
-        if (std.debug.runtime_safety) 0 else {};
+    threadlocal var submission_count: if (check_submissions) usize else void =
+        if (check_submissions) 0 else {};
 
     pub fn submissions() usize {
-        return if (std.debug.runtime_safety) submission_count else 0;
+        return if (check_submissions) submission_count else 0;
     }
 
     /// Detach any enclosing trampoline while entering a blocking wait (such as
@@ -56,7 +56,7 @@ pub const TrampolineScheduler = struct {
         return scheduled.schedule(self);
     }
     pub fn submit(self: TrampolineScheduler, task: *Task) void {
-        if (std.debug.runtime_safety) submission_count += 1;
+        if (check_submissions) submission_count += 1;
         if (current) |state| {
             const address = @intFromPtr(&task);
             const distance = @max(address, state.origin) - @min(address, state.origin);

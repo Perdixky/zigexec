@@ -1,10 +1,15 @@
 const std = @import("std");
+const contract = @import("protocol.zig");
 const fluent = @import("../execution/sender.zig");
 const ScheduleTask = @import("../detail/task.zig").Task;
 const TrampolineScheduler = @import("../schedulers/trampoline.zig").TrampolineScheduler;
 const io = @import("../io/root.zig");
 const time = @import("../time/root.zig");
-const core = @import("../execution/protocol.zig");
+const completions = @import("../protocol/completion.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const receivers = @import("../execution/receiver.zig");
 const os = @import("../os/linux.zig");
 const candidates = @import("candidates.zig");
 const connection = @import("connection.zig");
@@ -53,7 +58,7 @@ fn compatible(preference: Preference, present: bool) bool {
 }
 
 pub fn Preconnection(comptime F: type) type {
-    const stream = F.transport == .reliable_stream;
+    const stream = contract.isStream(F);
     const has_tls = stream and tls.available();
     return struct {
         options: Options,
@@ -91,11 +96,11 @@ pub fn Preconnection(comptime F: type) type {
         pub fn resolve(self: Self, context: anytype, options: candidates.Options) Resolve(@TypeOf(context)) {
             return candidates.resolve(context, self.options.remote orelse self.options.local, options);
         }
-        /// Resource-owning sender yielding a borrowed ConnectionView; closes asynchronously on cleanup.
+        /// Transfer a stable socket handle to the receiver.
         pub fn initiate(self: Self, context: anytype, options: InitiateOptions) Initiate(@TypeOf(context)) {
             return fluent.asSender(Open(@TypeOf(context), false, true){ .config = self, .context = context, .output = {}, .options = options });
         }
-        /// Resource-owning sender yielding a borrowed ListenerView; closes asynchronously on cleanup.
+        /// Transfer a stable socket handle to the receiver.
         pub fn listen(self: Self, context: anytype, options: ListenOptions) Listen(@TypeOf(context)) {
             return fluent.asSender(Open(@TypeOf(context), true, true){ .config = self, .context = context, .output = {}, .options = options });
         }
@@ -127,7 +132,7 @@ pub fn Preconnection(comptime F: type) type {
 
         fn Open(comptime C: type, comptime listening: bool, comptime owned: bool) type {
             const Owner = if (listening) Listener(C) else Connection(C);
-            const View = Owner.View;
+            const View = @import("../io/resource.zig").Handle(Owner, Owner.View);
             const ResultValues = if (owned) @Tuple(&.{View}) else Empty;
             const Binding = union(enum) { next_remote, bind: ?Address };
             return struct {
@@ -144,17 +149,12 @@ pub fn Preconnection(comptime F: type) type {
                     const Handshake = time.WithOptionalDeadline(C, tls.Drive(C));
                     return struct {
                         sender: Sender,
-                        receiver: core.TypedReceiver(ResultValues, R),
-                        owner: if (owned) Owner else void = if (owned) .{} else {},
-                        opened: if (owned) bool else void = if (owned) false else {},
-                        result: if (owned) ResultValues else void = undefined,
-                        close_after: if (owned) core.CleanupContinuation else void = if (owned) .noop else {},
-                        pending_result: core.Completion(Empty) = undefined,
+                        receiver: receivers.Receiver(ResultValues, R),
+                        pending_result: completions.Completion(Empty) = undefined,
                         child: union {
-                            resolver: core.OperationOf(ResolveOp, ResolveReceiver),
-                            connect: if (!listening) core.OperationOf(Connect, ConnectReceiver) else void,
-                            handshake: if (!listening and has_tls) core.OperationOf(Handshake, HandshakeReceiver) else void,
-                            close: if (owned) core.OperationOf(Owner.Close, CloseReceiver) else void,
+                            resolver: operation_contract.ChildOf(ResolveOp, ResolveReceiver),
+                            connect: if (!listening) operation_contract.ChildOf(Connect, ConnectReceiver) else void,
+                            handshake: if (!listening and has_tls) operation_contract.ChildOf(Handshake, HandshakeReceiver) else void,
                         } = undefined,
                         list: ?candidates.Addresses = null,
                         local_list: if (!listening) ?candidates.Addresses else void = if (!listening) null else {},
@@ -171,10 +171,7 @@ pub fn Preconnection(comptime F: type) type {
                         eligible: bool = false,
                         const Op = @This();
 
-                        fn targetOwner(self: *Op) *Owner {
-                            return if (comptime owned) &self.owner else self.sender.output;
-                        }
-                        pub fn getEnv(self: *Op) core.EnvOf(R) {
+                        pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                             return self.receiver.getEnv();
                         }
                         pub fn start(self: *Op) void {
@@ -205,32 +202,8 @@ pub fn Preconnection(comptime F: type) type {
                             };
                             self.remoteReady();
                         }
-                        // Only a locally owned socket requires an asynchronous close.
-                        pub const needs_cleanup = owned;
-                        pub const reset = if (owned) resetOwned else rewind;
-                        fn rewind(self: *Op) void {
+                        pub fn reset(self: *Op) void {
                             self.* = .{ .sender = self.sender, .receiver = self.receiver };
-                        }
-                        fn resetOwned(self: *Op, after: core.CleanupContinuation) void {
-                            self.index = 0;
-                            self.eligible = false;
-                            self.list = null;
-                            if (comptime !listening) {
-                                self.local_list = null;
-                                self.binding_index = 0;
-                                self.resolving_local = false;
-                            }
-                            if (comptime has_tls) self.secure = null;
-                            self.deinitAsync(after);
-                        }
-                        pub fn deinitAsync(self: *Op, continuation: anytype) void {
-                            if (comptime !owned) return continuation.run();
-                            if (!self.opened) return continuation.run();
-                            self.opened = false;
-                            self.close_after = core.CleanupContinuation.fromValue(continuation);
-                            self.child = .{ .close = undefined };
-                            core.connectChild(&self.child.close, self.owner.close(), CloseReceiver{ .op = self });
-                            self.child.close.start();
                         }
                         fn remoteReady(self: *Op) void {
                             if (self.target == .address) {
@@ -243,7 +216,7 @@ pub fn Preconnection(comptime F: type) type {
                             const s = self.sender;
                             const resolve_sender = candidates.resolve(s.context, target, .{ .worker = s.options.worker, .deadline = s.options.deadline });
                             self.child = .{ .resolver = undefined };
-                            core.connectChild(&self.child.resolver, resolve_sender, ResolveReceiver{ .op = self });
+                            receivers.connectChild(&self.child.resolver, resolve_sender, ResolveReceiver{ .op = self });
                             self.child.resolver.start();
                         }
                         fn expired(self: *Op) bool {
@@ -315,7 +288,7 @@ pub fn Preconnection(comptime F: type) type {
                             const s = self.sender;
                             const sender = io.connect(s.context, self.fd, @ptrCast(self.encoded.ptr()), self.encoded.len);
                             self.child = .{ .connect = undefined };
-                            core.connectChild(&self.child.connect, time.withOptionalDeadline(s.context, sender, s.options.deadline), ConnectReceiver{ .op = self });
+                            receivers.connectChild(&self.child.connect, time.withOptionalDeadline(s.context, sender, s.options.deadline), ConnectReceiver{ .op = self });
                             self.child.connect.start();
                         }
                         fn connected(self: *Op) void {
@@ -330,19 +303,22 @@ pub fn Preconnection(comptime F: type) type {
                             self.session = tls.Session.init(secure, self.fd, self.target, alpn) catch |err| return self.finish(.{ .err = err });
                             const handshake = tls.drive(s.context, &self.session.?, .handshake);
                             self.child = .{ .handshake = undefined };
-                            core.connectChild(&self.child.handshake, time.withOptionalDeadline(s.context, handshake, s.options.deadline), HandshakeReceiver{ .op = self });
+                            receivers.connectChild(&self.child.handshake, time.withOptionalDeadline(s.context, handshake, s.options.deadline), HandshakeReceiver{ .op = self });
                             self.child.handshake.start();
                         }
                         fn promote(self: *Op) void {
                             if (self.getEnv().stop_token.stopRequested()) return self.finish(.stopped);
                             if (self.expired()) return self.finish(.{ .err = error.TimedOut });
                             const s = self.sender;
-                            const out_owner = self.targetOwner();
+                            const allocator = if (owned or !listening or !stream)
+                                self.getEnv().getAllocator() catch |err| return self.finish(.{ .err = err })
+                            else {};
+                            const handle = if (owned) View.init(allocator) catch |err| return self.finish(.{ .err = err }) else {};
+                            const out_owner = if (owned) handle.ptr.? else self.sender.output;
                             if (comptime listening and stream) {
                                 listener.installStreamSlot(out_owner, s.context, self.fd, s.config.framer, if (comptime has_tls) self.secure else null, s.options.handshake_timeout_ns);
                                 if (comptime has_tls) self.secure = null;
                             } else {
-                                const allocator = self.getEnv().getAllocator() catch |err| return self.finish(.{ .err = err });
                                 if (comptime listening) {
                                     listener.installDatagramSlot(out_owner, s.context, self.fd, s.config.framer, allocator);
                                 } else {
@@ -352,8 +328,7 @@ pub fn Preconnection(comptime F: type) type {
                             }
                             self.fd = -1;
                             if (comptime owned) {
-                                self.opened = true;
-                                self.finish(.{ .value = .{self.owner.view()} });
+                                self.finish(.{ .value = .{handle} });
                             } else {
                                 self.finish(.{ .value = .{} });
                             }
@@ -366,7 +341,7 @@ pub fn Preconnection(comptime F: type) type {
                             if (self.fd >= 0) os.close(self.fd) catch {};
                             self.fd = -1;
                         }
-                        fn finish(self: *Op, result: core.Completion(ResultValues)) void {
+                        fn finish(self: *Op, result: completions.Completion(ResultValues)) void {
                             self.closeCandidate();
                             if (comptime has_tls) if (self.secure) |*secure| secure.deinit();
                             if (self.list) |*list| list.deinit();
@@ -376,13 +351,7 @@ pub fn Preconnection(comptime F: type) type {
                                     if (comptime listening) listener.abandonSlot(self.sender.output) else connection.abandonSlot(self.sender.output);
                                 }
                             }
-                            if (comptime owned) {
-                                if (result == .value) {
-                                    self.result = result.value;
-                                    return self.receiver.setValue(&self.result);
-                                }
-                            }
-                            self.receiver.complete(&result);
+                            self.receiver.complete(result);
                         }
                         fn fatal(err: anyerror) bool {
                             return switch (err) {
@@ -390,42 +359,32 @@ pub fn Preconnection(comptime F: type) type {
                                 else => false,
                             };
                         }
-                        const CloseReceiver = if (!owned) void else struct {
-                            op: *Op,
-                            pub fn getEnv(_: @This()) core.UnstoppableEnv {
-                                return .{};
-                            }
-                            pub fn setValue(self: @This(), _: anyerror!*const Empty) void {
-                                const after = self.op.close_after;
-                                after.run();
-                            }
-                            pub fn setStopped(_: @This()) void {
-                                unreachable;
-                            }
-                        };
                         const ResolveReceiver = struct {
                             op: *Op,
-                            pub fn getEnv(self: @This()) core.EnvOf(R) {
+                            pub fn getEnv(self: @This()) receiver_contract.EnvOf(R) {
                                 return self.op.getEnv();
                             }
-                            pub fn setValue(self: @This(), result: anyerror!*const ResolveOp.Values) void {
+                            pub fn setValue(self: @This(), result: anyerror!ResolveOp.Values) void {
                                 const values = result catch |err| {
                                     self.op.pending_result = .{ .err = err };
-                                    core.cleanupOperation(&self.op.child.resolver, core.CleanupContinuation.init(self.op, onResolved));
+                                    lifetime.cleanupOperation(&self.op.child.resolver);
+                                    self.op.onResolved();
                                     return;
                                 };
-                                const addresses = values[0].take() catch unreachable;
+                                const addresses = values[0];
                                 if (comptime !listening) {
                                     if (self.op.resolving_local) self.op.local_list = addresses else self.op.list = addresses;
                                 } else {
                                     self.op.list = addresses;
                                 }
                                 self.op.pending_result = .{ .value = .{} };
-                                core.cleanupOperation(&self.op.child.resolver, core.CleanupContinuation.init(self.op, onResolved));
+                                lifetime.cleanupOperation(&self.op.child.resolver);
+                                self.op.onResolved();
                             }
                             pub fn setStopped(self: @This()) void {
                                 self.op.pending_result = .stopped;
-                                core.cleanupOperation(&self.op.child.resolver, core.CleanupContinuation.init(self.op, onResolved));
+                                lifetime.cleanupOperation(&self.op.child.resolver);
+                                self.op.onResolved();
                             }
                         };
                         fn onResolved(self: *Op) void {
@@ -442,19 +401,20 @@ pub fn Preconnection(comptime F: type) type {
                         }
                         const ConnectReceiver = struct {
                             op: *Op,
-                            pub fn getEnv(self: @This()) core.EnvOf(R) {
+                            pub fn getEnv(self: @This()) receiver_contract.EnvOf(R) {
                                 return self.op.getEnv();
                             }
-                            pub fn setValue(self: @This(), result: anyerror!*const Empty) void {
+                            pub fn setValue(self: @This(), result: anyerror!Empty) void {
                                 _ = result catch |err| return self.retire(.{ .err = err });
                                 self.retire(.{ .value = .{} });
                             }
                             pub fn setStopped(self: @This()) void {
                                 self.retire(.stopped);
                             }
-                            fn retire(self: @This(), result: core.Completion(Empty)) void {
+                            fn retire(self: @This(), result: completions.Completion(Empty)) void {
                                 self.op.pending_result = result;
-                                core.cleanupOperation(&self.op.child.connect, core.CleanupContinuation.init(self.op, onConnected));
+                                lifetime.cleanupOperation(&self.op.child.connect);
+                                self.op.onConnected();
                             }
                         };
                         fn onConnected(self: *Op) void {
@@ -470,19 +430,20 @@ pub fn Preconnection(comptime F: type) type {
                         }
                         const HandshakeReceiver = struct {
                             op: *Op,
-                            pub fn getEnv(self: @This()) core.EnvOf(R) {
+                            pub fn getEnv(self: @This()) receiver_contract.EnvOf(R) {
                                 return self.op.getEnv();
                             }
-                            pub fn setValue(self: @This(), result: anyerror!*const tls.Drive(C).Values) void {
+                            pub fn setValue(self: @This(), result: anyerror!tls.Drive(C).Values) void {
                                 _ = result catch |err| return self.retire(.{ .err = err });
                                 self.retire(.{ .value = .{} });
                             }
                             pub fn setStopped(self: @This()) void {
                                 self.retire(.stopped);
                             }
-                            fn retire(self: @This(), result: core.Completion(Empty)) void {
+                            fn retire(self: @This(), result: completions.Completion(Empty)) void {
                                 self.op.pending_result = result;
-                                core.cleanupOperation(&self.op.child.handshake, core.CleanupContinuation.init(self.op, onHandshaken));
+                                lifetime.cleanupOperation(&self.op.child.handshake);
+                                self.op.onHandshaken();
                             }
                         };
                         fn onHandshaken(self: *Op) void {

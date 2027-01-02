@@ -1,9 +1,13 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const tokens = ex.protocol.stop_token;
+const connections = ex.execution.connect;
+const fluent = ex.execution.sender;
 const t = std.testing;
 const support = @import("support.zig");
 const Empty = support.Empty;
-const alloc_env: ex.Env = .{ .allocator = t.allocator };
+const alloc_env: environment.Env = .{ .allocator = t.allocator };
 
 fn double(v: i64) i64 {
     return v * 2;
@@ -64,17 +68,17 @@ test "spawnFuture forwards consumer stop token and supports abandoning via deini
     {
         var scope: ex.CountingScope = .{};
         defer scope.deinit();
-        var consumer_stop: ex.StopSource = .{};
+        var consumer_stop: tokens.StopSource = .{};
         defer consumer_stop.deinit();
         var entered: support.Event = .{};
 
         const fut = try ex.spawnFuture(
-            ex.asSender(support.AwaitStop{ .entered = &entered }).startsOn(pool.getScheduler()),
+            fluent.asSender(support.AwaitStop{ .entered = &entered }).startsOn(pool.getScheduler()),
             scope.getToken(),
             alloc_env,
         );
         const Stopper = struct {
-            fn run(ev: *support.Event, s: *ex.StopSource) void {
+            fn run(ev: *support.Event, s: *tokens.StopSource) void {
                 ev.wait();
                 _ = s.requestStop();
             }
@@ -90,7 +94,7 @@ test "spawnFuture forwards consumer stop token and supports abandoning via deini
         var scope: ex.CountingScope = .{};
         defer scope.deinit();
         var fut = try ex.spawnFuture(
-            ex.asSender(support.AwaitStop{}).startsOn(pool.getScheduler()),
+            fluent.asSender(support.AwaitStop{}).startsOn(pool.getScheduler()),
             scope.getToken(),
             alloc_env,
         );
@@ -110,12 +114,12 @@ test "a consumed future stops on the next start" {
 
 test "LWG 4540 observer cancels promptly while the scope still owns uncooperative work" {
     const Capture = struct {
-        token: ex.StopToken,
+        token: tokens.StopToken,
         stops: usize = 0,
-        pub fn getEnv(self: *@This()) ex.Env {
+        pub fn getEnv(self: *@This()) environment.Env {
             return .{ .stop_token = self.token };
         }
-        pub fn setValue(_: *@This(), _: anyerror!*const Empty) void {
+        pub fn setValue(_: *@This(), _: anyerror!Empty) void {
             unreachable;
         }
         pub fn setStopped(self: *@This()) void {
@@ -125,14 +129,14 @@ test "LWG 4540 observer cancels promptly while the scope still owns uncooperativ
     for ([_]bool{ false, true }) |pre| {
         var scope: ex.CountingScope = .{};
         defer scope.deinit();
-        var stop: ex.StopSource = .{};
+        var stop: tokens.StopSource = .{};
         defer stop.deinit();
         var loop: ex.RunLoop = .{};
         const work = loop.getScheduler().schedule().unstoppable();
         var future = try ex.spawnFuture(work, scope.getToken(), alloc_env);
         var observer: Capture = .{ .token = stop.token() };
-        var op: ex.Connection(@TypeOf(future), *Capture) = undefined;
-        ex.connectInto(&op, &future, &observer);
+        var op: connections.Connection(@TypeOf(future), *Capture) = undefined;
+        connections.connectInto(&op, &future, &observer);
         try t.expectEqual(null, future.inner.control);
         future.deinit();
         if (pre) _ = stop.requestStop();
@@ -152,7 +156,7 @@ test "LWG 4540 observer cancels promptly while the scope still owns uncooperativ
 test "LWG 4540 a ready result wins over an observer's prior stop" {
     var scope: ex.SimpleCountingScope = .{};
     defer scope.deinit();
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
     const task = try ex.spawnFuture(ex.just(42), scope.getToken(), alloc_env);
@@ -170,7 +174,7 @@ test "cancelled observer discards a late owned result exactly once before join" 
     };
     var scope: ex.CountingScope = .{};
     defer scope.deinit();
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     var released: usize = 0;
     var loop: ex.RunLoop = .{};

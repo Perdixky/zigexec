@@ -1,5 +1,10 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const tokens = ex.protocol.stop_token;
+const connections = ex.execution.connect;
+const receivers = ex.execution.receiver;
+const fluent = ex.execution.sender;
 const support = @import("support.zig");
 const t = std.testing;
 const Channel = enum { value, err, stopped };
@@ -14,18 +19,19 @@ fn destroyOnCompletion(input: anytype, comptime expected: Channel) !void {
         channel: Channel = undefined,
     };
     const Node = struct {
-        operation: ex.Connection(S, *@This()) = undefined,
+        operation: connections.Connection(S, *@This()) = undefined,
         signal: *Signal,
-        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+        pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
             return .{ .allocator = t.allocator };
         }
         fn finish(self: *@This(), channel: Channel) void {
             const signal = self.signal;
             signal.channel = channel;
+            ex.execution.cleanup.cleanupOperation(&self.operation);
             t.allocator.destroy(self);
             signal.done.set();
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const S.Values) void {
+        pub fn setValue(self: *@This(), result: anyerror!S.Values) void {
             _ = result catch return self.finish(.err);
             self.finish(.value);
         }
@@ -36,7 +42,7 @@ fn destroyOnCompletion(input: anytype, comptime expected: Channel) !void {
     var signal: Signal = .{};
     const node = try t.allocator.create(Node);
     node.* = .{ .signal = &signal };
-    ex.connectInto(&node.operation, &sender, node);
+    connections.connectInto(&node.operation, &sender, node);
     node.operation.start();
     signal.done.wait();
     try t.expectEqual(expected, signal.channel);
@@ -72,7 +78,7 @@ test "another thread may complete and destroy an operation before start returns"
         pub const Values = ex.Values(.{});
         pub fn Operation(comptime R: type) type {
             return struct {
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 pub fn start(self: *@This()) void {
                     const worker = std.Thread.spawn(.{}, run, .{self}) catch |err|
                         return self.receiver.setValue(err);
@@ -80,7 +86,7 @@ test "another thread may complete and destroy an operation before start returns"
                     worker.join();
                 }
                 fn run(self: *@This()) void {
-                    self.receiver.setValue(&.{});
+                    self.receiver.setValue(.{});
                 }
             };
         }
@@ -88,46 +94,46 @@ test "another thread may complete and destroy an operation before start returns"
             out.* = .{ .receiver = .init(receiver) };
         }
     };
-    try destroyOnCompletion(ex.asSender(Source{}), .value);
+    try destroyOnCompletion(fluent.asSender(Source{}), .value);
 }
 
 test "typed never-stop environment eliminates I/O callback storage through adaptors" {
     const Static = struct {
-        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+        pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
             return .{};
         }
-        pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{usize})) void {}
+        pub fn setValue(_: *@This(), _: anyerror!ex.Values(.{usize})) void {}
         pub fn setStopped(_: *@This()) void {}
     };
     const Dynamic = struct {
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{};
         }
-        pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{usize})) void {}
+        pub fn setValue(_: *@This(), _: anyerror!ex.Values(.{usize})) void {}
         pub fn setStopped(_: *@This()) void {}
     };
     var backend: @import("io.zig").Backend = .{};
     var sender = ex.io.writeSome(&backend, 1, "abc", 0).continuesOn(ex.InlineScheduler{});
     const A = @TypeOf(sender).Operation(*Static);
     const B = @TypeOf(sender).Operation(*Dynamic);
-    try t.expectEqual(0, @sizeOf(ex.StopCallbackFor(*Static)));
-    try t.expect(@sizeOf(B) >= @sizeOf(A) + @sizeOf(ex.StopCallback));
+    try t.expectEqual(0, @sizeOf(receivers.StopCallbackFor(*Static)));
+    try t.expect(@sizeOf(B) >= @sizeOf(A) + @sizeOf(tokens.StopCallback));
     var receiver: Static = .{};
-    var operation: ex.Connection(@TypeOf(sender), *Static) = undefined;
-    ex.connectInto(&operation, &sender, &receiver);
+    var operation: connections.Connection(@TypeOf(sender), *Static) = undefined;
+    connections.connectInto(&operation, &sender, &receiver);
     operation.start();
     try t.expectEqual(1, backend.calls);
 }
 
 test "literal stop tokens keep environment convenience compatible" {
-    const env: ex.Env = .{};
+    const env: environment.Env = .{};
     const dynamic = env.withStopToken(.{});
-    try t.expectEqual(ex.Env, @TypeOf(dynamic));
+    try t.expectEqual(environment.Env, @TypeOf(dynamic));
     try t.expect(!dynamic.stop_token.stopPossible());
-    const static = env.withStopToken(ex.NeverStopToken{});
-    try t.expectEqual(ex.UnstoppableEnv, @TypeOf(static));
+    const static = env.withStopToken(tokens.NeverStopToken{});
+    try t.expectEqual(environment.UnstoppableEnv, @TypeOf(static));
     try t.expectEqual(42, (try ex.just(42).syncWait(.{ .stop_token = .{} })).?[0]);
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
     try t.expectEqual(null, try ex.schedule(ex.InlineScheduler{}).syncWait(.{ .stop_token = .{ .source = &stop } }));
@@ -135,18 +141,17 @@ test "literal stop tokens keep environment convenience compatible" {
 
 const Checked = struct {
     pub const Values = ex.Values(.{i32});
-    pub const Result = error{Invalid}!ex.ValueRef(Values);
+    pub const Result = error{Invalid}!Values;
     mode: Channel,
 
     pub fn Operation(comptime R: type) type {
         return struct {
-            receiver: ex.TypedReceiver(Values, R),
+            receiver: receivers.Receiver(Values, R),
             mode: Channel,
-            output: Values = .{42},
 
             pub fn start(self: *@This()) void {
                 const result: Result = switch (self.mode) {
-                    .value => &self.output,
+                    .value => .{42},
                     .err => error.Invalid,
                     .stopped => return self.receiver.setStopped(),
                 };
@@ -159,21 +164,49 @@ const Checked = struct {
     }
 };
 
-test "one typed error union reaches the receiver through deferred delivery" {
+test "a generic receiver gets the success tuple and the exact error set by value" {
+    const Capture = struct {
+        number: i32 = 0,
+        failed: bool = false,
+        pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
+            return .{};
+        }
+        pub fn setValue(self: *@This(), result: anytype) void {
+            const Result = @TypeOf(result);
+            comptime std.safety.assert(Result == error{}!Checked.Values or Result == Checked.Result);
+            if (result) |values| {
+                self.number = values[0];
+            } else |err| {
+                self.failed = err == error.Invalid;
+            }
+        }
+    };
+    var capture: Capture = .{};
+    const receiver = receivers.Receiver(Checked.Values, *Capture).init(&capture);
+    receiver.setValue(.{42});
+    try t.expectEqual(42, capture.number);
+    const success: Checked.Result = .{43};
+    receiver.setValue(success);
+    try t.expectEqual(43, capture.number);
+    receiver.setValue(error.Invalid);
+    try t.expect(capture.failed);
+}
+
+test "one typed error union reaches the receiver through inline and queued delivery" {
     const Receiver = struct {
         count: usize = 0,
         outcome: ?Channel = null,
-        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+        pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
             return .{};
         }
-        pub fn setValue(self: *@This(), result: Checked.Result) void {
+        pub fn setValue(self: *@This(), result: error{ Invalid, SchedulerStopped }!Checked.Values) void {
             self.count += 1;
             const values = result catch |err| {
-                std.debug.assert(err == error.Invalid);
+                std.safety.assert(err == error.Invalid);
                 self.outcome = .err;
                 return;
             };
-            std.debug.assert(values[0] == 42);
+            std.safety.assert(values[0] == 42);
             self.outcome = .value;
         }
         pub fn setStopped(self: *@This()) void {
@@ -182,13 +215,21 @@ test "one typed error union reaches the receiver through deferred delivery" {
         }
     };
     for ([_]Channel{ .value, .err, .stopped }) |mode| {
-        var work = ex.asSender(Checked{ .mode = mode }).continuesOn(ex.InlineScheduler{}).retire();
-        var receiver: Receiver = .{};
-        var op: ex.Connection(@TypeOf(work), *Receiver) = undefined;
-        ex.connectInto(&op, &work, &receiver);
-        op.start();
-        try t.expectEqual(1, receiver.count);
-        try t.expectEqual(mode, receiver.outcome.?);
-        ex.cleanupOperation(&op, ex.CleanupContinuation.noop);
+        var loop: ex.RunLoop = .{};
+        inline for (.{ ex.InlineScheduler{}, loop.getScheduler() }) |scheduler| {
+            var work = fluent.asSender(Checked{ .mode = mode }).continuesOn(scheduler).retire();
+            var receiver: Receiver = .{};
+            var op: connections.Connection(@TypeOf(work), *Receiver) = undefined;
+            connections.connectInto(&op, &work, &receiver);
+            op.start();
+            if (@TypeOf(scheduler) == ex.RunLoop.Scheduler) {
+                try t.expectEqual(0, receiver.count);
+                loop.finish();
+                loop.run();
+            }
+            try t.expectEqual(1, receiver.count);
+            try t.expectEqual(mode, receiver.outcome.?);
+            ex.execution.cleanup.cleanupOperation(&op);
+        }
     }
 }

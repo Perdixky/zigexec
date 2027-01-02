@@ -1,42 +1,57 @@
-const behaviour = @import("../detail/completion_behaviour.zig");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const StartScheduler = @import("../schedulers/start_scheduler.zig");
-const protocol = @import("../execution/protocol.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const scheduler_contract = @import("../protocol/scheduler.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const receivers = @import("../execution/receiver.zig");
+const environment = @import("../protocol/environment.zig");
 
 pub fn StartsOn(comptime Scheduler: type, comptime S: type) type {
-    const is_pointer = @typeInfo(Scheduler) == .pointer;
-    const SchedulerContainer = if (is_pointer) @typeInfo(Scheduler).pointer.child else Scheduler;
-    const Scheduled = @typeInfo(@TypeOf(SchedulerContainer.schedule)).@"fn".return_type orelse @TypeOf(@as(Scheduler, undefined).schedule());
-    const has_submit = switch (@typeInfo(SchedulerContainer)) {
-        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(SchedulerContainer, "submit"),
-        else => false,
-    };
+    const Scheduled = scheduler_contract.ScheduleOf(Scheduler);
+    const has_submit = scheduler_contract.hasSubmit(Scheduler);
     return struct {
         scheduler: Scheduler,
         sender: S,
         pub const Values = S.Values;
-        pub fn getCompletionBehaviour(comptime E: type) behaviour.CompletionBehaviour {
-            return behaviour.chain(&.{ Scheduled, S }, E);
+        pub const CompletionBehavior = behavior.Routes(Route, topology);
+        fn Inner(comptime E: type) type {
+            return if (has_submit) environment.WithScheduler(E, StartScheduler.Handle(Scheduler)) else E;
+        }
+        fn topology(comptime E: type) behavior.Topology {
+            return if (behavior.topology(Scheduled, E) == .dynamic) .dynamic else behavior.topology(S, Inner(E));
+        }
+        fn Route(comptime E: type, comptime out: behavior.Channel) type {
+            const next = behavior.Follow(behavior.ChannelOf(Scheduled, E, .value), behavior.ChannelOf(S, Inner(E), out));
+            if (out == .value) return next;
+            return behavior.Either(behavior.ChannelOf(Scheduled, E, out), next);
         }
         const Self = @This();
         pub fn Operation(comptime R: type) type {
             return struct {
-                pub const deinit_children = .{ "child", "scheduled" };
-                deinit_state: protocol.DeinitStorage(.{ protocol.OperationOf(S, if (has_submit) ChildReceiver else protocol.TypedReceiver(Values, R)), protocol.OperationOf(Scheduled, *Op) }) = .{},
                 scheduler: if (has_submit) Scheduler else void = if (has_submit) undefined else {},
-                receiver: protocol.TypedReceiver(Values, R),
-                scheduled: protocol.OperationOf(Scheduled, *Op) = undefined,
-                child: protocol.OperationOf(S, if (has_submit) ChildReceiver else protocol.TypedReceiver(Values, R)) = undefined,
-                started: StartGuard = .{},
+                receiver: receivers.Receiver(Values, R),
+                scheduled: ScheduledOp = undefined,
+                child: ChildOp = undefined,
                 const Op = @This();
-                pub const __zigexec_repeated = protocol.isRepeated(R);
+                const ChildOp = operation_contract.ChildOf(S, if (has_submit) ChildReceiver else receivers.Receiver(Values, R));
+                const ScheduledOp = operation_contract.ChildOf(Scheduled, *Op);
+                const Parts = @Tuple(&.{ *ChildOp, *ScheduledOp });
+                pub const __zigexec_repeated = receivers.isRepeated(R);
+                pub const deinit = if (operation_contract.hasDeinit(ChildOp) or operation_contract.hasDeinit(ScheduledOp)) releaseChildren else null;
+                pub const reset = if (operation_contract.hasReset(ChildOp) or operation_contract.hasReset(ScheduledOp)) resetChildren else null;
+                fn releaseChildren(self: *Op) lifetime.DeinitAllResult(Parts) {
+                    return lifetime.cleanupOperations(.{ &self.child, &self.scheduled });
+                }
+                fn resetChildren(self: *Op) lifetime.ResetAllResult(Parts) {
+                    return lifetime.resetOperations(.{ &self.child, &self.scheduled });
+                }
+
                 const ChildReceiver = struct {
-                    pub const __zigexec_repeated = protocol.isRepeated(R);
+                    pub const __zigexec_repeated = receivers.isRepeated(R);
                     op: *Op,
-                    pub fn getEnv(self: @This()) protocol.EnvOf(R) {
-                        var env = self.op.receiver.getEnv();
-                        env.start_scheduler = StartScheduler.init(if (comptime is_pointer) self.op.scheduler else &self.op.scheduler);
-                        return env;
+                    pub fn getEnv(self: @This()) Inner(receiver_contract.EnvOf(R)) {
+                        return self.op.receiver.getEnv().withStartScheduler(StartScheduler.capture(&self.op.scheduler));
                     }
                     pub fn setValue(self: @This(), result: anytype) void {
                         self.op.receiver.setValue(result);
@@ -46,10 +61,9 @@ pub fn StartsOn(comptime Scheduler: type, comptime S: type) type {
                     }
                 };
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     self.scheduled.start();
                 }
-                pub fn getEnv(self: *Op) protocol.EnvOf(R) {
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn setValue(self: *Op, result: anytype) void {
@@ -66,8 +80,8 @@ pub fn StartsOn(comptime Scheduler: type, comptime S: type) type {
                 .scheduler = if (has_submit) self.scheduler else {},
                 .receiver = .init(r),
             };
-            protocol.connectChild(&out.scheduled, self.scheduler.schedule(), out);
-            protocol.connectChild(&out.child, self.sender, if (has_submit) Operation(@TypeOf(r)).ChildReceiver{ .op = out } else out.receiver);
+            receivers.connectChild(&out.scheduled, self.scheduler.schedule(), out);
+            receivers.connectChild(&out.child, self.sender, if (has_submit) Operation(@TypeOf(r)).ChildReceiver{ .op = out } else out.receiver);
         }
     };
 }

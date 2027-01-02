@@ -37,7 +37,7 @@ Keep `var timer = ex.time.timer(ctx, period_ns)` at a stable address. `timer.nex
 
 ## Bound a queue or a shared resource
 
-`sync.Channel(T)` and `sync.channel(T, options)` are zigexec bounded FIFO extensions. The latter returns a sender that owns the queue lifetime. Both use [the same implementation](../src/sync/channel.zig). C++26 [`<execution>`](https://eel.is/c++draft/execution.syn) has no `async_channel`. These operations follow the [non-waiting](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-concurrent-concept) and [asynchronous](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-async-concept) parts of the separate P0260R23 proposal with Zig error unions and explicit ownership. Use `syncWait` for a blocking wait. There are no dedicated blocking or `emplace` overloads.
+`sync.Channel(T)` and `sync.channel(T, options)` are zigexec bounded FIFO extensions. The latter transfers the queue to the receiver. In `letValue`, move the queue into stable storage before publishing endpoints. Both use [the same implementation](../src/sync/channel.zig). C++26 [`<execution>`](https://eel.is/c++draft/execution.syn) has no `async_channel`. These operations follow the [non-waiting](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-concurrent-concept) and [asynchronous](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p0260r23.html#wording-async-concept) parts of the separate P0260R23 proposal with Zig error unions and explicit ownership. Use `syncWait` for a blocking wait. There are no dedicated blocking or `emplace` overloads.
 
 ```zig
 var q = try ex.sync.Channel(u32).init(allocator, 32);
@@ -59,15 +59,15 @@ const second = (try q.asyncPop().syncWait(.{})).?[0]; // 42
 
 Pass `q.producer()` to writing tasks and `q.consumer()` to reading tasks. The producer offers `tryPush`, `asyncPush`, `send` and `sendOwned`. The consumer offers `tryPop`, `asyncPop` and `receive`. Both ends can call `capacity()`, `isClosed()` and `close()`. Closing either end closes the queue and leaves buffered items available to readers.
 
-Both `Channel` and `ChannelView` expose these endpoints. Each holds one borrowed pointer. Copies share the queue's lifetime. For a manual queue, wait for all users to finish cleanup before calling `deinit()`. With `sync.channel`, finish all reads and writes inside the chain that holds the view. See the [echo example](../examples/async_echo.zig).
+Each endpoint holds one pointer. Copies share the queue’s lifetime. Call `deinit()` after every reader and writer has retired. See the [echo example](../examples/async_echo.zig).
 
 The `try` operations never wait for a lock or dispatch another waiter's callback. `ChannelBusy` indicates lock contention. `ChannelBusyAsync` means the operation would need to wake a waiter. Fall back to an async operation in this case, as retrying may never make progress. `isClosed()` gives a snapshot. `close()` is idempotent, rejects further pushes and wakes waiters. `capacity()` bounds buffered items only. Limit concurrent work, extracted messages and outstanding producers separately.
 
 `asyncPush` and `asyncPop` deliver results through the receiver's start scheduler. `syncWait` provides one automatically. Set `start_scheduler` when connecting manually. Cancellation while waiting delivers stopped. Later cancellation cannot undo a committed transfer. If scheduling fails, the scheduler error propagates and the framework releases any undelivered owned result. `send`, `sendOwned` and `receive` retain inline completion. `receive` succeeds with `null` after the closed queue drains. For optional payloads, `asyncPop` distinguishes a stored `null` from closure.
 
-Pass ordinary values directly. For `channel_owned` handles, use `tryPush(&item)` or `asyncPush(&item)` and keep the handle stable until completion. Only admission calls `take()`. A failed `tryPush` preserves the handle. A custom `take()` must avoid blocking and re-entry. Queue construction allocates the ring once. Each operation embeds its waiter. Once all users have retired, `deinit()` releases any unclaimed owned values. See the [queue tests](../tests/channel.zig) for ownership, contention, cancellation and closure.
+Pass ordinary values directly. For `channel_owned` handles, use `tryPush(&item)` or `asyncPush(&item)` and keep the handle stable until completion. Only admission moves the handle. A failed `tryPush` preserves the handle. A custom `move()` must avoid blocking and re-entry. Queue construction allocates the ring once. Each operation embeds its waiter. Once all users have retired, `deinit()` releases any unclaimed owned values. See the [queue tests](../tests/channel.zig) for ownership, contention, cancellation and closure.
 
-Use `sync.Semaphore.init(available, maximum)` when managing permits. For scoped concurrency limits, prefer `acquirePermit()`: it yields a one-shot `PermitTicket` (`borrowed_result = true`) that automatically releases the permit on operation cleanup (value, error, or stopped) unless transferred to another task via `ticket.take()` and `permit.hold()`. For bare event gates (e.g. `init(0, 1)`), use `acquire()` and pair it with `release()`. Cancelled waiters are removed from the queue.
+Use `sync.Semaphore.init(available, maximum)` to manage permits. `acquirePermit()` transfers a `Permit`. Call `deinit()` when done or attach the permit to a task with `permit.hold()`. Use `acquire()` and `release()` for event gates.
 
 ## Bound blocking system calls
 

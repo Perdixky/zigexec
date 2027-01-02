@@ -1,22 +1,26 @@
 //! First completion wins; cancel peers and retire every branch before forwarding.
 const std = @import("std");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const StopBridge = @import("../detail/stop_bridge.zig").StopBridge;
-const c = @import("../execution/protocol.zig");
-const hasBorrowedResult = @import("../execution/borrowed_result.zig").contains;
+const FanIn = @import("../detail/fan_in.zig").FanIn;
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const tokens = @import("../protocol/stop_token.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const ownership = @import("../execution/ownership.zig");
+const receivers = @import("../execution/receiver.zig");
 
 fn validate(comptime Senders: type) void {
     if (@typeInfo(Senders) != .@"struct") @compileError("zigexec.whenAny: expected a tuple or named struct of senders");
     const fields = @typeInfo(Senders).@"struct";
     if (fields.field_types.len == 0) @compileError("zigexec.whenAny: requires at least one sender");
-    for (fields.field_types) |S| @import("../detail/diagnostics.zig").requireSender(S, S, "whenAny");
+    for (fields.field_types) |S| @import("../protocol/sender.zig").requireSender(S, S, "whenAny");
 }
 
 fn Operations(comptime Senders: type, comptime Parent: type) type {
     const fields = @typeInfo(Senders).@"struct".field_types;
     var types: [fields.len]type = undefined;
     for (fields, 0..) |S, i| {
-        types[i] = if (hasBorrowedResult(S.Values)) c.RetiringChild(S, Parent.Child(i)) else c.OperationOf(S, Parent.Child(i));
+        types[i] = operation_contract.ChildOf(S, Parent.Child(i));
     }
     return @Tuple(&types);
 }
@@ -26,37 +30,48 @@ pub fn WhenAny(comptime Senders: type) type {
     const fields = @typeInfo(Senders).@"struct";
     const count = fields.field_types.len;
     const Success = @import("../detail/alternatives.zig").Success(fields);
-    const has_resources = blk: {
-        for (fields.field_types) |S| if (hasBorrowedResult(S.Values)) break :blk true;
-        break :blk false;
-    };
     return struct {
         senders: Senders,
         pub const Values = Success.Values;
-        pub fn Operation(comptime R: type) type {
-            return struct {
-                pub const deinit_children = .{"children"};
-                receiver: c.TypedReceiver(Values, R),
-                children: Operations(Senders, Op) = undefined,
-                deinit_state: c.DeinitStorage(@typeInfo(Operations(Senders, Op)).@"struct".field_types) = .{},
-                bridge: StopBridge(R, count + 1) = .{},
-                winner: std.atomic.Value(usize) = .init(count),
-                result: c.TypedReceiver(Values, R).Pending(false) = undefined,
-                started: StartGuard = .{},
-                const Op = @This();
+        pub const CompletionBehavior = behavior.Routes(Route, behavior.Topology.static);
+        fn Route(comptime E: type, comptime out: behavior.Channel) type {
+            const Group = FanIn(fields.field_types, E);
+            const may_stop = out == .stopped and (E == void or @FieldType(E, "stop_token") != tokens.NeverStopToken);
+            // A joined first branch wins before the second start. All other
+            // branches still have to run and retire before delivery.
+            const possible = if (Group.needsArrival(0)) Group.any(out) else behavior.ChannelOf(fields.field_types[0], Group.ChildEnv, out).reachable;
+            return Group.Delivery(may_stop or possible);
+        }
 
-                pub fn reset(self: *Op) void {
+        pub fn Operation(comptime R: type) type {
+            const Group = FanIn(fields.field_types, receiver_contract.EnvOf(R));
+            const first_wins = !Group.needsArrival(0);
+            const serial = first_wins or Group.serialClaims(null);
+            return struct {
+                receiver: receivers.Receiver(Values, R),
+                children: Branches = undefined,
+                bridge: Group.Bridge(R) = .{},
+                winner: if (serial) usize else std.atomic.Value(usize) = if (serial) count else .init(count),
+                result: receivers.Receiver(Values, R).Pending = undefined,
+                const Op = @This();
+                const Branches = Operations(Senders, Op);
+                pub const deinit = if (operation_contract.anyHook(@typeInfo(Branches).@"struct".field_types, .deinit)) releaseBranches else null;
+                fn releaseBranches(self: *Op) lifetime.DeinitAllResult(*Branches) {
+                    return lifetime.cleanupOperations(&self.children);
+                }
+
+                pub fn reset(self: *Op) lifetime.ResetAllResult(*Branches) {
                     self.bridge = .{};
-                    self.winner.store(count, .monotonic);
+                    self.clearWinner();
+                    return lifetime.resetOperations(&self.children);
                 }
 
                 pub fn start(self: *Op) void {
-                    self.started.begin();
-                    self.bridge.bindParent(self.receiver.getEnv(), self, cancel);
-                    if (self.bridge.token().stopRequested()) {
+                    if (Group.stoppable) self.bridge.bindParent(self.receiver.getEnv(), self, cancel);
+                    if (Group.stoppable and self.bridge.token().stopRequested()) {
                         // No child was started. Retire their reserved arrivals together.
                         self.result = .stopped;
-                        self.bridge.discardRemaining(count);
+                        if (!Group.all_synchronous) self.bridge.discardRemaining(Group.pending);
                     } else {
                         inline for (&self.children) |*child| child.start();
                     }
@@ -64,69 +79,69 @@ pub fn WhenAny(comptime Senders: type) type {
                 }
                 fn Child(comptime i: usize) type {
                     return struct {
-                        pub const __zigexec_repeated = c.isRepeated(R);
+                        pub const __zigexec_repeated = receivers.isRepeated(R);
                         op: *Op,
-                        pub fn getEnv(self: @This()) c.Env {
+                        pub fn getEnv(self: @This()) Group.ChildEnv {
                             return self.op.receiver.getEnv().withStopToken(self.op.bridge.token());
                         }
                         pub fn setValue(self: @This(), outcome: anytype) void {
-                            const values = outcome catch |e| {
+                            var values = outcome catch |e| {
                                 if (self.op.claim(i)) {
                                     self.op.result = .{ .err = .init(e) };
                                     self.op.bridge.requestStop();
                                 }
-                                self.op.finishOne();
+                                if (comptime Group.needsArrival(i)) self.op.finishOne();
                                 return;
                             };
                             if (self.op.claim(i)) {
+                                ownership.assertDetached(&values, &self.op.children[i]);
                                 self.op.result = .{ .value = Success.pack(values) };
                                 self.op.bridge.requestStop();
                             } else {
-                                c.discardOwned(values);
+                                ownership.discardOwned(&values);
                             }
-                            self.op.finishOne();
+                            if (comptime Group.needsArrival(i)) self.op.finishOne();
                         }
                         pub fn setStopped(self: @This()) void {
                             if (self.op.claim(i)) {
                                 self.op.result = .stopped;
                                 self.op.bridge.requestStop();
                             }
-                            self.op.finishOne();
+                            if (comptime Group.needsArrival(i)) self.op.finishOne();
                         }
                     };
                 }
-                fn claim(self: *Op, index: usize) bool {
+                fn claim(self: *Op, comptime index: usize) bool {
+                    if (first_wins) {
+                        if (index != 0) return false;
+                        self.winner = 0;
+                        return true;
+                    }
+                    if (serial) {
+                        if (self.winner != count) return false;
+                        self.winner = index;
+                        return true;
+                    }
                     return self.winner.cmpxchgStrong(count, index, .acq_rel, .acquire) == null;
+                }
+                fn clearWinner(self: *Op) void {
+                    if (serial) self.winner = count else self.winner.store(count, .monotonic);
                 }
                 fn cancel(ctx: *anyopaque) void {
                     const self: *Op = @ptrCast(@alignCast(ctx));
+                    if (Group.all_synchronous) return self.bridge.requestStop();
                     if (!self.bridge.forwardStop()) return;
                     self.finishOne();
                 }
                 fn finishOne(self: *Op) void {
-                    if (!self.bridge.release()) return;
+                    if (!Group.all_synchronous and !self.bridge.release()) return;
                     self.bridge.deinit();
-                    if (self.receiver.getEnv().stop_token.stopRequested()) {
+                    if (Group.stoppable and self.receiver.getEnv().stop_token.stopRequested()) {
                         self.result.discardValue();
                         self.result = .stopped;
-                        self.winner.store(count, .monotonic);
+                        self.clearWinner();
                     }
-                    if (comptime has_resources) return self.retireLosers(0);
                     self.result.deliver(self.receiver);
-                }
-
-                // The winner stays connected until its borrowed value has
-                // been consumed. Only losing borrowed resources retire now.
-                fn retireLosers(self: *Op, comptime i: usize) void {
-                    if (i == count) return self.result.deliver(self.receiver);
-                    if (comptime !hasBorrowedResult(fields.field_types[i].Values)) return self.retireLosers(i + 1);
-                    if (self.winner.load(.acquire) == i) return self.retireLosers(i + 1);
-                    const Resume = struct {
-                        fn next(op: *Op) void {
-                            op.retireLosers(i + 1);
-                        }
-                    };
-                    self.children[i].retire(c.CleanupContinuation.init(self, Resume.next));
                 }
             };
         }
@@ -134,10 +149,7 @@ pub fn WhenAny(comptime Senders: type) type {
             out.* = .{ .receiver = .init(receiver) };
             inline for (fields.field_names, 0..) |name, i| {
                 const r = Operation(@TypeOf(receiver)).Child(i){ .op = out };
-                if (comptime hasBorrowedResult(fields.field_types[i].Values)) {
-                    out.children[i] = .{};
-                    out.children[i].connect(@field(self.senders, name), r);
-                } else c.connectChild(&out.children[i], @field(self.senders, name), r);
+                receivers.connectChild(&out.children[i], @field(self.senders, name), r);
             }
         }
     };

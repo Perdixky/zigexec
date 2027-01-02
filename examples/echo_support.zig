@@ -15,6 +15,7 @@ pub const Options = struct {
     listen: net.ListenOptions = .{ .backlog = 512 },
     max_connections: usize = 256,
     max_sessions: ?usize = null,
+    cancel_on_last: bool = false,
     provided_buffers: ?BufferOptions = null,
     credentials: ?net.TlsServer = null,
     framed: bool = false,
@@ -27,6 +28,8 @@ pub const Options = struct {
     const Flag = enum {
         once,
         sessions,
+        @"cancel-on-last",
+        @"no-defer-taskrun",
         @"max-connections",
         @"pipeline-metrics",
         queued,
@@ -36,6 +39,7 @@ pub const Options = struct {
         @"provided-single",
         entries,
         @"cq-entries",
+        @"fixed-files",
         buffers,
         @"tcp-nodelay",
         stats,
@@ -65,6 +69,8 @@ pub const Options = struct {
                 continue;
             }) {
                 .once => options.max_sessions = 1,
+                .@"cancel-on-last" => options.cancel_on_last = true,
+                .@"no-defer-taskrun" => options.ring.defer_taskrun = false,
                 .@"max-connections" => {
                     options.max_connections = try number(usize, &args);
                     if (options.max_connections == 0) return error.InvalidArgument;
@@ -89,6 +95,7 @@ pub const Options = struct {
                 .@"provided-single" => provided = false,
                 .entries => options.ring.entries = try number(u16, &args),
                 .@"cq-entries" => options.ring.completion_entries = try number(u32, &args),
+                .@"fixed-files" => options.ring.fixed_files = try number(u16, &args),
                 .buffers => buffers = try number(u16, &args),
                 .@"tcp-nodelay" => options.listen.tcp_nodelay = true,
                 .stats => options.stats = true,
@@ -96,11 +103,12 @@ pub const Options = struct {
                 .@"tls-cert" => cert = args.next() orelse return error.InvalidArgument,
                 .@"tls-key" => key = args.next() orelse return error.InvalidArgument,
                 .help => {
-                    std.debug.print("usage: zigexec-async-echo [port] [--once|--sessions N] [--max-connections N] [--queued|--pooled] [--queue-capacity N] [--pipeline-metrics] [--multishot|--provided-single] [--entries N] [--cq-entries N] [--buffers N] [--stats] [--tcp-nodelay] [--length-prefixed] [--tls-cert FILE --tls-key FILE]\n", .{});
+                    std.debug.print("usage: zigexec-async-echo [port] [--once|--sessions N] [--cancel-on-last] [--max-connections N] [--no-defer-taskrun] [--queued|--pooled] [--queue-capacity N] [--pipeline-metrics] [--multishot|--provided-single] [--entries N] [--cq-entries N] [--fixed-files N] [--buffers N] [--stats] [--tcp-nodelay] [--length-prefixed] [--tls-cert FILE --tls-key FILE]\n", .{});
                     return null;
                 },
             }
         }
+        if (options.cancel_on_last and options.max_sessions == null) return error.InvalidArgument;
         if ((cert == null) != (key == null)) return error.InvalidArgument;
         if (cert) |certificate| options.credentials = .{ .certificate = certificate, .private_key = key.? };
         if (provided) |multishot| options.provided_buffers = .{ .group = 1, .count = buffers, .multishot = multishot };
@@ -113,12 +121,16 @@ pub const Options = struct {
     }
 };
 
+// Each owned receive releases its storage after the send. Reuse freed memory
+// across reads, including when measuring allocator traffic.
+pub const default_allocator = std.heap.c_allocator;
+
 pub const Metrics = struct {
     allocations: std.atomic.Value(usize) = .init(0),
     live_bytes: std.atomic.Value(usize) = .init(0),
     peak_bytes: std.atomic.Value(usize) = .init(0),
     peak_queue: std.atomic.Value(usize) = .init(0),
-    const backing = std.heap.page_allocator;
+    const backing = default_allocator;
     const Alignment = std.mem.Alignment;
 
     pub fn allocator(self: *Metrics) std.mem.Allocator {

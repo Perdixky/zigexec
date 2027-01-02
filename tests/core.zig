@@ -1,5 +1,6 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const connections = ex.execution.connect;
 const testing = std.testing;
 const support = @import("support.zig");
 const Empty = support.Empty;
@@ -24,11 +25,11 @@ test "construct and connect are lazy; operation stays at its connected address" 
     };
     var sender = ex.just(.{41}).then(Callback, .{ .calls = &calls });
     var receiver: Capture = .{};
-    var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&operation, &sender, &receiver);
+    var operation: connections.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
+    connections.connectInto(&operation, &sender, &receiver);
     try testing.expectEqual(0, calls);
     try testing.expectEqual(0, receiver.completions);
-    ex.start(&operation);
+    connections.start(&operation);
     try testing.expectEqual(1, calls);
     try testing.expectEqual(1, receiver.completions);
     try testing.expectEqual(42, receiver.values.?[0]);
@@ -40,15 +41,15 @@ test "all completion channels are distinct including empty success" {
     try testing.expectError(error.Broken, ex.justError(Empty, error.Broken).syncWait(.{ .allocator = std.testing.allocator }));
     var receiver: Capture = .{};
     var sender = ex.justError(Ints, error.Broken);
-    var operation: ex.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
-    ex.connectInto(&operation, &sender, &receiver);
+    var operation: connections.Connection(@TypeOf(sender), @TypeOf(&receiver)) = undefined;
+    connections.connectInto(&operation, &sender, &receiver);
     operation.start();
     try testing.expectEqual(error.Broken, receiver.err.?);
     try testing.expectEqual(1, receiver.completions);
     var stopped: Capture = .{};
     var stopped_op_sender = ex.justStopped(Ints);
-    var stopped_op: ex.Connection(@TypeOf(stopped_op_sender), @TypeOf(&stopped)) = undefined;
-    ex.connectInto(&stopped_op, &stopped_op_sender, &stopped);
+    var stopped_op: connections.Connection(@TypeOf(stopped_op_sender), @TypeOf(&stopped)) = undefined;
+    connections.connectInto(&stopped_op, &stopped_op_sender, &stopped);
     stopped_op.start();
     try testing.expect(stopped.stopped);
     try testing.expectEqual(1, stopped.completions);
@@ -62,19 +63,19 @@ test "completion may destroy an asynchronous connection" {
         ex.schedule(pool.getScheduler()),
     });
     const Destroy = struct {
-        const Operation = ex.Connection(@TypeOf(sender), *@This());
+        const Operation = connections.Connection(@TypeOf(sender), *@This());
         operation: *Operation,
         finished: Event = .{},
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) ex.protocol.environment.Env {
             return .{ .allocator = std.testing.allocator };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const Ints) void {
+        pub fn setValue(self: *@This(), result: anyerror!Ints) void {
             const values = result catch {
                 defer self.completeOwnership();
                 @panic("unexpected error");
             };
             defer self.completeOwnership();
-            std.debug.assert(values.*[0] == 42);
+            std.safety.assert(values[0] == 42);
         }
         fn completeOwnership(self: *@This()) void {
             testing.allocator.destroy(self.operation);
@@ -88,7 +89,7 @@ test "completion may destroy an asynchronous connection" {
     const Operation = Destroy.Operation;
     const operation = try testing.allocator.create(Operation);
     var receiver: Destroy = .{ .operation = operation };
-    ex.connectInto(operation, &sender, &receiver);
+    connections.connectInto(operation, &sender, &receiver);
     operation.start();
     receiver.finished.wait();
 }

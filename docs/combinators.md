@@ -41,13 +41,13 @@ const by_type = input.then(Time, .{2});
 
 In a type declaration, use `.Then(time, .{u32})` for the function and `.Then(Time, .{})` for the struct, whose fields already specify the capture types. Use `.{}` for functions without captures and senders.
 
-Use local inference for sender types. Sender types such as `ex.Just(.{i64}).Then(Double, .{})` fit return declarations and fields. `ex.meta.ValuesOf`, `OperationOf`, and `ReturnOf` can inspect concrete types at compile time. See [type examples](../tests/type_api.zig) and the [parallel tasks](../examples/when_all.zig).
+Use local inference for sender types. Sender types such as `ex.Just(.{i64}).Then(Double, .{})` fit return declarations and fields. `ex.protocol.sender.ValuesOf`, `ex.protocol.operation.OperationOf`, and `ex.meta.ReturnOf` can inspect concrete types at compile time. See [type examples](../tests/type_api.zig) and the [parallel tasks](../examples/when_all.zig).
 
 ## Ordered steps and runtime choices
 
-`ex.sequence(.{ a, b, c })` runs three independent steps in order and concatenates the success tuples of all steps. Only `a` connects initially. After each intermediate success, the sequence releases unused unique handles and waits for cleanup before connecting and starting the next step. Two steps can therefore acquire the same permit in turn. Use `letValue` when the next step needs the previous result or must borrow its resources.
+`ex.sequence(.{ a, b, c })` connects the first step, moves each success into the output tuple and waits for cleanup before connecting the next step. Use `sequenceLast` to discard intermediate results, `then` to consume a value synchronously or `letValue` to transfer ownership to asynchronous work.
 
-- An error or stop skips the remaining steps and releases their pre-connect resources. The final step can lend its result until outer cleanup.
+- Error or stop discards earlier results and the remaining unconnected senders.
 - An empty sequence is equivalent to `just(.{})`. A single step passes through. If the last step has a known success scheduler, `getCompletionScheduler` returns it.
 - To check cancellation between steps, use `ex.sequence(.{ prepare, ex.unlessStopRequested(), work })`. The check runs once at start. It cannot skip code that already ran while building the tuple. To defer computation, use `ex.unlessStopRequested().then(compute, .{})`.
 
@@ -74,7 +74,7 @@ fn lookup(value: ?i64) ex.VariantSender(Lookup) {
 
 - `startsOn(scheduler)` schedules the start. `continuesOn(scheduler)` schedules delivery of the upstream completion. Use `schedule` for an explicit scheduler step.
 - `work.on(scheduler)` starts the whole operation on the given scheduler and returns to the caller's start scheduler.
-- `work.affine()` delivers completion on the start scheduler. Another thread can wake a pending operation even without `startsOn`. Guaranteed inline or same-context delivery skips the return hop. See the [completion behaviour query](lifetimes.md#optional-completion-behaviour-query).
+- `work.affine()` delivers completion on the start scheduler. Another thread can wake a pending operation even without `startsOn`. Guaranteed inline or same-context delivery skips the return hop. See the [completion properties](lifetimes.md#timing-affinity-and-topology).
 - `whenAll(.{ a, b })` returns a single tuple containing the children’s success values in argument order. Failure or stop requests cancellation of the siblings and waits for them to retire. Both `whenAll` and `whenAllWithVariant` require at least two senders. Use `just(.{})` for an empty operation. Use a single sender directly or call `.intoVariant()` to group its tuple. When every child guarantees synchronous completion, the caller joins the results without an atomic arrival count.
 - `whenAny` takes a tuple or named struct of senders. Branches with a common success tuple forward it directly. For distinct success tuples Zig uses a tagged union with one variant per signature, named after its first branch. If the winner errors or stops, that signal is forwarded instead. A prior stop skips all starts. An external stop requested before the last arrival overrides the saved winner. Named fields make result switches easier to read.
 - `repeat()` restarts an empty-success sender until it errors or stops. `repeatUntil()` restarts a sender that returns `false` and completes with an empty tuple on `true`. The loop reuses the connected operation by default and calls its optional [`reset()` hook](lifetimes.md#reusing-an-operation-in-repeat) before another round. For synchronous loops, `setRepeatInlineRounds` tunes the work done per trampoline frame.

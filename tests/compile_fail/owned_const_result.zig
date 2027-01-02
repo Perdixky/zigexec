@@ -1,7 +1,7 @@
 const ex = @import("zigexec");
 const Values = ex.Values(.{ex.net.BufferLease});
 const Receiver = struct {
-    pub fn getEnv(_: *@This()) ex.Env {
+    pub fn getEnv(_: *@This()) ex.protocol.environment.Env {
         return .{};
     }
     pub fn setValue(_: *@This(), _: anyerror!*const Values) void {}
@@ -10,5 +10,5 @@ const Receiver = struct {
 
 test {
     var receiver: Receiver = .{};
-    _ = ex.TypedReceiver(Values, *Receiver).init(&receiver);
+    _ = ex.execution.receiver.Receiver(Values, *Receiver).init(&receiver);
 }

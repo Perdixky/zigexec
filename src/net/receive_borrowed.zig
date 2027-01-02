@@ -1,6 +1,10 @@
-//! One borrowed frame per start. The operation pins the connection and, for
-//! provided buffers, the outstanding kernel delivery until reset or cleanup.
-const core = @import("../execution/protocol.zig");
+//! Transfer one frame per start. Pool deliveries stay local to the read.
+//! The receiver owns the frame and its backing storage.
+const Task = @import("../detail/task.zig").Task;
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const receivers = @import("../execution/receiver.zig");
 const fluent = @import("../execution/sender.zig");
 const resource = @import("../io/resource.zig");
 const IoUring = @import("../backends/io_uring/context.zig");
@@ -11,7 +15,7 @@ pub fn Receive(comptime Owner: type, comptime Rx: type, comptime has_pool: bool)
         owner: *Owner,
         options: message.ReceiveOptions,
         const Self = @This();
-        pub const Values = @Tuple(&.{Owner.View.Borrowed});
+        pub const Values = @Tuple(&.{Owner.OwnedReceive});
 
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .spec = self, .receiver = .init(receiver) };
@@ -20,15 +24,14 @@ pub fn Receive(comptime Owner: type, comptime Rx: type, comptime has_pool: bool)
         pub fn Operation(comptime R: type) type {
             return struct {
                 spec: Self,
-                receiver: core.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 acquired: bool = false,
-                output: Values = undefined,
-                read: core.OperationOf(resource.Guard(fluent.Sender(Rx.Read)), *Op) = undefined,
+                read: operation_contract.ChildOf(resource.Guard(fluent.Sender(Rx.Read)), *Op) = undefined,
                 pool: if (has_pool) ?Pool else void = if (has_pool) null else {},
-                raw: if (has_pool) core.OperationOf(resource.Guard(IoUring.RecvLoop.Run(*Pool)), *Pool) else void = undefined,
+                raw: if (has_pool) operation_contract.ChildOf(resource.Guard(IoUring.RecvLoop.Run(*Pool)), *Pool) else void = undefined,
                 const Op = @This();
 
-                pub fn getEnv(self: *Op) core.EnvOf(R) {
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
 
@@ -55,13 +58,13 @@ pub fn Receive(comptime Owner: type, comptime Rx: type, comptime has_pool: bool)
                         });
                         // For selected buffers only the kernel request needs a
                         // cancellation guard. Decoding an offered chunk is local.
-                        core.connectChild(&self.read, resource.guard(if (pooled) null else slot.control(), read), self);
+                        receivers.connectChild(&self.read, resource.guard(if (pooled) null else slot.control(), read), self);
                     }
                     if (slot.control().stop.token().stopRequested()) return self.receiver.setStopped();
                     self.read.start();
                 }
 
-                pub fn setValue(self: *Op, outcome: anyerror!*const Rx.Read.Values) void {
+                pub fn setValue(self: *Op, outcome: anyerror!Rx.Read.Values) void {
                     const values = outcome catch |err| return self.receiver.setValue(err);
                     if (has_pool and values[0] == null) {
                         if (self.pool) |*pool| return pool.needInput();
@@ -70,8 +73,34 @@ pub fn Receive(comptime Owner: type, comptime Rx: type, comptime has_pool: bool)
                 }
 
                 fn deliver(self: *Op, frame: ?Owner.Frame) void {
-                    self.output = .{Owner.View.Borrowed.fromFrame(frame)};
-                    self.receiver.setValue(&self.output);
+                    const item = self.detach(frame) catch |err| return self.receiver.setValue(err);
+                    self.receiver.setValue(.{item});
+                }
+
+                fn detach(self: *Op, frame: ?Owner.Frame) !Owner.OwnedReceive {
+                    var item = frame orelse return .{};
+                    var lease: message.BufferLease = .{};
+                    const data = &self.spec.owner.slot.data;
+                    if (item.payload.len == 0) {
+                        item.payload = "";
+                    } else {
+                        // An exhausted cursor or a datagram can give away its
+                        // entire allocation. A suffix or provided buffer stays
+                        // with the reader, so copy just the delivered payload.
+                        const stream = comptime @hasField(@TypeOf(data.receive), "buffer");
+                        const buffer = if (stream) &data.receive.buffer else &data.receive;
+                        const backing = buffer.allocatedSlice();
+                        const offset = if (backing.len == 0) 0 else @intFromPtr(item.payload.ptr) -% @intFromPtr(backing.ptr);
+                        if ((!stream or buffer.items.len == 0) and offset < backing.len and item.payload.len <= backing.len - offset) {
+                            lease = .{ .backing = backing, .len = backing.len, .source = .{ .allocator = data.allocator } };
+                            buffer.* = .empty;
+                        } else {
+                            const allocator = self.getEnv().allocator orelse data.allocator;
+                            lease = try message.BufferLease.dupeAllocator(allocator, item.payload);
+                            item.payload = lease.bytes();
+                        }
+                    }
+                    return .{ .event = Owner.Received.fromFrame(item), .lease = lease };
                 }
 
                 pub fn setStopped(self: *Op) void {
@@ -80,52 +109,78 @@ pub fn Receive(comptime Owner: type, comptime Rx: type, comptime has_pool: bool)
 
                 pub fn reset(self: *Op) void {
                     if (!self.acquired) return;
-                    core.resetOperationSync(&self.read);
+                    lifetime.resetOperation(&self.read);
                 }
 
-                pub fn deinitAsync(self: *Op, after: core.CleanupContinuation) void {
-                    if (!self.acquired) return after.run();
-                    if (has_pool) if (self.pool) |*pool| {
-                        if (pool.return_buffer) |return_buffer| {
-                            pool.preserveBytes(pool.bytes);
-                            pool.after = after;
-                            return return_buffer.run();
-                        }
-                    };
-                    self.release(after);
+                pub fn deinit(self: *Op) if (has_pool) Release else void {
+                    if (has_pool) return .{ .op = self };
+                    if (self.acquired) self.release();
                 }
 
-                fn release(self: *Op, after: core.CleanupContinuation) void {
+                fn release(self: *Op) void {
                     const slot = &self.spec.owner.slot;
                     self.acquired = false;
                     slot.data.reader.store(false, .release);
                     slot.control().drop();
-                    after.run();
                 }
+
+                const Release = struct {
+                    op: *Op,
+                    pub const Values = @Tuple(&.{});
+                    pub fn connectInto(self: Release, out: anytype, target: anytype) void {
+                        out.* = .{ .op = self.op, .target = .init(target) };
+                    }
+                    pub fn Operation(comptime Target: type) type {
+                        return struct {
+                            op: *Op,
+                            target: receivers.Receiver(Release.Values, Target),
+                            drained: Task = .{ .run = finish },
+                            pub fn start(self: *@This()) void {
+                                if (!self.op.acquired) return self.target.setValue(.{});
+                                if (self.op.pool) |*pool| {
+                                    if (pool.return_buffer) |job| {
+                                        pool.preserveBytes(pool.bytes);
+                                        pool.drained = &self.drained;
+                                        return job.run(job);
+                                    }
+                                }
+                                finish(&self.drained);
+                            }
+                            fn finish(task: *Task) void {
+                                const self: *@This() = @fieldParentPtr("drained", task);
+                                self.op.release();
+                                self.target.setValue(.{});
+                            }
+                        };
+                    }
+                };
 
                 // Hold one delivery across successive pulls. A partial frame
                 // spills into the cursor before requesting another buffer.
                 const Pool = struct {
                     op: *Op,
+                    env: receiver_contract.EnvOf(R) = undefined,
                     bytes: []const u8 = "",
-                    return_buffer: ?core.CleanupContinuation = null,
-                    after: ?core.CleanupContinuation = null,
+                    return_buffer: ?*Task = null,
+                    drained: ?*Task = null,
 
-                    pub fn getEnv(self: *Pool) core.EnvOf(R) {
-                        // The kernel receive stays live while the caller processes
-                        // a frame. Leave the loop's slot available to that work.
-                        return self.op.getEnv().withCancelSlot(null);
+                    pub fn getEnv(self: *Pool) receiver_contract.EnvOf(R) {
+                        return self.env;
                     }
 
                     fn needInput(self: *Pool) void {
                         if (self.return_buffer) |return_buffer| {
                             self.return_buffer = null;
-                            return return_buffer.run();
+                            return return_buffer.run(return_buffer);
                         }
                         const slot = &self.op.spec.owner.slot;
                         if (slot.data.receive.eof) return self.op.deliver(null);
-                        const source = IoUring.RecvLoop{ .pool = slot.data.pool.?, .fd = slot.fd() };
-                        core.connectChild(&self.op.raw, resource.guard(slot.control(), source.run(self)), self);
+                        const source = IoUring.RecvLoop{ .pool = slot.data.pool.?, .fd = slot.fd(), .fixed_file = slot.fixedIndex() };
+                        // The kernel loop can outlive this pull and query its
+                        // environment while draining the last buffer. Leave
+                        // the caller's cancellation slot free between pulls.
+                        self.env = self.op.getEnv().withCancelSlot(null);
+                        receivers.connectChild(&self.op.raw, resource.guard(slot.control(), source.run(self)), self);
                         self.op.raw.start();
                     }
 
@@ -143,15 +198,17 @@ pub fn Receive(comptime Owner: type, comptime Rx: type, comptime has_pool: bool)
                         pub fn Operation(comptime D: type) type {
                             return struct {
                                 pool: *Pool,
-                                receiver: core.TypedReceiver(Delivery.Values, D),
+                                receiver: receivers.Receiver(Delivery.Values, D),
+                                task: Task = .{ .run = returnBuffer },
                                 pub fn start(self: *@This()) void {
-                                    self.pool.return_buffer = .init(self, returnBuffer);
+                                    self.pool.return_buffer = &self.task;
                                     const op = self.pool.op;
-                                    core.resetOperationSync(&op.read);
+                                    lifetime.resetOperation(&op.read);
                                     op.read.start();
                                 }
-                                fn returnBuffer(self: *@This()) void {
-                                    self.receiver.setValue(&.{self.pool.after != null});
+                                fn returnBuffer(task: *Task) void {
+                                    const self: *@This() = @fieldParentPtr("task", task);
+                                    self.receiver.setValue(.{self.pool.drained != null});
                                 }
                             };
                         }
@@ -176,8 +233,8 @@ pub fn Receive(comptime Owner: type, comptime Rx: type, comptime has_pool: bool)
                         slot.data.poison(slot.fd());
                     }
 
-                    pub fn setValue(self: *Pool, outcome: anyerror!*const @Tuple(&.{})) void {
-                        if (self.after) |after| return self.op.release(after);
+                    pub fn setValue(self: *Pool, outcome: anyerror!@Tuple(&.{})) void {
+                        if (self.drained) |job| return job.run(job);
                         _ = outcome catch |err| return self.op.receiver.setValue(err);
                         const slot = &self.op.spec.owner.slot;
                         const cursor = &slot.data.receive;
@@ -190,7 +247,7 @@ pub fn Receive(comptime Owner: type, comptime Rx: type, comptime has_pool: bool)
                     }
 
                     pub fn setStopped(self: *Pool) void {
-                        if (self.after) |after| return self.op.release(after);
+                        if (self.drained) |job| return job.run(job);
                         self.op.receiver.setStopped();
                     }
                 };

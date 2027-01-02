@@ -2,13 +2,13 @@
 //! type so only this scope may capture errors from fire-and-forget work.
 const CountingScope = @import("counting_scope.zig");
 const Mutex = @import("../detail/blocking.zig").Mutex;
-const core = @import("../execution/protocol.zig");
+const environment = @import("../protocol/environment.zig");
 const spawn_impl = @import("../consumers/spawn.zig");
 const future = @import("../consumers/spawn_future.zig");
 
 pub const State = struct {
     scope: CountingScope = .{},
-    env: core.UnstoppableEnv = .{},
+    env: environment.UnstoppableEnv = .{},
     mutex: Mutex = .{},
     failure: ?anyerror = null,
 
@@ -22,7 +22,6 @@ pub const State = struct {
 
 pub const Token = struct {
     state: *State,
-    pub const borrowed_result = true;
     pub fn tryAssociate(self: Token) CountingScope.Association {
         return self.state.scope.getToken().tryAssociate();
     }

@@ -1,15 +1,18 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const connections = ex.execution.connect;
+const receivers = ex.execution.receiver;
+const fluent = ex.execution.sender;
 const t = std.testing;
 const Empty = ex.Values(.{});
 
 const Capture = struct {
     completed: bool = false,
     finished: bool = false,
-    pub fn getEnv(_: *@This()) ex.Env {
+    pub fn getEnv(_: *@This()) ex.protocol.environment.Env {
         return .{};
     }
-    pub fn setValue(self: *@This(), result: anyerror!*const Empty) void {
+    pub fn setValue(self: *@This(), result: anyerror!Empty) void {
         _ = result catch {
             defer self.completeOwnership();
             @panic("unexpected error");
@@ -33,35 +36,35 @@ const Probe = struct {
     pub const Values = Empty;
     pub fn Operation(comptime R: type) type {
         return struct {
-            receiver: ex.TypedReceiver(Empty, R),
+            receiver: receivers.Receiver(Empty, R),
             starts: *usize,
-            address: *@This() = undefined,
+            pinned: std.safety.Pinned = .unbound,
             pub fn start(self: *@This()) void {
-                std.debug.assert(self.address == self);
+                self.pinned.assertUnchanged();
                 self.starts.* += 1;
-                self.receiver.setValue(&.{});
+                self.receiver.setValue(.{});
             }
         };
     }
     pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
         self.connects.* += 1;
         out.* = .{ .receiver = .init(receiver), .starts = self.starts };
-        out.address = out;
+        out.pinned.bind();
     }
 };
 
 test "known children connect in final storage before start, including scheduling and joins" {
     var connects: usize = 0;
     var starts: usize = 0;
-    const probe = ex.asSender(Probe{ .connects = &connects, .starts = &starts });
+    const probe = fluent.asSender(Probe{ .connects = &connects, .starts = &starts });
     var task = ex.whenAll(.{
         probe.startsOn(ex.InlineScheduler{}).continuesOn(ex.InlineScheduler{}).withStopToken(.{}),
         ex.just(.{}).letValue(probe, .{}),
         ex.whenAny(.{ probe, probe }),
     });
     var capture: Capture = .{};
-    var op: ex.Connection(@TypeOf(task), *Capture) = undefined;
-    ex.connectInto(&op, &task, &capture);
+    var op: connections.Connection(@TypeOf(task), *Capture) = undefined;
+    connections.connectInto(&op, &task, &capture);
     try t.expectEqual(4, connects);
     try t.expectEqual(0, starts);
     try t.expect(!capture.completed and !capture.finished);
@@ -77,7 +80,7 @@ test "factory continuation connects only when upstream supplies its values" {
         starts: *usize,
         calls: *usize,
         pub fn call(self: *@This(), value: usize) Probe {
-            std.debug.assert(value == 42);
+            std.safety.assert(value == 42);
             self.calls.* += 1;
             return .{ .connects = self.connects, .starts = self.starts };
         }
@@ -87,8 +90,8 @@ test "factory continuation connects only when upstream supplies its values" {
     var calls: usize = 0;
     var task = ex.just(@as(usize, 42)).letValue(Factory, .{ &connects, &starts, &calls });
     var capture: Capture = .{};
-    var op: ex.Connection(@TypeOf(task), *Capture) = undefined;
-    ex.connectInto(&op, &task, &capture);
+    var op: connections.Connection(@TypeOf(task), *Capture) = undefined;
+    connections.connectInto(&op, &task, &capture);
     try t.expectEqual(0, connects + starts + calls);
     op.start();
     try t.expectEqual(1, connects);
@@ -107,7 +110,7 @@ test "large factory capture occurs once across ordinary adaptors and root" {
     const Check = struct {
         address: *usize,
         pub fn call(self: @This(), bytes: []const u8) void {
-            std.debug.assert(bytes.len == 16 * 1024 and bytes[0] == 37 and bytes[bytes.len - 1] == 37);
+            std.safety.assert(bytes.len == 16 * 1024 and bytes[0] == 37 and bytes[bytes.len - 1] == 37);
             self.address.* = @intFromPtr(bytes.ptr);
         }
     };
@@ -120,12 +123,12 @@ test "large factory capture occurs once across ordinary adaptors and root" {
     var address: usize = 0;
     const source = ex.just(.{}).letValue(Factory, .{});
     var task = source.then(Check, .{&address}).then(Noop, .{}).uponError(Recover, .{}).withStopToken(.{}).startsOn(ex.InlineScheduler{});
-    const Op = ex.Connection(@TypeOf(task), *Capture);
+    const Op = connections.Connection(@TypeOf(task), *Capture);
     try t.expect(@sizeOf(Op) < @sizeOf(Factory) + 2048);
-    try t.expectEqual(@sizeOf(*Capture), @sizeOf(ex.TypedReceiver(Empty, *Capture)));
+    try t.expectEqual(@sizeOf(*Capture), @sizeOf(receivers.Receiver(Empty, *Capture)));
     var capture: Capture = .{};
     var op: Op = undefined;
-    ex.connectInto(&op, &task, &capture);
+    connections.connectInto(&op, &task, &capture);
     op.start();
     try t.expect(capture.finished);
     try t.expect(address >= @intFromPtr(&op));
@@ -137,9 +140,9 @@ test "custom senders compose with built-ins when they implement the typed protoc
         pub const Values = Empty;
         pub fn Operation(comptime R: type) type {
             return struct {
-                receiver: ex.TypedReceiver(Empty, R),
+                receiver: receivers.Receiver(Empty, R),
                 pub fn start(self: *@This()) void {
-                    self.receiver.setValue(&.{});
+                    self.receiver.setValue(.{});
                 }
             };
         }
@@ -147,10 +150,10 @@ test "custom senders compose with built-ins when they implement the typed protoc
             out.* = .{ .receiver = .init(receiver) };
         }
     };
-    var task = ex.whenAll(.{ ex.asSender(Custom{}).startsOn(ex.InlineScheduler{}), Custom{} });
+    var task = ex.whenAll(.{ fluent.asSender(Custom{}).startsOn(ex.InlineScheduler{}), Custom{} });
     var capture: Capture = .{};
-    var op: ex.Connection(@TypeOf(task), *Capture) = undefined;
-    ex.connectInto(&op, &task, &capture);
+    var op: connections.Connection(@TypeOf(task), *Capture) = undefined;
+    connections.connectInto(&op, &task, &capture);
     op.start();
     try t.expect(capture.completed and capture.finished);
 }

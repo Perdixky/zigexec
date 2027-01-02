@@ -2,13 +2,13 @@
 
 [English](README.md) · **简体中文** · [仓库首页](../README.zh-CN.md)
 
-第一次使用可以从[快速开始](getting_started.zh-CN.md)运行一个完整程序。查函数和返回类型请看 [API 索引](reference.zh-CN.md)。v0.2.0 之后的接口变化见[升级指南](migration.zh-CN.md)。
+第一次使用可以从[快速开始](getting_started.zh-CN.md)运行一个完整程序。查函数和返回类型请看 [API 索引](reference.zh-CN.md)。v0.4.0 及以往版本的接口变化见[升级指南](migration.zh-CN.md)。
 
 ## 跟踪一个值
 
 1. [组合 sender](combinators.zh-CN.md)，学习传值、错误恢复和并发汇合。
 2. 用 `letAsyncScope` 和 `spawn` [管理一组并发任务](scopes.zh-CN.md)。
-3. [跟踪所有权](lifetimes.zh-CN.md)，从连接开始，到最后一次清理回调结束。
+3. [跟踪所有权](lifetimes.zh-CN.md)，从连接开始，直到最终清理完成。
 
 ## 按场景选指南
 
@@ -17,7 +17,7 @@
 | 接受连接、选择帧格式、复用缓冲区 | [网络](networking.zh-CN.md) |
 | 处理短读、枚举目录、在描述符之间复制字节 | [文件、目录与管道](files.zh-CN.md) |
 | 设置超时、限制会话数、给队列设置容量 | [定时器、队列与许可](coordination.zh-CN.md) |
-| 调整队列大小、转移耗时任务、排查初始化失败 | [io_uring 后端](io_uring.zh-CN.md) |
+| 调整队列大小、转移耗时任务、排查初始化失败 | [io_uring 驱动](io_uring.zh-CN.md) |
 
 ## 验证行为
 

@@ -2,14 +2,14 @@
 
 **English** · [简体中文](getting_started.zh-CN.md) · [Documentation](README.md)
 
-This guide uses Linux, Zig 0.18.0-dev.2015+515fccac4 and zigexec v0.3.0. If you use v0.2.0, read the [migration guide](migration.md) first.
+This guide uses Linux, Zig 0.18.0-dev.2015+515fccac4 and zigexec v0.4.0. If you use an earlier release, read the [migration guide](migration.md) first.
 
 ## Build this checkout
 
 Leave TLS off for the first run. This example uses a thread pool and does not need an io_uring context.
 
 ```sh
-git clone --depth 1 --branch v0.3.0 https://github.com/Perdixky/zigexec.git
+git clone --depth 1 --branch v0.4.0 https://github.com/Perdixky/zigexec.git
 cd zigexec
 zig build run -Dtls=false
 ```
@@ -42,6 +42,19 @@ exe.root_module.addImport("zigexec", dep.module("zigexec"));
 ```
 
 For TLS, remove `.tls = false` and install OpenSSL development headers. The build uses `ziglang/translate-c` to generate bindings.
+
+## Use the execution core on its own
+
+Set `.core = true` in the dependency above and keep using `@import("zigexec")`. Non-Linux targets select the core by default. The core leaves out Linux I/O and requires neither libc nor OpenSSL.
+
+Run these commands in the zigexec checkout. The first runs the core tests on the host. The second compiles the [simulated device sender](../tests/device_sender.zig) into a Cortex-M4 object file.
+
+```sh
+zig build test -Dcore=true
+zig build -Dtarget=thumb-freestanding-eabi -Dcpu=cortex_m4 -Doptimize=ReleaseSmall
+```
+
+In the example, `start` registers a read and returns. The caller later simulates completion with `device.finish`, and the receiver passes the result to `then`. A DMA or FPGA implementation handles the transfer, completion notification and buffer lifetime. On bare metal you can connect and start the operation directly. Thread pools and blocking waits still need platform support.
 
 ## Run a sender
 

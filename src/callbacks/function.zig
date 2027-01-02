@@ -3,8 +3,7 @@
 pub fn Fn(comptime function: anytype) type {
     return struct {
         pub const __zigexec_function = function;
-        pub const __zigexec_prefix = @Tuple(&.{});
-        pub fn __zigexec_call_tuple(_: @This(), args: anytype) @TypeOf(@call(.auto, function, args)) {
+        pub fn callTuple(_: @This(), args: anytype) @TypeOf(@call(.auto, function, args)) {
             return @call(.auto, function, args);
         }
     };

@@ -1,13 +1,15 @@
 //! Comptime-specialized child ownership slots for combinator operations.
 //!
-//! - `ConnectedChild(S, R)`: manages an `OperationOf(S, R)` that may be
+//! - `ConnectedChild(S, R)`: manages a `ChildOf(S, R)` that may be
 //!   connected lazily, retired early before outer cleanup, or cleaned up after
-//!   being connected without ever starting. Idempotent `cleanup()` prevents
+//!   being connected without ever starting. Idempotent `deinit()` prevents
 //!   double-cleanup after early retirement.
 //! - `DeferredChild(S, R)`: shares mutually-exclusive storage between an
-//!   unconnected `sender: S` and its connected `OperationOf(S, R)`. Discards
+//!   unconnected `sender: S` and its connected `ChildOf(S, R)`. Discards
 //!   the sender if never connected, or cleans up the operation if connected.
 const std = @import("std");
+const operation_contract = @import("../protocol/operation.zig");
+const sender_contract = @import("../protocol/sender.zig");
 const receiver_mod = @import("receiver.zig");
 const cleanup_mod = @import("cleanup.zig");
 
@@ -27,9 +29,9 @@ pub fn RetiringChild(comptime S: type, comptime R: type) type {
 }
 
 fn ChildSlot(comptime S: type, comptime R: type, comptime lifetime: enum { fixed, dynamic, retiring }) type {
-    const Op = receiver_mod.OperationOf(S, R);
-    const rebuild = lifetime == .retiring and receiver_mod.isRepeated(R) and cleanup_mod.needsCleanup(Op);
-    const may_consume = rebuild and cleanup_mod.senderNeedsDiscard(S);
+    const Op = operation_contract.ChildOf(S, R);
+    const rebuild = lifetime == .retiring and receiver_mod.isRepeated(R) and operation_contract.hasDeinit(Op);
+    const may_consume = rebuild and sender_contract.senderNeedsDiscard(S);
     return struct {
         op: Op = undefined,
         connected: bool = false,
@@ -37,11 +39,9 @@ fn ChildSlot(comptime S: type, comptime R: type, comptime lifetime: enum { fixed
         const Self = @This();
 
         pub const Operation = Op;
-        pub const deinit_kind = cleanup_mod.deinitKind(Op);
-        pub const needs_cleanup = deinit_kind != .none;
 
         pub fn connect(self: *Self, sender: S, r: anytype) void {
-            std.debug.assert(!self.connected);
+            std.safety.assert(!self.connected);
             if (rebuild) self.saved = .{
                 .sender = if (may_consume and cleanup_mod.transfersResources(sender)) null else sender,
                 .receiver = r,
@@ -52,7 +52,7 @@ fn ChildSlot(comptime S: type, comptime R: type, comptime lifetime: enum { fixed
 
         pub fn start(self: *Self) void {
             if (may_consume and !self.connected) return self.saved.receiver.setStopped();
-            std.debug.assert(self.connected);
+            std.safety.assert(self.connected);
             self.op.start();
         }
 
@@ -60,44 +60,34 @@ fn ChildSlot(comptime S: type, comptime R: type, comptime lifetime: enum { fixed
             return self.connected;
         }
 
-        pub fn cleanup(self: *Self, continuation: anytype) void {
-            if (!self.connected) return continuation.run();
+        const Release = cleanup_mod.Visit(*Self, .deinit, &.{Op}, take);
+        pub const deinit = if (operation_contract.hasDeinit(Op)) Release.run else null;
+        fn take(self: *Self, comptime _: usize) ?*Op {
+            if (!self.connected) return null;
             self.connected = false;
-            cleanup_mod.cleanupOperation(&self.op, continuation);
+            return &self.op;
         }
 
-        pub fn retire(self: *Self, after: anytype) void {
-            if (!needs_cleanup) return after.run();
-            self.cleanup(after);
-        }
-
-        const asynchronous = if (lifetime == .dynamic) deinit_kind == .async_cleanup else cleanup_mod.resetKind(Op) == .async_cleanup;
-        pub const reset = if (asynchronous) resetAsync else resetSync;
+        const Reset = if (lifetime == .dynamic) Release else cleanup_mod.Visit(*Self, .reset, &.{Op}, prepare);
+        // A dynamic slot must become vacant even if its child has no hooks.
+        pub const reset = if (lifetime == .dynamic or rebuild or operation_contract.hasReset(Op)) Reset.run else null;
         fn restore(self: *Self) void {
             const sender = if (may_consume) self.saved.sender orelse return else self.saved.sender;
             self.connect(sender, self.saved.receiver);
         }
-        fn resetSync(self: *Self) void {
-            if (lifetime == .dynamic) return self.cleanup(cleanup_mod.CleanupContinuation.noop);
-            if (rebuild and !self.connected) return self.restore();
-            if (self.connected) cleanup_mod.resetOperationSync(&self.op);
-        }
-        fn resetAsync(self: *Self, after: cleanup_mod.CleanupContinuation) void {
-            if (lifetime == .dynamic) return self.cleanup(after);
+        fn prepare(self: *Self, comptime _: usize) ?*Op {
             if (rebuild and !self.connected) {
                 self.restore();
-                return after.run();
+                return null;
             }
-            if (!self.connected) return after.run();
-            cleanup_mod.resetOperation(&self.op, after);
+            return if (self.connected) &self.op else null;
         }
     };
 }
 
 pub fn DeferredChild(comptime S: type, comptime R: type) type {
-    const Op = receiver_mod.OperationOf(S, R);
-    const needs_discard = cleanup_mod.senderNeedsDiscard(S);
-    const op_needs_cleanup = cleanup_mod.needsCleanup(Op);
+    const Op = operation_contract.ChildOf(S, R);
+    const needs_discard = sender_contract.senderNeedsDiscard(S);
     return struct {
         storage: union {
             sender: S,
@@ -108,21 +98,19 @@ pub fn DeferredChild(comptime S: type, comptime R: type) type {
         const State = enum(u8) { empty, pending, connected };
 
         pub const Operation = Op;
-        pub const needs_cleanup = needs_discard or op_needs_cleanup;
-        pub const deinit_kind = cleanup_mod.DeinitKind.combine(cleanup_mod.deinitKind(Op), if (needs_discard) .sync else .none);
 
         pub fn initPending(sender: S) Self {
             return .{ .storage = .{ .sender = sender }, .state = .pending };
         }
 
         pub fn setPending(self: *Self, sender: S) void {
-            std.debug.assert(self.state == .empty);
+            std.safety.assert(self.state == .empty);
             self.storage = .{ .sender = sender };
             self.state = .pending;
         }
 
         pub fn connect(self: *Self, r: anytype) void {
-            std.debug.assert(self.state == .pending);
+            std.safety.assert(self.state == .pending);
             const sender = self.storage.sender;
             self.storage = .{ .op = undefined };
             receiver_mod.connectChild(&self.storage.op, sender, r);
@@ -135,23 +123,45 @@ pub fn DeferredChild(comptime S: type, comptime R: type) type {
         }
 
         pub fn start(self: *Self) void {
-            std.debug.assert(self.state == .connected);
+            std.safety.assert(self.state == .connected);
             self.storage.op.start();
         }
 
-        pub fn cleanup(self: *Self, continuation: anytype) void {
-            switch (self.state) {
-                .empty => continuation.run(),
-                .pending => {
-                    self.state = .empty;
-                    cleanup_mod.discardSender(&self.storage.sender);
-                    continuation.run();
-                },
-                .connected => {
-                    self.state = .empty;
-                    cleanup_mod.cleanupOperation(&self.storage.op, continuation);
-                },
+        const Release = cleanup_mod.Visit(*Self, .deinit, &.{Op}, take);
+        pub const deinit = if (needs_discard or operation_contract.hasDeinit(Op)) Release.run else null;
+        fn take(self: *Self, comptime _: usize) ?*Op {
+            const state = self.state;
+            self.state = .empty;
+            switch (state) {
+                .empty => {},
+                .pending => cleanup_mod.discardSender(&self.storage.sender),
+                .connected => return &self.storage.op,
             }
+            return null;
+        }
+    };
+}
+
+/// A one-shot operation with no destructor is dead at completion. Reuse its
+/// space for a delayed value. Keep separate storage when cleanup or reset still
+/// needs the child. Only the child itself may publish into this slot.
+pub fn Handoff(comptime Child: type, comptime Result: type, comptime repeated: bool) type {
+    if (!repeated and !operation_contract.hasDeinit(Child)) return union {
+        child: Child,
+        result: Result,
+
+        pub fn save(self: *@This(), value: Result) void {
+            self.* = .{ .result = value };
+        }
+    };
+    return struct {
+        child: Child,
+        result: Result = undefined,
+        pub const deinit = cleanup_mod.ForwardChild(@This()).deinit;
+        pub const reset = cleanup_mod.ForwardChild(@This()).reset;
+
+        pub fn save(self: *@This(), value: Result) void {
+            self.result = value;
         }
     };
 }

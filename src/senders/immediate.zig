@@ -1,7 +1,8 @@
-const behaviour = @import("../detail/completion_behaviour.zig");
-const tuple = @import("../detail/tuple.zig");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const c = @import("../execution/protocol.zig");
+const tuple = @import("../meta/tuple.zig");
+const completions = @import("../protocol/completion.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const ownership = @import("../execution/ownership.zig");
+const receivers = @import("../execution/receiver.zig");
 pub fn Immediate(comptime V: type) type {
     return ImmediateKind(V, null);
 }
@@ -10,41 +11,47 @@ pub fn ImmediateKind(comptime V: type, comptime channel: ?enum { value, err, sto
         .value => V,
         .err => anyerror,
         .stopped => void,
-    } else c.Completion(V);
-    const owns_value = @import("../execution/value_traits.zig").containsOwned(Storage);
+    } else completions.Completion(V);
+    const owns_value = @import("../protocol/ownership.zig").containsOwned(Storage);
     return struct {
         payload: Storage,
-        pub const completion_behaviour: behaviour.CompletionBehaviour = .inline_completion;
+        pub const __zigexec_sync_cleanup = true;
+        pub const CompletionBehavior = struct {
+            pub const timing: behavior.Timing = .synchronous;
+            pub const affinity: behavior.Affinity = .same_thread;
+            pub const __zigexec_tail = true;
+            pub const value = if (channel == null or channel == .value) struct {} else .never;
+            pub const err = if (channel == null or channel == .err) struct {} else .never;
+            pub const stopped = if (channel == null or channel == .stopped or owns_value) struct {} else .never;
+        };
         pub const Values = V;
-        pub const needs_discard = owns_value;
+        pub const discard = if (owns_value) release else null;
         const Self = @This();
-        pub fn discard(self: *Self) void {
-            c.discardOwned(&self.payload);
+        fn release(self: *Self) void {
+            ownership.discardOwned(&self.payload);
         }
         pub fn Operation(comptime R: type) type {
             return struct {
-                receiver: c.TypedReceiver(V, R),
+                receiver: receivers.Receiver(V, R),
                 payload: Storage,
-                started: StartGuard = .{},
                 pending: if (owns_value) bool else void = if (owns_value) true else {},
-                pub const needs_cleanup = owns_value;
-                pub fn deinit(self: *@This()) void {
-                    if (owns_value and self.pending) {
+                pub const deinit = if (owns_value) releasePending else null;
+                fn releasePending(self: *@This()) void {
+                    if (self.pending) {
                         self.pending = false;
-                        c.discardOwned(&self.payload);
+                        ownership.discardOwned(&self.payload);
                     }
                 }
                 pub fn start(self: *@This()) void {
-                    self.started.begin();
                     if (owns_value) {
                         if (!self.pending) return self.receiver.setStopped();
                         self.pending = false;
                     }
+                    const payload = if (owns_value) ownership.moveValue(&self.payload) else self.payload;
                     if (channel) |k| switch (k) {
-                        .value => self.receiver.setValue(&self.payload),
-                        .err => self.receiver.setValue(self.payload),
+                        .value, .err => self.receiver.setValue(payload),
                         .stopped => self.receiver.setStopped(),
-                    } else self.receiver.complete(&self.payload);
+                    } else self.receiver.complete(payload);
                 }
             };
         }

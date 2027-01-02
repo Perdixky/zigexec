@@ -1,8 +1,9 @@
 //! Allocation-free asynchronous waiter queue, lock-free post-unlock completion
 //! batching, and generic mutex-guarded wait operation.
 const std = @import("std");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
-const c = @import("../execution/protocol.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const tokens = @import("../protocol/stop_token.zig");
+const receivers = @import("../execution/receiver.zig");
 
 pub const Outcome = enum { success, closed, stopped };
 
@@ -107,26 +108,25 @@ pub const Batch = struct {
 
 /// Spec admits a request with the resource mutex held. Wait calls `attach`
 /// only when parking the node. Once dequeued, the outcome is fixed and
-/// cancellation is inert. `result` returns a tuple in stable storage.
+/// cancellation is inert. `result` transfers the success tuple by value.
 pub fn Wait(comptime Spec: type) type {
     return struct {
         spec: Spec,
         pub const Values = Spec.Values;
-        pub const needs_discard = @hasDecl(Spec, "discard") and @TypeOf(Spec.discard) != @TypeOf(null);
-        pub fn discard(self: *Self) void {
-            if (needs_discard) self.spec.discard();
+        pub const discard = if (@import("../protocol/sender.zig").hasRelease(Spec, "discard")) release else null;
+        fn release(self: *Self) void {
+            self.spec.discard();
         }
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
-            const stoppable = @FieldType(c.EnvOf(R), "stop_token") != c.NeverStopToken;
+            const stoppable = @FieldType(receiver_contract.EnvOf(R), "stop_token") != tokens.NeverStopToken;
             return struct {
                 spec: Spec,
-                receiver: c.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 node: Node = .{ .complete = complete },
-                callback: c.StopCallbackFor(R) = .{},
+                callback: receivers.StopCallbackFor(R) = .{},
                 canceled: bool = false,
-                started: StartGuard = .{},
                 const Op = @This();
 
                 fn admitLocked(self: *Op, batch: *Batch) void {
@@ -142,7 +142,6 @@ pub fn Wait(comptime Spec: type) type {
                 }
 
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     const token = self.receiver.getEnv().stop_token;
                     if (token.stopRequested()) return self.receiver.setStopped();
                     const mutex = self.spec.mutex();
@@ -186,8 +185,7 @@ pub fn Wait(comptime Spec: type) type {
                     const self: *Op = @fieldParentPtr("node", node);
                     self.callback.deinit();
                     if (node.outcome == .stopped) return self.receiver.setStopped();
-                    const output = self.spec.result(node.outcome) catch |err| return self.receiver.setValue(err);
-                    self.receiver.setValue(output);
+                    self.receiver.setValue(self.spec.result(node.outcome));
                 }
             };
         }

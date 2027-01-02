@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".bench-cache"
 LIBRARIES = ["zigexec", "libxev", "zio"]
+LIBXEV_PAIR = ["zigexec-flags0", "libxev", "zigexec"]
 PIPELINE_MODES = ["zigexec-serial", "zigexec-queued", "zigexec-pooled"]
 SCENARIOS = [(64, 1), (64, 32), (64, 256), (4096, 1), (4096, 32), (16384, 32)]
 
@@ -51,10 +52,15 @@ def stop(process):
             stream.close()
 
 
+def server_binary(library):
+    return "zigexec" if library in (*PIPELINE_MODES, "zigexec-flags0") else library
+
+
 @contextlib.contextmanager
 def server(library, cpu, server_args=()):
-    binary = "zigexec" if library in PIPELINE_MODES else library
-    mode_args = {"zigexec-queued": ["--queued"], "zigexec-pooled": ["--pooled"]}.get(library, [])
+    binary = server_binary(library)
+    mode_args = {"zigexec-queued": ["--queued"], "zigexec-pooled": ["--pooled"],
+                 "zigexec-flags0": ["--no-defer-taskrun"]}.get(library, [])
     process = subprocess.Popen(
         ["taskset", "-c", str(cpu), str(CACHE / f"{binary}-echo"), "0", *mode_args, *server_args],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -79,9 +85,9 @@ def receive_exact(sock, count):
     return data
 
 
-def verify(library, cpu):
+def verify(library, cpu, server_args=()):
     """Same correctness gates for all servers; never time invalid echoes."""
-    with server(library, cpu) as (process, port):
+    with server(library, cpu, server_args) as (process, port):
         def connect():
             return socket.create_connection(("127.0.0.1", port), timeout=10)
 
@@ -127,6 +133,52 @@ def verify(library, cpu):
     print(f"verified {library}: binary data, 1 MiB fragmentation, half-close, 32 clients + idle, reset/reconnect", flush=True)
 
 
+def drained(process, *, reset=False):
+    output, _ = process.communicate(timeout=10)
+    if process.returncode or (not reset and output) or (reset and "session error:" not in output):
+        raise RuntimeError(f"unexpected server exit {process.returncode}: {output!r}")
+
+
+def verify_lifecycle(library, cpu, options):
+    def connect():
+        return socket.create_connection(("127.0.0.1", port), timeout=5)
+
+    def ping(sock):
+        sock.sendall(b"ping")
+        if receive_exact(sock, 4) != b"ping":
+            raise RuntimeError("echo mismatch")
+
+    # Only one permit. An RST must report a session error and release admission.
+    with server(library, cpu, [*options, "--sessions", "2", "--max-connections", "1"]) as (process, port):
+        with connect() as first, connect() as second:
+            ping(first)
+            second.sendall(b"next")
+            if select.select([second], [], [], .05)[0]:
+                raise RuntimeError("connection limit not enforced")
+            first.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            first.close()
+            if receive_exact(second, 4) != b"next":
+                raise RuntimeError("failed to resume admission after reset")
+            second.shutdown(socket.SHUT_WR)
+            if second.recv(1):
+                raise RuntimeError("expected EOF")
+        drained(process, reset=True)
+
+    # Hold established reads open. The last accept requests scope cancellation
+    # while all earlier peers are still connected. Never let SIGTERM count as a drain.
+    with server(library, cpu, [*options, "--sessions", "9", "--cancel-on-last"]) as (process, port):
+        with contextlib.ExitStack() as stack:
+            idle = [stack.enter_context(connect()) for _ in range(8)]
+            for sock in idle:
+                ping(sock)
+            trigger = stack.enter_context(connect())
+            for sock in [*idle, trigger]:
+                if sock.recv(1):
+                    raise RuntimeError("trailing data after cancellation")
+            drained(process)
+    print(f"verified {library}: admission, error reporting, pending read cancellation and drain", flush=True)
+
+
 def process_stats(pid):
     # /proc/PID/stat reports process-wide CPU, including the reactor thread.
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -163,6 +215,10 @@ def trial(library, size, connections, args):
     if framed and library in ("zigexec", *PIPELINE_MODES):
         options.append("--length-prefixed")
     pipeline_metrics = library in PIPELINE_MODES
+    paired = getattr(args, "libxev_pair", False)
+    if paired:
+        # Reserve the last accept until after /proc sampling and client drain.
+        options.extend(("--sessions", str(connections + 1)))
     load_options = ["--framed"] if framed else []
     if getattr(args, "inflight", 1) != 1:
         load_options.extend(("--inflight", str(args.inflight)))
@@ -204,6 +260,12 @@ def trial(library, size, connections, args):
             if process.poll() is not None:
                 raise RuntimeError("server exited during benchmark")
             metrics = {}
+            if paired:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as last:
+                    last.shutdown(socket.SHUT_WR)
+                    if last.recv(1):
+                        raise RuntimeError("expected final EOF")
+                drained(process)
             if idle is not None:
                 idle.close()
                 if process.wait(timeout=15) != 0:
@@ -264,6 +326,10 @@ def report(data):
         "RPS counts complete validated echoes. MiB/s counts payload in one direction. "
         "Each column shows the median across trials, with latency percentiles computed per trial (1 µs buckets).",
     ]
+    if config.get("libxev_pair"):
+        lines.extend(["", "The matched pair is zigexec-flags0 and libxev. Both use io_uring flags = 0. "
+                      "The zigexec row uses the default ring setup. All three check pending read cancellation, "
+                      "reset and graceful drain separately from timed TCP traffic."])
     if inflight > 1:
         lines.extend(["", f"Each connection submits {inflight} requests per burst. "
                       "Latency runs from burst submission to each reply."])
@@ -311,6 +377,7 @@ def main():
     parser.add_argument("--scenarios", help="Comma-separated bytes:connections; default includes six cases")
     parser.add_argument("--server-arg", action="append", default=[], help="Pass an argument to each server, for example --server-arg=--tcp-nodelay")
     parser.add_argument("--framed", action="store_true", help="Send identical u32 big-endian length-prefixed traffic to each server")
+    parser.add_argument("--libxev-pair", action="store_true", help="Compare identical ring flags and the default zigexec ring after lifecycle checks")
     parser.add_argument("--pipeline-compare", action="store_true", help="Compare serial, queued and pooled zigexec echo")
     parser.add_argument("--inflight", type=int, default=1, help="Requests per burst, per connection. Latency starts at batch submission")
     parser.add_argument("--read-delay-us", type=int, default=0, help="Pause between replies, one connection per client CPU")
@@ -320,13 +387,21 @@ def main():
     args.client_cpus = [int(cpu) for cpu in args.client_cpus.split(",")]
     libraries = PIPELINE_MODES if args.pipeline_compare else args.libraries.split(",")
     scenarios = [tuple(map(int, item.split(":"))) for item in args.scenarios.split(",")] if args.scenarios else SCENARIOS
+    if args.libxev_pair:
+        if args.pipeline_compare or args.framed or args.server_arg or args.libraries != ",".join(LIBRARIES):
+            parser.error("--libxev-pair supplies its own libraries and raw TCP options")
+        if any(len(s) == 2 and s[1] > 256 for s in scenarios):
+            parser.error("--libxev-pair limits admission to 256 simultaneous clients")
+        libraries = LIBXEV_PAIR
+        args.libraries = ",".join(libraries)
+        args.server_arg = ["--tcp-nodelay", "--entries", "64"]
     if args.seconds <= 0 or args.warmup <= 0 or args.repetitions < 1:
         parser.error("duration, warmup and repetitions must be positive")
     if not args.client_cpus or len(set(args.client_cpus)) != len(args.client_cpus) or args.server_cpu in args.client_cpus:
         parser.error("server and client CPUs must be distinct")
     if not set([args.server_cpu, *args.client_cpus]) <= os.sched_getaffinity(0):
         parser.error("requested CPU is outside process affinity")
-    if not libraries or not set(libraries) <= set([*LIBRARIES, *PIPELINE_MODES, "baseline", "structured"]):
+    if not libraries or not set(libraries) <= set([*LIBRARIES, *PIPELINE_MODES, *LIBXEV_PAIR, "baseline", "structured"]):
         parser.error("unknown library")
     if any(len(s) != 2 or not 8 <= s[0] <= 1048576 or not 1 <= s[1] <= 65536 for s in scenarios):
         parser.error("invalid bytes:connections")
@@ -339,11 +414,13 @@ def main():
     if len(set(siblings.values())) != len(siblings):
         parser.error("select different physical cores; SMT siblings would compete")
     manifest = json.loads((CACHE / "build.json").read_text())
+    if args.libxev_pair and not manifest.get("libxev_pair"):
+        parser.error("rebuild with build.py --libxev-pair first")
     for binary, digest in manifest["binary_sha256"].items():
         if hashlib.sha256((CACHE / binary).read_bytes()).hexdigest() != digest:
             raise RuntimeError(f"binary changed since build: {binary}")
     for library in libraries:
-        binary = "zigexec" if library in PIPELINE_MODES else library
+        binary = server_binary(library)
         if f"{binary}-echo" not in manifest["binary_sha256"]:
             parser.error(f"{library} was not built; use build.py --baseline-ref for a baseline")
         if args.framed:
@@ -356,7 +433,9 @@ def main():
                     client.shutdown(socket.SHUT_WR)
                     assert receive_exact(client, len(wire)) == wire and client.recv(1) == b""
         else:
-            verify(library, args.server_cpu)
+            verify(library, args.server_cpu, args.server_arg if args.libxev_pair else ())
+            if args.libxev_pair:
+                verify_lifecycle(library, args.server_cpu, args.server_arg)
     if args.verify_only:
         return
     data = {
@@ -374,12 +453,23 @@ def main():
     rng = random.Random(args.seed)
     # Interleave competitors within each scenario/round, never run servers in parallel.
     jobs = []
+    rotations = {}
+    if args.libxev_pair:
+        # In six rounds each server is first/middle/last twice for every size.
+        for case in scenarios:
+            first = rng.sample(libraries, len(libraries))
+            orders = [first[i:] + first[:i] for i in range(len(first))]
+            rotations[case] = orders + [order[::-1] for order in orders]
     for repetition in range(args.repetitions):
         shuffled = list(scenarios)
         rng.shuffle(shuffled)
         for size, connections in shuffled:
-            order = list(libraries)
-            rng.shuffle(order)
+            if args.libxev_pair:
+                orders = rotations[size, connections]
+                order = orders[repetition % len(orders)]
+            else:
+                order = list(libraries)
+                rng.shuffle(order)
             jobs.extend((repetition, library, size, connections) for library in order)
     for index, (repetition, library, size, connections) in enumerate(jobs, 1):
         row = trial(library, size, connections, args)

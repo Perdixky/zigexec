@@ -1,13 +1,18 @@
-//! Inspect optimized IR: the actual receiver dispatch must not copy the payload.
+//! Inspect optimized IR for a transparent by-value handoff of a slice.
+//! The receiver consumes the runtime value so the call cannot disappear.
 const ex = @import("zigexec");
-const Values = ex.Values(.{[65536]u8});
-export fn forward(receiver: *const ex.TypedReceiver(Values, *ForwardTarget), values: *const Values) void {
-    receiver.setValue(values);
-}
-const ForwardTarget = struct {
-    pub fn getEnv(_: *@This()) ex.Env {
+const Values = ex.Values(.{[]const u8});
+const Result = error{Failed}!Values;
+const Target = struct {
+    length: usize,
+    pub fn getEnv(_: *@This()) ex.protocol.environment.Env {
         return .{};
     }
-    pub fn setValue(_: *@This(), _: anyerror!*const Values) void {}
-    pub fn setStopped(_: *@This()) void {}
+    pub noinline fn setValue(self: *@This(), result: Result) void {
+        self.length = if (result) |values| values[0].len else |_| 0;
+    }
 };
+export fn forward(target: *Target, result: *const Result) void {
+    const receiver = ex.execution.receiver.Receiver(Values, *Target).init(target);
+    receiver.setValue(result.*);
+}

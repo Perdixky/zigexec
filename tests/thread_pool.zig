@@ -12,7 +12,8 @@ const Counter = struct {
     total: *std.atomic.Value(usize),
     fn run(task: *ex.ScheduleTask) void {
         const self: *Counter = @fieldParentPtr("task", task);
-        std.debug.assert(self.runs.fetchAdd(1, .monotonic) == 0);
+        const previous = self.runs.fetchAdd(1, .monotonic);
+        std.safety.assert(previous == 0);
         _ = self.total.fetchAdd(1, .monotonic);
         for (self.children) |*child| self.pool.getScheduler().submit(&child.task) catch unreachable;
     }

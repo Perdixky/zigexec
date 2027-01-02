@@ -21,7 +21,6 @@ pub fn Dir(comptime C: type) type {
 
 pub fn FileView(comptime C: type) type {
     return struct {
-        pub const borrowed_result = true;
         context: C,
         fd: i32,
         control: ?*res.Control = null,
@@ -103,7 +102,7 @@ fn openLeaf(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOpt
     return res.guard(directoryControl(dir), sender);
 }
 
-/// Resource-owning sender yielding a borrowed FileView; closes asynchronously on cleanup.
+/// Transfer a stable file handle. Call closeAsync() to drain active work.
 pub fn Open(comptime C: type) type {
     return fluent.Sender(res.Owned(C, FileView(C), OpenLeaf(C)));
 }
@@ -111,7 +110,7 @@ pub fn open(context: anytype, dir: anytype, path: [:0]const u8, options: OpenOpt
     const C = @TypeOf(context);
     return res.owned(C, FileView(C), openLeaf(context, dir, path, options));
 }
-/// Resource-owning sender yielding a borrowed DirView; closes asynchronously on cleanup.
+/// Transfer a stable directory handle. Call closeAsync() to drain active work.
 pub fn OpenDir(comptime C: type) type {
     return fluent.Sender(res.Owned(C, DirView(C), OpenLeaf(C)));
 }
@@ -199,7 +198,6 @@ pub fn Directory(comptime C: type) type {
 
 pub fn DirView(comptime C: type) type {
     return struct {
-        pub const borrowed_result = true;
         context: C,
         fd: i32,
         control: ?*res.Control = null,

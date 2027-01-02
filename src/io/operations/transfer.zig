@@ -4,8 +4,9 @@ const std = @import("std");
 const fluent = @import("../../execution/sender.zig");
 const ScheduleTask = @import("../../detail/task.zig").Task;
 const TrampolineScheduler = @import("../../schedulers/trampoline.zig").TrampolineScheduler;
-const core = @import("../../execution/protocol.zig");
-const StartGuard = @import("../../detail/start_guard.zig").StartGuard;
+const operation_contract = @import("../../protocol/operation.zig");
+const receiver_contract = @import("../../protocol/receiver.zig");
+const receivers = @import("../../execution/receiver.zig");
 const io = @import("../root.zig");
 
 pub const Mode = enum { read, write, recv, send };
@@ -31,16 +32,15 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
         pub fn Operation(comptime R: type) type {
             return struct {
                 sender: Self,
-                receiver: core.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 output: Values = .{0},
-                child: core.OperationOf(Leaf, *Op) = undefined,
+                child: operation_contract.ChildOf(Leaf, *Op) = undefined,
                 resume_task: ScheduleTask = .{ .run = resumeTransfer },
-                started: StartGuard = .{},
                 const Op = @This();
                 comptime {
-                    std.debug.assert(!@hasDecl(@FieldType(Op, "child"), "cleanup"));
+                    std.safety.assert(!operation_contract.hasDeinit(@FieldType(Op, "child")));
                 }
-                pub fn getEnv(self: *Op) core.EnvOf(R) {
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn reset(self: *Op) void {
@@ -48,10 +48,9 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
                 }
 
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     const s = self.sender;
-                    if (s.buffer.len == 0) return self.receiver.setValue(&self.output);
+                    if (s.buffer.len == 0) return self.receiver.setValue(self.output);
                     // Linux file positions are signed. Reserve the all-ones value for
                     // current_offset and validate the last byte before the first write.
                     if (file and s.offset != io.current_offset) {
@@ -73,7 +72,7 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
                         .recv => io.recv(s.context, s.fd, part, 0),
                         .send => io.send(s.context, s.fd, part, s.flags),
                     };
-                    core.connectChild(&self.child, next, self);
+                    receivers.connectChild(&self.child, next, self);
                     self.child.start();
                 }
                 fn resumeTransfer(task: *ScheduleTask) void {
@@ -81,13 +80,13 @@ pub fn Transfer(comptime Context: type, comptime mode: Mode) type {
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     self.issue();
                 }
-                pub fn setValue(self: *Op, result: anyerror!*const Values) void {
+                pub fn setValue(self: *Op, result: anyerror!Values) void {
                     const values = result catch |err| return self.receiver.setValue(err);
                     const count = values[0];
                     if (count == 0) return self.receiver.setValue(if (reading) error.UnexpectedEof else error.WriteZero);
-                    std.debug.assert(count <= self.sender.buffer.len - self.output[0]);
+                    std.safety.assert(count <= self.sender.buffer.len - self.output[0]);
                     self.output[0] += count;
-                    if (self.output[0] == self.sender.buffer.len) return self.receiver.setValue(&self.output);
+                    if (self.output[0] == self.sender.buffer.len) return self.receiver.setValue(self.output);
                     (TrampolineScheduler{}).submit(&self.resume_task);
                 }
                 pub fn setStopped(self: *Op) void {

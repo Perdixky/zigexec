@@ -1,7 +1,7 @@
 //! One pull from a provided-buffer receive. Only the reactor mutates the
 //! queue. The slice stays valid until the next start or asynchronous cleanup.
 const std = @import("std");
-const core = @import("../../execution/protocol.zig");
+const receivers = @import("../../execution/receiver.zig");
 const ScheduleTask = @import("../../detail/task.zig").Task;
 const io = @import("../../io/root.zig");
 const buffer_pool = @import("buffer_pool.zig");
@@ -9,11 +9,11 @@ const Request = @import("request.zig");
 const chunk_size = buffer_pool.chunk_size;
 
 pub fn Next(comptime C: type) type {
-    const Handler = if (@typeInfo(C) == .pointer) @typeInfo(C).pointer.child else C;
-    const preserves_bytes = @hasDecl(Handler, "preserveBytes");
+    const preserves_bytes = io.protocol.preservesBytes(C);
     return struct {
         pool: *buffer_pool.Pool,
         fd: i32,
+        fixed_file: ?u16 = null,
         handler: *C,
         input_error: *?anyerror,
         const Spec = @This();
@@ -31,11 +31,10 @@ pub fn Next(comptime C: type) type {
             return struct {
                 const Self = @This();
                 source: Spec,
-                output: Values = undefined,
                 pinned: bool = false,
-                after: core.CleanupContinuation = undefined,
+                closing_task: *ScheduleTask = undefined,
                 task: ScheduleTask = .{ .run = launch },
-                receiver: core.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 selection: Request.BufferSelection,
                 rx: Request = undefined,
                 receiving: bool = false,
@@ -55,7 +54,7 @@ pub fn Next(comptime C: type) type {
                 private: ?[]u8 = null,
                 private_length: usize = 0,
                 stop_task: ScheduleTask = .{ .run = stopOnReactor },
-                stop_callback: core.StopCallbackFor(R) = .{},
+                stop_callback: receivers.StopCallbackFor(R) = .{},
                 stop_queued: std.atomic.Value(bool) = .init(false),
                 preserve: bool = false,
 
@@ -83,16 +82,45 @@ pub fn Next(comptime C: type) type {
                     self.advance();
                 }
 
-                pub fn deinitAsync(self: *Self, after: core.CleanupContinuation) void {
-                    if (!self.pinned) return after.run();
-                    self.after = after;
-                    const context = self.source.pool.context;
-                    self.task.run = close;
-                    if (context.isReactorThread()) close(&self.task) else context.postRetirement(&self.task);
+                pub fn deinit(self: *Self) Close {
+                    return .{ .pull = self };
                 }
 
-                fn close(task: *ScheduleTask) void {
-                    const self: *Self = @fieldParentPtr("task", task);
+                // The close operation owns its reactor job until the last
+                // receive and stop notification have both drained.
+                const Close = struct {
+                    pull: *Self,
+                    pub const Values = @Tuple(&.{});
+
+                    pub fn connectInto(self: Close, out: anytype, target: anytype) void {
+                        out.* = .{ .pull = self.pull, .target = .init(target) };
+                    }
+                    pub fn Operation(comptime Target: type) type {
+                        return struct {
+                            pull: *Self,
+                            target: receivers.Receiver(Close.Values, Target),
+                            task: ScheduleTask = .{ .run = close },
+
+                            pub fn start(self: *@This()) void {
+                                if (!self.pull.pinned) return self.target.setValue(.{});
+                                const context = self.pull.source.pool.context;
+                                if (context.isReactorThread()) close(&self.task) else context.postRetirement(&self.task);
+                            }
+                            fn close(task: *ScheduleTask) void {
+                                const self: *@This() = @fieldParentPtr("task", task);
+                                task.run = complete;
+                                self.pull.closing_task = task;
+                                self.pull.beginClose();
+                            }
+                            fn complete(task: *ScheduleTask) void {
+                                const self: *@This() = @fieldParentPtr("task", task);
+                                self.target.setValue(.{});
+                            }
+                        };
+                    }
+                };
+
+                fn beginClose(self: *Self) void {
                     if (self.hasOffer()) {
                         self.releaseOffer();
                         self.preserve = true;
@@ -153,7 +181,12 @@ pub fn Next(comptime C: type) type {
                     }
                     self.selection.multishot = pool.multishot and pool.context.multishot_recv != .unavailable;
                     self.rx = .{
-                        .description = .{ .recv = .{ .fd = self.source.fd, .buffer = if (private) self.private.? else &.{}, .flags = 0 } },
+                        .description = .{ .recv = .{
+                            .fd = self.source.fd,
+                            .fixed_file = self.source.fixed_file,
+                            .buffer = if (private) self.private.? else &.{},
+                            .flags = 0,
+                        } },
                         .context = self,
                         .complete = received,
                         .cancellable = true,
@@ -270,7 +303,7 @@ pub fn Next(comptime C: type) type {
                         break :blk self.private.?[0..self.private_length];
                     };
 
-                    self.receiver.setValueInto(&self.output, .{bytes});
+                    self.receiver.setValue(.{bytes});
                 }
 
                 fn hasOffer(self: *const Self) bool {
@@ -316,7 +349,7 @@ pub fn Next(comptime C: type) type {
                     if (self.terminal) |result| {
                         self.phase = .completed;
                         return switch (result) {
-                            .value => self.receiver.setValueInto(&self.output, .{null}),
+                            .value => self.receiver.setValue(.{null}),
                             .err => |err| self.receiver.setValue(err),
                             .stopped => self.receiver.setStopped(),
                         };
@@ -337,7 +370,7 @@ pub fn Next(comptime C: type) type {
                         pool.private_buffers -= 1;
                     }
                     pool.context.unpinRetirement();
-                    self.after.run();
+                    self.closing_task.run(self.closing_task);
                 }
             };
         }

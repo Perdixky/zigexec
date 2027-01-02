@@ -1,4 +1,4 @@
-//! Backend-neutral POSIX I/O descriptions. All memory and handles are borrowed
+//! Linux I/O descriptions. All memory and handles are borrowed
 //! until completion; reads/writes may be short, and zero-byte reads indicate EOF.
 const std = @import("std");
 const linux = std.os.linux;
@@ -29,17 +29,19 @@ pub const Kind = enum {
     sleep_until,
 };
 
+/// A non-null fixed_file selects a registered slot on this request's
+/// io_uring. Its owner must hold the slot through completion and cancellation.
 pub const Description = union(Kind) {
     nop,
     read: struct { fd: Handle, buffer: []u8, offset: u64 },
     write: struct { fd: Handle, buffer: []const u8, offset: u64 },
-    recv: struct { fd: Handle, buffer: []u8, flags: u32 },
-    send: struct { fd: Handle, buffer: []const u8, flags: u32 },
+    recv: struct { fd: Handle, buffer: []u8, flags: u32, fixed_file: ?u16 = null },
+    send: struct { fd: Handle, buffer: []const u8, flags: u32, fixed_file: ?u16 = null },
     sleep: u64, // relative monotonic nanoseconds
     open_at: struct { dir: Handle, path: [:0]const u8, flags: u32, mode: u32 },
     close: Handle,
     fsync: Handle,
-    accept: struct { fd: Handle, flags: u32 },
+    accept: struct { fd: Handle, flags: u32, fixed_file: ?u16 = null },
     accept_peer: struct { fd: Handle, flags: u32, address: *linux.sockaddr, length: *linux.socklen_t },
     recvmsg: struct { fd: Handle, msg: *linux.msghdr },
     sendmsg: struct { fd: Handle, msg: *const linux.msghdr_const },

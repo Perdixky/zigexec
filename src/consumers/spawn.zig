@@ -1,6 +1,7 @@
-const c = @import("../execution/protocol.zig");
-const Connection = @import("../execution/connect.zig").Connection;
-const diagnostics = @import("../detail/diagnostics.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const connections = @import("../execution/connect.zig");
+const environment = @import("../protocol/environment.zig");
+const scope_contract = @import("../protocol/scope.zig");
 const meta = @import("../meta.zig");
 const Empty = @Tuple(&.{});
 
@@ -17,9 +18,9 @@ pub fn spawnInherited(sender: anytype, token: @import("../scopes/async_scope.zig
 }
 
 fn launch(sender: anytype, token: anytype, env: anytype, comptime inherited: bool) !void {
-    comptime diagnostics.requireScopeToken(@TypeOf(token), "spawn");
-    const E = @import("../execution/environment.zig").Normalize(@TypeOf(env));
-    const normalized = @import("../execution/environment.zig").normalize(env);
+    comptime scope_contract.requireScopeToken(@TypeOf(token), "spawn");
+    const E = environment.Normalize(@TypeOf(env));
+    const normalized = environment.normalize(env);
     var wrapped = token.wrap(sender);
     const S = @TypeOf(wrapped);
     if (S.Values != Empty) @compileError("zigexec.spawn: task must complete with no values; consume results with then first");
@@ -30,10 +31,11 @@ fn launch(sender: anytype, token: anytype, env: anytype, comptime inherited: boo
         env: if (inherited) void else @TypeOf(env),
         association: Association,
         owner: if (managed) @TypeOf(token) else void,
-        operation: Connection(S, *@This()) = undefined,
+        operation: connections.Connection(S, *@This()) = undefined,
+        retirement: lifetime.Cleanup(connections.Connection(S, *Self), Self, retire) = .{},
         pub fn getEnv(self: *@This()) E {
             if (inherited) return self.owner.state.env;
-            return @import("../execution/environment.zig").normalize(self.env);
+            return environment.normalize(self.env);
         }
         pub fn setValue(self: *@This(), result: anytype) void {
             if (comptime meta.canError(@TypeOf(result))) {
@@ -46,18 +48,14 @@ fn launch(sender: anytype, token: anytype, env: anytype, comptime inherited: boo
             self.completeOwnership();
         }
         fn completeOwnership(self: *@This()) void {
-            c.cleanupOperation(&self.operation, Retire{ .node = self });
+            self.retirement.start(&self.operation, self);
         }
         const Self = @This();
-        const Retire = struct {
-            node: *Self,
-            pub fn run(self: @This()) void {
-                const node = self.node;
-                var association = node.association.take();
-                node.getEnv().allocator.?.destroy(node);
-                association.deinit(); // Only after ALL uses of the allocator end.
-            }
-        };
+        fn retire(self: *Self) void {
+            var association = self.association.take();
+            self.getEnv().allocator.?.destroy(self);
+            association.deinit(); // Only after ALL uses of the allocator end.
+        }
     };
     // Reserve first, so the allocator can itself be a scope-protected resource.
     var association = token.tryAssociate();
@@ -66,6 +64,6 @@ fn launch(sender: anytype, token: anytype, env: anytype, comptime inherited: boo
     const allocator = try normalized.getAllocator();
     const node = try allocator.create(Node);
     node.* = .{ .env = if (inherited) {} else env, .association = association.take(), .owner = if (managed) token else {} };
-    c.connectInto(&node.operation, &wrapped, node);
+    connections.connectInto(&node.operation, &wrapped, node);
     node.operation.start(); // May reclaim node inline.
 }

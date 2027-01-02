@@ -12,14 +12,14 @@
 
 **[Visit website ↗](https://perdixky.github.io/zigexec/)** · [API](https://perdixky.github.io/zigexec/docs/reference/) · [简体中文](README.zh-CN.md)
 
-**Compose concurrent tasks and asynchronous I/O in Zig.** On Linux, the same sender/receiver API schedules work on a thread pool, sets deadlines, reads files and handles TCP, UDP and Unix sockets.
+**Compose concurrent tasks and asynchronous I/O in Zig.** The sender/receiver core works independently of Linux I/O. On Linux, zigexec also provides timers, file operations and TCP, UDP and Unix sockets. Use [`-Dcore=true`](docs/getting_started.md#use-the-execution-core-on-its-own) to build just the core.
 
 ## Run the example
 
 Use **Zig 0.18.0-dev.2015+515fccac4** on Linux. The first example uses only a thread pool, so you can leave TLS off.
 
 ```sh
-git clone --depth 1 --branch v0.3.0 https://github.com/Perdixky/zigexec.git
+git clone --depth 1 --branch v0.4.0 https://github.com/Perdixky/zigexec.git
 cd zigexec
 zig build run -Dtls=false
 ```
@@ -57,13 +57,13 @@ The [echo server](examples/async_echo.zig) accepts one connection per iteration.
 
 ```zig
 _ = try pc.listen(context, options.listen)
-    .then(announce, .{})
-    .letAsyncScope(AcceptLoop, .{
-        .pool = pool,
-        .echo_args = echo_args,
+    .letValue(Serve, .{ .loop = AcceptLoop{
         .permits = &permits,
         .remaining = &remaining,
-    })
+        .cancel_on_last = options.cancel_on_last,
+        .pool = pool,
+        .echo_args = echo_args,
+    } })
     .syncWait(env);
 ```
 
@@ -76,7 +76,7 @@ _ = try pc.listen(context, options.listen)
 | Serve TCP connections or read a file | [Networking](docs/networking.md) · [Files and pipes](docs/files.md) |
 | Look up a type or diagnose kernel errors | [API index](docs/reference.md) · [io_uring](docs/io_uring.md) |
 
-**Upgrading from 0.2?** See the [migration guide](docs/migration.md) for pipeline replacements, sender ownership and error handling.
+**Upgrading from 0.3?** See the [migration guide](docs/migration.md) for changes to the io_uring event loop, custom senders and operation cleanup.
 
 ## Verify your setup
 

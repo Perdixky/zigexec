@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".bench-cache"
 PROBE = r'''
 const LayoutReceiver = struct {
-    pub fn getEnv(_: *@This()) ex.Env { return .{}; }
+    pub fn getEnv(_: *@This()) ex.protocol.environment.Env { return .{}; }
     pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{})) void {}
     pub fn setStopped(_: *@This()) void {}
 };
@@ -25,9 +25,9 @@ pub fn main() void {
     // Same fields/layout as the private Node in consumers/spawn.zig.
     const SpawnNodeLayout = struct {
         allocator: std.mem.Allocator,
-        env: ex.Env,
+        env: ex.protocol.environment.Env,
         association: Association,
-        operation: ex.Connection(Wrapped, *LayoutReceiver),
+        operation: ex.execution.connect.Connection(Wrapped, *LayoutReceiver),
     };
     std.debug.print("Echo factory={d}; Echo loop operation={d}\n", .{ @sizeOf(Echo), @sizeOf(Echo.Loop.Operation(*LayoutReceiver)) });
     printLayout("schedule.letValue(Echo)", A);
@@ -35,7 +35,7 @@ pub fn main() void {
     printLayout("+ uponError(CloseError)", C);
     printLayout("+ letStopped(CloseStopped)", D);
     printLayout("+ scope token wrapper", Wrapped);
-    std.debug.print("Connection={d}; spawn Node layout={d}\n", .{ @sizeOf(ex.Connection(Wrapped, *LayoutReceiver)), @sizeOf(SpawnNodeLayout) });
+    std.debug.print("Connection={d}; spawn Node layout={d}\n", .{ @sizeOf(ex.execution.connect.Connection(Wrapped, *LayoutReceiver)), @sizeOf(SpawnNodeLayout) });
 }
 '''
 
@@ -54,8 +54,8 @@ def main():
         body = r'''
 pub fn main() void {
     std.debug.print("Echo storage={d}; Echo loop operation={d}\n", .{ @sizeOf(Echo), @sizeOf(Echo.Loop.Operation(*Client)) });
-    std.debug.print("Client connection={d}; manually owned Client={d}\n", .{ @sizeOf(ex.Connection(Echo.Loop, *Client)), @sizeOf(Client) });
-    std.debug.print("Server={d}; accept connection={d}\n", .{ @sizeOf(Server), @sizeOf(ex.Connection(Server.AcceptLoop, *Server)) });
+    std.debug.print("Client connection={d}; manually owned Client={d}\n", .{ @sizeOf(ex.execution.connect.Connection(Echo.Loop, *Client)), @sizeOf(Client) });
+    std.debug.print("Server={d}; accept connection={d}\n", .{ @sizeOf(Server), @sizeOf(ex.execution.connect.Connection(Server.AcceptLoop, *Server)) });
 }
 '''
     probe.write_text(source.replace(signature, "pub fn echoMain(init: std.process.Init.Minimal) !void {", 1) + body)

@@ -2,6 +2,8 @@ const std = @import("std");
 const io = @import("../../io/request.zig");
 const Request = @This();
 
+/// A stop callback can race with submit or reach cancel first.
+pinned: @import("../../detail/move_guard.zig").SharedPin = .unbound,
 description: io.Description,
 /// Optional Linux buffer selection for a recv with an empty caller buffer.
 selection: ?*const BufferSelection = null,
@@ -34,6 +36,7 @@ pub const Scratch = extern union {
 };
 
 pub fn finish(self: *Request, result: io.Result) void {
+    self.pinned.assertUnchanged();
     const complete = self.complete;
     const context = self.context;
     complete(context, result);

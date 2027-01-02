@@ -1,9 +1,15 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const cleanup = ex.execution.cleanup;
+const completions = ex.protocol.completion;
+const environment = ex.protocol.environment;
+const tokens = ex.protocol.stop_token;
+const connections = ex.execution.connect;
 const linux = std.os.linux;
 const t = std.testing;
 
 const Backend = struct {
+    pub const withTimeout = ex.time.withTimeout;
     closes: usize = 0,
     pub const Request = @import("io.zig").Backend.Request;
     pub fn cancel(_: *@This(), request: *Request) void {
@@ -51,7 +57,9 @@ const Backend = struct {
 fn Take(comptime Ticket: type, comptime Owner: type) type {
     return struct {
         owner: *Owner,
-        pub fn call(self: @This(), ticket: Ticket) !void {
+        pub fn call(self: @This(), input: Ticket) !void {
+            var ticket = input;
+            defer ticket.deinit();
             try ticket.take(self.owner);
             try t.expectError(error.ResourceAlreadyTaken, ticket.take(self.owner));
         }
@@ -59,6 +67,11 @@ fn Take(comptime Ticket: type, comptime Owner: type) type {
 }
 
 const C = *Backend;
+const FileHandle = ex.protocol.sender.ValueOf(ex.fs.Open(C));
+const DirHandle = ex.protocol.sender.ValueOf(ex.fs.OpenDir(C));
+const Pipe = ex.io.pipe.Open(C).Values;
+const Read = @FieldType(Pipe, "0");
+const WriteEnd = @FieldType(Pipe, "1");
 const Env = .{ .allocator = t.allocator };
 
 fn requireLoopback() !void {
@@ -130,14 +143,16 @@ test "resource-owning files, directories, pipes, and retire compose as pure S/R 
     }
     const dir: ex.fs.DirView(C) = .{ .context = &backend, .fd = ex.fs.cwd };
     const Write = struct {
-        pub fn call(_: @This(), file: ex.fs.FileView(C)) ex.fs.FileView(C).WriteAll {
-            return file.writeAllAt("payload", 0);
+        file: FileHandle = undefined,
+        pub fn call(self: *@This(), file: FileHandle) cleanup.OnDeinit(FileHandle.closeAsync).LetValue(ex.fs.FileView(C).WriteAll, .{}) {
+            self.file = file;
+            return cleanup.onDeinit(&self.file, FileHandle.closeAsync).letValue(file.view().writeAllAt("payload", 0), .{});
         }
     };
     const written = (try ex.fs.open(&backend, dir, path, .{ .flags = .{ .ACCMODE = .WRONLY } })
         .letValue(Write, .{})
         .retire()
-        .syncWait(.{})).?[0];
+        .syncWait(Env)).?[0];
     try t.expectEqual(7, written);
     try t.expectEqual(1, backend.closes);
 
@@ -150,20 +165,24 @@ test "resource-owning files, directories, pipes, and retire compose as pure S/R 
         found: *bool,
         options: ex.fs.EntriesOptions,
         cursor: ex.fs.Directory(C) = undefined,
+        dir: DirHandle = undefined,
         fn visit(found_it: *bool, item: ?ex.fs.Entry) bool {
             const entry = item orelse return true;
             if (std.mem.eql(u8, entry.name, path ++ ".renamed")) found_it.* = true;
             return false;
         }
-        pub fn call(self: *@This(), view: ex.fs.DirView(C)) ex.fs.Directory(C).NextEntry.Then(visit, .{*bool}).RepeatUntil {
-            self.cursor = view.entries(self.options);
-            return self.cursor.next().then(visit, .{self.found}).repeatUntil();
+        const Body = ex.fs.Directory(C).NextEntry.Then(visit, .{*bool}).RepeatUntil;
+        pub fn call(self: *@This(), input: DirHandle) cleanup.OnDeinit(DirHandle.closeAsync).LetValue(Body, .{}) {
+            self.dir = input;
+            self.cursor = self.dir.view().entries(self.options);
+            const scan = self.cursor.next().then(visit, .{self.found}).repeatUntil();
+            return cleanup.onDeinit(&self.dir, DirHandle.closeAsync).letValue(scan, .{});
         }
     };
     _ = try ex.fs.openDir(&backend, dir, ".")
         .letValue(Scan, .{ .found = &found, .options = ex.fs.EntriesOptions{ .worker = &worker, .scratch = &scratch } })
         .retire()
-        .syncWait(.{});
+        .syncWait(Env);
     try t.expect(found);
     try t.expectEqual(2, backend.closes);
     _ = try dir.unlinkAt(path ++ ".renamed", 0).syncWait(.{});
@@ -172,31 +191,37 @@ test "resource-owning files, directories, pipes, and retire compose as pure S/R 
     const PipeTransfer = struct {
         scratch: []u8,
         output: *[6]u8,
-        pub fn call(
-            self: @This(),
-            read: ex.io.pipe.ReadView(C),
-            write: ex.io.pipe.WriteView(C),
-            out_read: ex.io.pipe.ReadView(C),
-            out_write: ex.io.pipe.WriteView(C),
-        ) ex.io.pipe.WriteView(C).WriteAll
+        ends: struct { Read, WriteEnd, Read, WriteEnd } = undefined,
+        const Body = ex.io.pipe.WriteView(C).WriteAll
             .LetValue(ex.io.pipe.WriteView(C).Close, .{})
             .LetValue(ex.io.pipe.ReadView(C).Readable, .{})
             .LetValue(ex.io.Copy(ex.io.pipe.ReadView(C), ex.io.pipe.WriteView(C)), .{})
             .LetValue(ex.io.Copy(ex.io.pipe.ReadView(C), ex.io.pipe.WriteView(C)), .{})
-            .LetValue(ex.io.pipe.ReadView(C).ReadExact, .{}) {
-            return write.writeAll("abcdef")
+            .LetValue(ex.io.pipe.ReadView(C).ReadExact, .{});
+        const Close = cleanup.OnDeinit(Read.closeAsync).LetValue(cleanup.OnDeinit(WriteEnd.closeAsync), .{});
+        fn close(read: *Read, write: *WriteEnd) Close {
+            return cleanup.onDeinit(read, Read.closeAsync).letValue(cleanup.onDeinit(write, WriteEnd.closeAsync), .{});
+        }
+        pub fn call(self: *@This(), r: Read, w: WriteEnd, out_r: Read, out_w: WriteEnd) Close.LetValue(Close, .{}).LetValue(Body, .{}) {
+            self.ends = .{ r, w, out_r, out_w };
+            const read = r.view();
+            const write = w.view();
+            const out_write = out_w.view();
+            const out_read = out_r.view();
+            const body = write.writeAll("abcdef")
                 .letValue(write.close(), .{})
                 .letValue(read.readable(), .{})
                 .letValue(ex.io.copy(read, out_write, self.scratch[0..3], .{ .max_bytes = 4 }), .{})
                 .letValue(ex.io.copy(read, out_write, self.scratch[0..3], .{}), .{})
                 .letValue(out_read.readExact(self.output), .{});
+            return close(&self.ends[0], &self.ends[1]).letValue(close(&self.ends[2], &self.ends[3]), .{}).letValue(body, .{});
         }
     };
     var bytes: [6]u8 = undefined;
     const copied = (try ex.whenAll(.{ ex.io.pipe.open(&backend, .{}), ex.io.pipe.open(&backend, .{}) })
         .letValue(PipeTransfer, .{ .scratch = &scratch, .output = &bytes })
         .retire()
-        .syncWait(.{})).?[0];
+        .syncWait(Env)).?[0];
     try t.expectEqual(6, copied);
     try t.expectEqualStrings("abcdef", &bytes);
     // 2 earlier (file + dir) + 4 pipe fds (1 explicit write.close + 3 cleanup closes).
@@ -211,23 +236,21 @@ test "resource-owning files, directories, pipes, and retire compose as pure S/R 
         }
     };
     const ReturnByte = struct {
-        pub fn call(_: @This(), _: ex.fs.FileView(C)) u8 {
-            return 9;
+        file: FileHandle = undefined,
+        pub fn call(self: *@This(), file: FileHandle) cleanup.OnDeinit(FileHandle.closeAsync).LetValue(ex.Just(.{u8}), .{}) {
+            self.file = file;
+            return cleanup.onDeinit(&self.file, FileHandle.closeAsync).letValue(ex.just(@as(u8, 9)), .{});
         }
     };
     _ = try ex.fs.open(&backend, dir, "/dev/null", .{})
-        .then(ReturnByte, .{})
+        .letValue(ReturnByte, .{})
         .retire()
         .then(VerifyClosed, .{ &backend, 7 })
-        .syncWait(.{});
+        .syncWait(Env);
     try t.expectEqual(7, backend.closes);
 
     // Missing allocator fails explicitly instead of falling back to page_allocator.
-    try t.expectError(error.MissingAllocator, ex.sync.channel(u8, .{ .capacity = 1 }).letValue(struct {
-        pub fn call(_: @This(), _: ex.sync.ChannelView(u8)) ex.Just(.{}) {
-            return ex.just(.{});
-        }
-    }, .{}).syncWait(.{}));
+    try t.expectError(error.MissingAllocator, ex.sync.channel(u8, .{ .capacity = 1 }).syncWait(.{}));
 }
 
 test "timeout checks the deadline before starting the target and ticks retire on handler error" {
@@ -266,7 +289,7 @@ test "channel close drains buffered zero values and a canceled semaphore wait co
     try t.expectEqual(@as(?u32, 7), (try queue.receive().syncWait(.{})).?[0]);
     try t.expectEqual(@as(?u32, null), (try queue.receive().syncWait(.{})).?[0]);
     var semaphore = try ex.sync.Semaphore.init(0, 1);
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     _ = stop.requestStop();
     try t.expectEqual(null, try semaphore.acquire().syncWait(.{ .stop_token = stop.token() }));
@@ -274,52 +297,49 @@ test "channel close drains buffered zero values and a canceled semaphore wait co
     _ = try semaphore.acquire().syncWait(.{});
 }
 
-test "semaphore acquirePermit auto-releases untaken tickets and Permit.hold releases on every completion channel" {
+test "acquirePermit moves a permit and Permit.hold releases on every completion channel" {
     var permits = try ex.sync.Semaphore.init(1, 1);
-
-    // 1. Untaken ticket is released automatically on value, error, and stopped completion.
-    const Ignore = struct {
-        fn ok(_: ex.sync.Semaphore.PermitTicket) void {}
-        fn fail(_: ex.sync.Semaphore.PermitTicket) !void {
+    const Consume = struct {
+        fn ok(input: ex.sync.Semaphore.Permit) void {
+            var permit = input;
+            permit.release();
+        }
+        fn fail(input: ex.sync.Semaphore.Permit) !void {
+            var permit = input;
+            defer permit.release();
             return error.Boom;
         }
-        fn stop(_: ex.sync.Semaphore.PermitTicket) ex.JustStopped(.{}) {
-            return ex.justStopped(ex.Values(.{}));
+        fn stop(permit: ex.sync.Semaphore.Permit) ex.sync.Semaphore.Permit.Hold.LetValue(ex.JustStopped(.{}), .{}) {
+            return permit.hold().letValue(ex.justStopped(ex.Values(.{})), .{});
         }
     };
-    _ = try permits.acquirePermit().then(Ignore.ok, .{}).syncWait(.{});
+    _ = try permits.acquirePermit().then(Consume.ok, .{}).syncWait(.{});
     try t.expectEqual(@as(usize, 1), permits.available);
-    try t.expectError(error.Boom, permits.acquirePermit().then(Ignore.fail, .{}).syncWait(.{}));
+    try t.expectError(error.Boom, permits.acquirePermit().then(Consume.fail, .{}).syncWait(.{}));
     try t.expectEqual(@as(usize, 1), permits.available);
-    try t.expectEqual(null, try permits.acquirePermit().letValue(Ignore.stop, .{}).syncWait(.{}));
+    try t.expectEqual(null, try permits.acquirePermit().letValue(Consume.stop, .{}).syncWait(.{}));
     try t.expectEqual(@as(usize, 1), permits.available);
 
-    // 2. ticket.take() transfers once; second take fails; untaken cleanup does not double-release.
-    const TakeOnce = struct {
-        fn call(ticket: ex.sync.Semaphore.PermitTicket) !ex.sync.Semaphore.Permit {
-            const permit = try ticket.take();
-            try t.expectError(error.ResourceAlreadyTaken, ticket.take());
-            return permit;
-        }
-    };
-    var p1 = (try permits.acquirePermit().then(TakeOnce.call, .{}).syncWait(.{})).?[0];
+    var p = (try permits.acquirePermit().syncWait(.{})).?[0];
+    var p1 = p.move();
+    try t.expect(p.semaphore == null);
     try t.expectEqual(@as(usize, 0), permits.available);
     p1.release();
     p1.release(); // idempotent
     try t.expectEqual(@as(usize, 1), permits.available);
 
-    // 3. Permit.hold() releases on value, error, and stopped completion.
-    const p2 = (try permits.acquirePermit().then(TakeOnce.call, .{}).syncWait(.{})).?[0];
+    // Permit.hold() releases on value, error, and stopped completion.
+    const p2 = (try permits.acquirePermit().syncWait(.{})).?[0];
     try t.expectEqual(@as(usize, 0), permits.available);
     _ = try p2.hold().syncWait(.{});
     try t.expectEqual(@as(usize, 1), permits.available);
 
-    const p3 = (try permits.acquirePermit().then(TakeOnce.call, .{}).syncWait(.{})).?[0];
+    const p3 = (try permits.acquirePermit().syncWait(.{})).?[0];
     try t.expectError(error.Boom, p3.hold().letValue(ex.justError(ex.Values(.{}), error.Boom), .{}).syncWait(.{}));
     try t.expectEqual(@as(usize, 1), permits.available);
 
-    const p4 = (try permits.acquirePermit().then(TakeOnce.call, .{}).syncWait(.{})).?[0];
-    var stop_src: ex.StopSource = .{};
+    const p4 = (try permits.acquirePermit().syncWait(.{})).?[0];
+    var stop_src: tokens.StopSource = .{};
     defer stop_src.deinit();
     _ = stop_src.requestStop();
     try t.expectEqual(null, try p4.hold().syncWait(.{ .stop_token = stop_src.token() }));
@@ -330,15 +350,10 @@ test "resolver retains service identity and observes an expired deadline" {
     var worker = try ex.io.Worker.init(t.allocator, 1, 2);
     defer worker.deinit();
     var backend: Backend = .{};
-    const TakeAddresses = struct {
-        pub fn call(_: @This(), list: ex.net.AddressList) !ex.net.Addresses {
-            return list.take();
-        }
-    };
     for ([_][]const u8{ "127.0.0.1", "localhost" }) |host| {
         const remote = try ex.net.Endpoint.host(host, 123);
         const pc = ex.net.preconnection(.{ .remote = remote, .security = .plaintext }, ex.net.framing.byteStream(.{}));
-        var result = (try pc.resolve(&backend, .{ .worker = &worker }).then(TakeAddresses, .{}).syncWait(Env)).?[0];
+        var result = (try pc.resolve(&backend, .{ .worker = &worker }).syncWait(Env)).?[0];
         defer result.deinit();
         try t.expect(result.items.len > 0);
         try t.expectEqualDeep(remote, result.identity);
@@ -350,12 +365,12 @@ test "resolver retains service identity and observes an expired deadline" {
 
 test "bounded channel hands off FIFO waiters and cancellation removes the middle node" {
     const Receiver = struct {
-        token: ex.StopToken = .{},
-        terminal: ?ex.Completion(ex.Values(.{})) = null,
-        pub fn getEnv(self: *@This()) ex.Env {
+        token: tokens.StopToken = .{},
+        terminal: ?completions.Completion(ex.Values(.{})) = null,
+        pub fn getEnv(self: *@This()) environment.Env {
             return .{ .stop_token = self.token };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!ex.Values(.{})) void {
             _ = result catch |err| {
                 self.terminal = .{ .err = err };
                 return;
@@ -369,13 +384,13 @@ test "bounded channel hands off FIFO waiters and cancellation removes the middle
     var queue = try ex.sync.Channel(u32).init(t.allocator, 1);
     defer queue.deinit();
     _ = try queue.send(0).syncWait(.{});
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     var receivers = [_]Receiver{ .{}, .{ .token = stop.token() }, .{} };
-    var operations: [3]ex.Connection(@TypeOf(queue.send(0)), *Receiver) = undefined;
+    var operations: [3]connections.Connection(@TypeOf(queue.send(0)), *Receiver) = undefined;
     for (&operations, &receivers, 1..) |*op, *receiver, value| {
         var sender = queue.send(@intCast(value));
-        ex.connectInto(op, &sender, receiver);
+        connections.connectInto(op, &sender, receiver);
         op.start();
         try t.expect(receiver.terminal == null);
     }
@@ -402,35 +417,35 @@ test "worker queue remains full until a running blocking call returns after canc
         }
     };
     const Receiver = struct {
-        token: ex.StopToken,
+        token: tokens.StopToken,
         done: ex.RunLoop = .{},
-        terminal: ?ex.Completion(Spec.Values) = null,
-        pub fn getEnv(self: *@This()) ex.Env {
+        terminal: ?completions.Completion(Spec.Values) = null,
+        pub fn getEnv(self: *@This()) environment.Env {
             return .{ .stop_token = self.token };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const Spec.Values) void {
+        pub fn setValue(self: *@This(), result: anyerror!Spec.Values) void {
             _ = result catch |err| return self.finish(.{ .err = err });
             self.finish(.{ .value = .{} });
         }
         pub fn setStopped(self: *@This()) void {
             self.finish(.stopped);
         }
-        fn finish(self: *@This(), value: ex.Completion(Spec.Values)) void {
+        fn finish(self: *@This(), value: completions.Completion(Spec.Values)) void {
             self.terminal = value;
             self.done.finish();
         }
     };
     var worker = try ex.io.Worker.init(t.allocator, 1, 1);
     defer worker.deinit();
-    var source: ex.StopSource = .{};
+    var source: tokens.StopSource = .{};
     defer source.deinit();
     var entered: ex.RunLoop = .{};
     var gate = try ex.sync.Semaphore.init(0, 1);
     const spec = Spec{ .entered = &entered, .gate = &gate };
     var job = ex.io.Worker.job(&worker, spec);
     var receiver: Receiver = .{ .token = source.token() };
-    var operation: ex.Connection(@TypeOf(job), *Receiver) = undefined;
-    ex.connectInto(&operation, &job, &receiver);
+    var operation: connections.Connection(@TypeOf(job), *Receiver) = undefined;
+    connections.connectInto(&operation, &job, &receiver);
     operation.start();
     entered.run();
     const observed_error = ex.io.Worker.job(&worker, spec).syncWait(.{});
@@ -448,40 +463,37 @@ const FileTicket = @FieldType(FileOpen.Values, "0");
 
 test "repeat waits for both pipe closes before opening the next pair" {
     const Round = struct {
-        fn check(backend: *Backend, count: *usize, _: ex.io.pipe.ReadView(C), _: ex.io.pipe.WriteView(C)) !bool {
-            try t.expectEqual(2 * count.*, backend.closes);
-            count.* += 1;
-            return count.* == 3;
+        backend: *Backend,
+        count: *usize,
+        ends: Pipe = undefined,
+        const Close = cleanup.OnDeinit(Read.closeAsync).LetValue(cleanup.OnDeinit(WriteEnd.closeAsync), .{});
+        pub fn call(self: *@This(), r: Read, w: WriteEnd) !Close.LetValue(ex.Just(.{bool}), .{}) {
+            self.ends = .{ r, w };
+            errdefer self.ends[0].deinit();
+            errdefer self.ends[1].deinit();
+            try t.expectEqual(2 * self.count.*, self.backend.closes);
+            self.count.* += 1;
+            return cleanup.onDeinit(&self.ends[0], Read.closeAsync)
+                .letValue(cleanup.onDeinit(&self.ends[1], WriteEnd.closeAsync), .{})
+                .letValue(ex.just(self.count.* == 3), .{});
         }
     };
     var backend: Backend = .{};
     var count: usize = 0;
-    const body = ex.io.pipe.open(&backend, .{}).then(Round.check, .{ &backend, &count });
-    try t.expect((try body.repeatUntil().syncWait(.{})) != null);
+    const body = ex.io.pipe.open(&backend, .{}).letValue(Round, .{ .backend = &backend, .count = &count });
+    try t.expect((try body.repeatUntil().syncWait(Env)) != null);
     try t.expectEqual(6, backend.closes);
 }
 
-test "repeat replays a shared file ticket without leaking subscription references" {
-    const Round = struct {
-        fn inspect(count: *usize, fd: *i32, ticket: FileTicket) !bool {
-            const current = ticket.slot.load(.acquire);
-            if (count.* == 0) fd.* = current;
-            try t.expectEqual(fd.*, current);
-            try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(current, linux.F.GETFD, 0)));
-            count.* += 1;
-            return count.* == 4;
-        }
-    };
+test "a file ticket survives acquisition cleanup and moves exactly once" {
     var backend: Backend = .{};
-    var fd: i32 = -1;
-    var count: usize = 0;
-    {
-        var shared = try ex.fs.openFile(&backend, ex.fs.cwd, "/dev/null", .{}).split(t.allocator);
-        defer shared.deinit();
-        const body = shared.sender().then(Round.inspect, .{ &count, &fd });
-        try t.expect((try body.repeatUntil().syncWait(.{})) != null);
-    }
-    try t.expectEqual(4, count);
+    var ticket = (try ex.fs.openFile(&backend, ex.fs.cwd, "/dev/null", .{}).retire().syncWait(.{})).?[0];
+    defer ticket.deinit();
+    const fd = ticket.fd;
+    var moved = ticket.move();
+    try t.expectEqual(-1, ticket.fd);
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
+    moved.deinit();
     try t.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
 }
 
@@ -504,8 +516,11 @@ test "release requires the last borrow and then closes admission" {
 
 test "openDir keeps an independently opened file available for the downstream to take" {
     const OpenChild = struct {
-        pub fn call(_: @This(), dir: ex.fs.DirView(C)) FileOpen {
-            return ex.fs.openFile(dir.context, dir, "null", .{});
+        handle: DirHandle = undefined,
+        pub fn call(self: *@This(), handle: DirHandle) cleanup.OnDeinit(DirHandle.closeAsync).LetValue(FileOpen, .{}) {
+            self.handle = handle;
+            const dir = handle.view();
+            return cleanup.onDeinit(&self.handle, DirHandle.closeAsync).letValue(ex.fs.openFile(dir.context, dir, "null", .{}), .{});
         }
     };
     var backend: Backend = .{};
@@ -513,45 +528,35 @@ test "openDir keeps an independently opened file available for the downstream to
     const work = ex.fs.openDir(&backend, ex.fs.cwd, "/dev")
         .letValue(OpenChild, .{})
         .then(Take(FileTicket, ex.fs.File(C)), .{&owner});
-    _ = try work.syncWait(.{});
+    _ = try work.syncWait(Env);
     try t.expectEqual(1, backend.closes);
     try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(owner.view().fd, linux.F.GETFD, 0)));
     _ = try owner.close().syncWait(.{});
 }
 
-test "the last split owner closes an untaken descriptor after replay" {
-    const Inspect = struct {
-        pub fn call(_: @This(), ticket: FileTicket) i32 {
-            return ticket.slot.load(.acquire);
-        }
-    };
+test "file handles move through retirement and a scheduler hop before asynchronous close" {
     var backend: Backend = .{};
-    var shared = try ex.fs.openFile(&backend, ex.fs.cwd, "/dev/null", .{}).split(t.allocator);
-    var owner = shared.clone();
-    const fd = (try shared.sender().then(Inspect, .{}).syncWait(.{})).?[0];
-    shared.deinit();
-    try t.expectEqual(fd, (try owner.sender().then(Inspect, .{}).syncWait(.{})).?[0]);
-    owner.deinit();
+    const pool = try ex.ThreadPool.init(t.allocator, 1);
+    defer pool.deinit();
+    var handle = (try ex.fs.open(&backend, ex.fs.cwd, "/dev/null", .{})
+        .retire().continuesOn(pool.getScheduler()).syncWait(Env)).?[0];
+    defer handle.deinit();
+    var moved = handle.move();
+    defer moved.deinit();
+    try t.expect(handle.ptr == null);
+    const fd = moved.view().fd;
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
+    _ = try moved.closeAsync().syncWait(.{});
+    try t.expectEqual(1, backend.closes);
     try t.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
 }
 
-test "split retains an owning result across a downstream scheduler hop after its owner is dropped" {
-    const Shared = ex.Shared(FileOpen);
-    const Drop = struct {
-        shared: *Shared,
-        pub fn call(self: @This(), ticket: FileTicket) FileTicket {
-            self.shared.deinit();
-            return ticket;
-        }
-    };
+test "pipe allocation failure releases a partially initialized pair" {
     var backend: Backend = .{};
-    var shared = try ex.fs.openFile(&backend, ex.fs.cwd, "/dev/null", .{}).split(t.allocator);
-    const pool = try ex.ThreadPool.init(t.allocator, 1);
-    defer pool.deinit();
-    var file: ex.fs.File(C) = .{};
-    const result = shared.sender().then(Drop, .{&shared}).continuesOn(pool.getScheduler());
-    _ = try result.then(Take(FileTicket, ex.fs.File(C)), .{&file}).syncWait(.{});
-    _ = try file.close().syncWait(.{});
+    try t.expectError(error.MissingAllocator, ex.io.pipe.open(&backend, .{}).syncWait(.{}));
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    try t.expectError(error.OutOfMemory, ex.io.pipe.open(&backend, .{}).syncWait(.{ .allocator = failing.allocator() }));
+    try t.expectEqual(failing.allocations, failing.deallocations);
 }
 
 test "syncWait copies the result and drives its start scheduler through asynchronous cleanup" {
@@ -566,30 +571,19 @@ test "syncWait copies the result and drives its start scheduler through asynchro
                 receiver: R,
                 result: Values = .{42},
                 pub fn start(self: *@This()) void {
-                    self.receiver.setValue(&self.result);
+                    self.receiver.setValue(self.result);
                 }
-                pub fn cleanup(self: *@This(), continuation: anytype) void {
-                    const Job = struct {
-                        task: ex.ScheduleTask = .{ .run = finish },
-                        ran: *bool,
-                        after: @TypeOf(continuation),
-                        fn finish(task: *ex.ScheduleTask) void {
-                            const job: *@This() = @fieldParentPtr("task", task);
-                            job.ran.* = true;
-                            const after = job.after;
-                            t.allocator.destroy(job);
-                            after.run();
-                        }
-                    };
-                    const job = t.allocator.create(Job) catch unreachable;
-                    job.* = .{ .ran = self.spec.ran, .after = continuation };
+                const Cleanup = environment.StartSchedulerOf(ex.protocol.receiver.EnvOf(R)).Schedule.Then(finish, .{*bool}).UponError(fail, .{*?anyerror});
+                pub fn deinit(self: *@This()) Cleanup {
                     self.result[0] = 0;
                     const scheduler = self.receiver.getEnv().getStartScheduler() catch unreachable;
-                    scheduler.submit(&job.task) catch |err| {
-                        t.allocator.destroy(job);
-                        self.spec.failure.* = err;
-                        continuation.run();
-                    };
+                    return scheduler.schedule().then(finish, .{self.spec.ran}).uponError(fail, .{self.spec.failure});
+                }
+                fn finish(ran: *bool) void {
+                    ran.* = true;
+                }
+                fn fail(failure: *?anyerror, err: anyerror) void {
+                    failure.* = err;
                 }
             };
         }
@@ -600,7 +594,7 @@ test "syncWait copies the result and drives its start scheduler through asynchro
 
     var ran = false;
     var failure: ?anyerror = null;
-    const result = try ex.asSender(Sender{ .ran = &ran, .failure = &failure }).syncWait(.{});
+    const result = try ex.execution.sender.asSender(Sender{ .ran = &ran, .failure = &failure }).syncWait(.{});
     try t.expectEqual(42, result.?[0]);
     try t.expectEqual(null, failure);
     try t.expect(ran);
@@ -612,7 +606,7 @@ const CopyProbe = struct {
     active: bool = false,
     overlap: bool = false,
     mode: enum { normal, eof, invalid, short } = .normal,
-    cancel: ?*ex.StopSource = null,
+    cancel: ?*tokens.StopSource = null,
 
     pub fn readSome(self: *CopyProbe, buffer: []u8) Count {
         self.reads += 1;
@@ -647,22 +641,17 @@ const CopyProbe = struct {
             return struct {
                 probe: *CopyProbe,
                 output: Values,
-                receiver: ex.TypedReceiver(Values, R),
-                task: ex.ScheduleTask = .{ .run = release },
-                after: ex.CleanupContinuation = undefined,
+                receiver: ex.execution.receiver.Receiver(Values, R),
 
                 pub fn start(self: *@This()) void {
-                    self.receiver.setValue(&self.output);
+                    self.receiver.setValue(self.output);
                 }
-                pub fn deinitAsync(self: *@This(), after: ex.CleanupContinuation) void {
-                    self.after = after;
-                    (ex.TrampolineScheduler{ .max_depth = 1 }).submit(&self.task);
+                pub fn deinit(self: *@This()) ex.TrampolineScheduler.Schedule.Then(release, .{*CopyProbe}) {
+                    return (ex.TrampolineScheduler{ .max_depth = 1 }).schedule().then(release, .{self.probe});
                 }
-                fn release(task: *ex.ScheduleTask) void {
-                    const self: *@This() = @fieldParentPtr("task", task);
-                    self.probe.active = false;
-                    if (self.probe.cancel) |stop| _ = stop.requestStop();
-                    self.after.run();
+                fn release(probe: *CopyProbe) void {
+                    probe.active = false;
+                    if (probe.cancel) |stop| _ = stop.requestStop();
                 }
             };
         }
@@ -704,7 +693,7 @@ test "copy validates counts and stops before constructing a writer after cancell
     probe.mode = .short;
     try t.expectError(error.ShortWrite, transfer.syncWait(.{}));
     try t.expectEqual(1, probe.writes);
-    var stop: ex.StopSource = .{};
+    var stop: tokens.StopSource = .{};
     defer stop.deinit();
     probe.mode = .normal;
     probe.cancel = &stop;

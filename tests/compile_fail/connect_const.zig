@@ -1,7 +1,8 @@
 const ex = @import("zigexec");
+const connections = ex.execution.connect;
 
 test {
     const sender = ex.just(.{});
-    var op: ex.Connection(@TypeOf(sender), void) = undefined;
-    ex.connectInto(&op, &sender, {});
+    var op: connections.Connection(@TypeOf(sender), void) = undefined;
+    connections.connectInto(&op, &sender, {});
 }

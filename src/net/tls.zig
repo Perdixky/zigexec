@@ -5,7 +5,9 @@ const blocking = @import("../detail/blocking.zig");
 const wait = @import("../sync/wait_queue.zig");
 const fluent = @import("../execution/sender.zig");
 const io = @import("../io/root.zig");
-const core = @import("../execution/protocol.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const receivers = @import("../execution/receiver.zig");
 const os = @import("../os/linux.zig");
 const endpoint = @import("endpoint.zig");
 const linux = std.os.linux;
@@ -191,6 +193,8 @@ fn bioControl(_: ?*ssl.BIO, command: c_int, _: c_long, _: ?*anyopaque) callconv(
 }
 
 pub const Session = struct {
+    // Keep the ALPN callback data alive even after the listener is closed.
+    context: Context,
     handle: *anyopaque,
     mutex: blocking.Mutex = .{},
     write_locked: bool = false,
@@ -237,11 +241,12 @@ pub const Session = struct {
             }
         } else ssl.SSL_set_accept_state(handle);
         const require_alpn = if (peer != null) alpn != null else context.hasAlpn();
-        return .{ .handle = handle, .fd = fd, .verify_peer = peer != null, .require_alpn = require_alpn };
+        return .{ .context = context.retain(), .handle = handle, .fd = fd, .verify_peer = peer != null, .require_alpn = require_alpn };
     }
 
     pub fn deinit(self: *Session) void {
         if (comptime enabled) ssl.SSL_free(@ptrCast(self.handle));
+        self.context.deinit();
     }
 
     fn drainWaitersLocked(self: *Session) wait.Batch {
@@ -318,16 +323,15 @@ fn Driver(comptime C: type) type {
         pub fn Operation(comptime R: type) type {
             return struct {
                 sender: Self,
-                receiver: core.TypedReceiver(Values, R),
-                poll: core.OperationOf(io.Poll(C), *Op) = undefined,
-                value: Values = undefined,
+                receiver: receivers.Receiver(Values, R),
+                poll: operation_contract.ChildOf(io.Poll(C), *Op) = undefined,
                 holds_write: bool = false,
                 canceled: bool = false,
-                stop_cb: core.StopCallbackFor(R) = .{},
+                stop_cb: receivers.StopCallbackFor(R) = .{},
                 waiter: wait.Node = .{ .complete = resumeFromWait },
                 const Op = @This();
 
-                pub fn getEnv(self: *Op) core.EnvOf(R) {
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn start(self: *Op) void {
@@ -376,8 +380,7 @@ fn Driver(comptime C: type) type {
                                 const wake = self.releaseWriteLocked(session);
                                 session.mutex.unlock();
                                 wake.run();
-                                self.value = .{count};
-                                self.receiver.setValue(&self.value);
+                                self.receiver.setValue(.{count});
                             },
                             .read, .write => {
                                 const needs_write_lock = (s.action == .write or s.action == .shutdown or outcome == .write);
@@ -391,7 +394,7 @@ fn Driver(comptime C: type) type {
                                 session.mutex.unlock();
                                 wake.run();
                                 const readiness = if (outcome == .read) io.readable(s.context, session.fd) else io.writable(s.context, session.fd);
-                                core.connectChild(&self.poll, readiness, self);
+                                receivers.connectChild(&self.poll, readiness, self);
                                 self.poll.start();
                             },
                         }
@@ -444,7 +447,7 @@ fn Driver(comptime C: type) type {
                     self.abortWrite();
                     self.receiver.setStopped();
                 }
-                pub fn setValue(self: *Op, result: anyerror!*const Values) void {
+                pub fn setValue(self: *Op, result: anyerror!Values) void {
                     _ = result catch |err| {
                         self.abortWrite();
                         self.receiver.setValue(err);

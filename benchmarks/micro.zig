@@ -7,6 +7,8 @@
 //! Each line reports the median of several runs in ns per operation.
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const connections = ex.execution.connect;
 const linux = std.os.linux;
 const Io = ex.io.For(*ex.IoUring);
 
@@ -85,7 +87,7 @@ fn emptyScope(n: usize) !void {
 const QueueBench = struct {
     const Mode = enum { attempt, buffered, handoff, affine };
     const Consumer = struct {
-        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+        pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
             return .{ .start_scheduler = .init(ex.InlineScheduler{}) };
         }
         pub fn setValue(_: *@This(), result: anytype) void {
@@ -111,10 +113,10 @@ const QueueBench = struct {
             } else {
                 var push = if (mode == .affine) q.asyncPush(i) else q.send(i);
                 var pop = if (mode == .affine) q.asyncPop() else q.receive();
-                var first: ex.Connection(@TypeOf(push), *Consumer) = undefined;
-                var second: ex.Connection(@TypeOf(pop), *Consumer) = undefined;
-                ex.connectInto(&first, &push, &receiver);
-                ex.connectInto(&second, &pop, &receiver);
+                var first: connections.Connection(@TypeOf(push), *Consumer) = undefined;
+                var second: connections.Connection(@TypeOf(pop), *Consumer) = undefined;
+                connections.connectInto(&first, &push, &receiver);
+                connections.connectInto(&second, &pop, &receiver);
                 if (mode == .handoff) second.start();
                 first.start();
                 if (mode != .handoff) second.start();
@@ -161,10 +163,10 @@ fn runLoopSchedule(n: usize) !void {
     var remaining = n;
     const Done = struct {
         loop: *ex.RunLoop,
-        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+        pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
             return .{};
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!ex.Values(.{})) void {
             _ = result catch @panic("run loop failed");
             self.loop.finish();
         }
@@ -174,8 +176,8 @@ fn runLoopSchedule(n: usize) !void {
     };
     var done: Done = .{ .loop = &loop };
     var sender = ex.schedule(loop.getScheduler()).then(Countdown, .{&remaining}).repeatUntil();
-    var operation: ex.Connection(@TypeOf(sender), *Done) = undefined;
-    ex.connectInto(&operation, &sender, &done);
+    var operation: connections.Connection(@TypeOf(sender), *Done) = undefined;
+    connections.connectInto(&operation, &sender, &done);
     operation.start();
     loop.run();
 }
@@ -204,7 +206,14 @@ fn poolFanOut(pool: *ex.ThreadPool, n: usize) !void {
     }).syncWait(.{});
 }
 
-/// One nop at a time: framework cost plus one io_uring_enter per operation.
+/// Start and wait from the caller every time, reusing the same ring.
+fn uringNopSyncWait(context: *ex.IoUring, n: usize) !void {
+    for (0..n) |_| {
+        _ = (try context.getScheduler().scheduleNop().syncWait(.{})) orelse return error.UnexpectedStop;
+    }
+}
+
+/// One nop at a time, with one syncWait for the entire chain.
 fn uringNopSerial(context: *ex.IoUring, n: usize) !void {
     var remaining = n;
     _ = try context.getScheduler().scheduleNop().then(Countdown, .{&remaining}).repeatUntil().syncWait(.{});
@@ -225,11 +234,11 @@ fn Lanes(comptime stoppable: bool) type {
         const Lane = struct {
             group: *Group,
             remaining: usize,
-            operation: ex.Connection(Loop, *Lane) = undefined,
-            pub fn getEnv(_: *Lane) ex.UnstoppableEnv {
+            operation: connections.Connection(Loop, *Lane) = undefined,
+            pub fn getEnv(_: *Lane) environment.UnstoppableEnv {
                 return .{};
             }
-            pub fn setValue(self: *Lane, result: anyerror!*const ex.Values(.{})) void {
+            pub fn setValue(self: *Lane, result: anyerror!ex.Values(.{})) void {
                 _ = result catch @panic("lane failed");
                 self.group.finished += 1;
                 if (self.group.finished == lane_count) self.group.done.finish();
@@ -243,7 +252,7 @@ fn Lanes(comptime stoppable: bool) type {
             lanes: [lane_count]Lane = undefined,
             finished: usize = 0,
             done: ex.RunLoop = .{},
-            stop: ex.StopSource = .{},
+            stop: ex.protocol.stop_token.StopSource = .{},
             launch_task: ex.ScheduleTask = .{ .run = launch },
             fn launch(task: *ex.ScheduleTask) void {
                 const self: *Group = @fieldParentPtr("launch_task", task);
@@ -251,7 +260,7 @@ fn Lanes(comptime stoppable: bool) type {
                     const base = self.context.getScheduler().scheduleNop();
                     const loop = base.then(Countdown, .{&lane.remaining}).repeatUntil();
                     var work = if (stoppable) loop.withStopToken(self.stop.token()) else loop;
-                    ex.connectInto(&lane.operation, &work, lane);
+                    connections.connectInto(&lane.operation, &work, lane);
                     lane.operation.start();
                 }
             }
@@ -333,9 +342,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try measure("sync_wait/just.then", filter, 1_000_000, runs, syncWaitJust, .{});
     if (matches("scope/spawn", filter)) {
         const Probe = struct {
-            pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{})) void {}
+            pub fn setValue(_: *@This(), _: anyerror!ex.Values(.{})) void {}
             pub fn setStopped(_: *@This()) void {}
-            pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+            pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
                 return .{};
             }
         };
@@ -344,8 +353,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
             fn call(_: ex.AsyncScopeToken) void {}
         };
         const Bound = @TypeOf(ex.just(.{}).letAsyncScope(Scoped.call, .{}));
-        std.debug.print("scope/empty operation {d} bytes\n", .{@sizeOf(ex.Connection(Bound, *Probe))});
-        std.debug.print("scope/inline task operation {d} bytes\n", .{@sizeOf(ex.Connection(Task, *Probe))});
+        std.debug.print("scope/empty operation {d} bytes\n", .{@sizeOf(connections.Connection(Bound, *Probe))});
+        std.debug.print("scope/inline task operation {d} bytes\n", .{@sizeOf(connections.Connection(Task, *Probe))});
     }
     try measure("scope/spawn", filter, 200_000, runs, spawnBatch, .{});
     try measure("scope/future_wait", filter, 100_000, runs, observeBatch, .{});
@@ -375,15 +384,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     const schedule_serial = "io_uring/schedule_serial";
+    const nop_sync_wait = "io_uring/nop_sync_wait";
     const nop_serial = "io_uring/nop_serial";
     const nop_lanes = "io_uring/nop_256_lanes";
     const nop_stoppable = "io_uring/nop_256_stoppable";
-    if (matches(schedule_serial, filter) or matches(nop_serial, filter) or
+    if (matches(schedule_serial, filter) or matches(nop_sync_wait, filter) or matches(nop_serial, filter) or
         matches(nop_lanes, filter) or matches(nop_stoppable, filter))
     {
         const context = try ex.IoUring.init(std.heap.page_allocator, .{});
         defer context.deinit();
         try measure(schedule_serial, filter, 1_000_000, runs, uringScheduleSerial, .{context});
+        try measure(nop_sync_wait, filter, 50_000, runs, uringNopSyncWait, .{context});
         try measure(nop_serial, filter, 1_000_000, runs, uringNopSerial, .{context});
         try measure(nop_lanes, filter, 5_120_000, runs, Lanes(false).run, .{context});
         try measure(nop_stoppable, filter, 5_120_000, runs, Lanes(true).run, .{context});

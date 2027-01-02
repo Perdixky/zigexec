@@ -4,7 +4,10 @@ const workarounds = @import("src/detail/workarounds.zig");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const tls = b.option(bool, "tls", "Enable the OpenSSL network provider") orelse true;
+    const core_only = b.option(bool, "core", "Use the execution API without Linux I/O") orelse (target.result.os.tag != .linux);
+    const tls = b.option(bool, "tls", "Enable the OpenSSL network provider") orelse !core_only;
+    if (core_only and tls) @panic("TLS requires the Linux I/O modules");
+    const entry = b.path(if (core_only) "src/core.zig" else "src/root.zig");
     const options = b.addOptions();
     options.addOption(bool, "tls", tls);
     const openssl = if (tls) blk: {
@@ -23,38 +26,121 @@ pub fn build(b: *std.Build) void {
         break :blk bindings.mod;
     } else null;
     const mod = b.addModule("zigexec", .{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = entry,
         .target = target,
         .optimize = optimize,
     });
-    configureNetwork(mod, options, openssl);
+    if (!core_only) configureNetwork(mod, options, openssl);
+    if (target.result.os.tag == .freestanding) {
+        const probe = b.addObject(.{
+            .name = "device-sender",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/device_sender.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "zigexec", .module = mod }},
+            }),
+        });
+        _ = probe.getEmittedBin();
+        b.getInstallStep().dependOn(&probe.step);
+        return;
+    }
     const tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/root.zig"),
+        .root_source_file = b.path(if (core_only) "tests/core_suite.zig" else "tests/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "zigexec", .module = mod }},
     }) });
+    enableNewElfLinker(tests);
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run the sender/receiver tests");
     test_step.dependOn(&run_tests.step);
     const internal_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = entry,
         .target = target,
         .optimize = optimize,
     }) });
-    configureNetwork(internal_tests.root_module, options, openssl);
+    if (!core_only) configureNetwork(internal_tests.root_module, options, openssl);
     enableNewElfLinker(internal_tests);
     test_step.dependOn(&b.addRunArtifact(internal_tests).step);
+
+    const example = b.addExecutable(.{
+        .name = "zigexec-example",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/when_all.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zigexec", .module = mod }},
+        }),
+    });
+    enableNewElfLinker(example);
+    b.installArtifact(example);
+    b.step("run", "Run the parallel whenAll example").dependOn(&b.addRunArtifact(example).step);
+
+    if (core_only) {
+        b.step("test-all", "Run the execution tests").dependOn(test_step);
+        return;
+    }
+
+    const safety_step = b.step("test-safety", "Check safety diagnostics in debug and safe modes");
+    if (optimize.runtimeSafety()) {
+        const safety = b.addExecutable(.{
+            .name = "zigexec-safety",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/safety.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "zigexec", .module = mod }},
+            }),
+        });
+        enableNewElfLinker(safety);
+        for ([_][]const u8{
+            "copy-connection",
+            "cleanup-copy",
+            "double-start",
+            "start-while-pending",
+            "cleanup-while-pending",
+            "double-cleanup",
+            "start-after-cleanup",
+            "completion-after-cleanup",
+            "env-after-completion",
+            "child-env-after-completion",
+            "env-after-cleanup",
+            "reset-pending-child",
+            "cleanup-pending-child",
+            "copy-child",
+            "completion-before-start",
+            "child-before-start",
+            "child-error-before-start",
+            "double-completion",
+            "copy-callback",
+            "copy-io-context",
+            "copy-io-request",
+            "copy-io-canceled-request",
+            "copy-io-pool",
+            "copy-worker",
+            "copy-file",
+            "move-published-channel",
+            "read-moved-frame",
+            "double-move",
+            "read-released",
+            "escaping-slice",
+            "escaping-token",
+        }) |case| {
+            const run = b.addRunArtifact(safety);
+            run.addArg(case);
+            safety_step.dependOn(&run.step);
+        }
+        test_step.dependOn(safety_step);
+    }
 
     const error_tests = b.step("test-errors", "Verify compile-time API diagnostics");
     const let_value_operand_error = "zigexec.letValue: expected a function, a factory struct type declaring pub fn call(self, ...), or a sender value (Values, Operation(R), connectInto)";
     const diagnostic_cases = .{
         .{ "sequence_container", "zigexec.sequence: expected a tuple of senders" },
-        .{ "sequence_borrow", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
         .{ "sequence_step", "zigexec.sequence: step 1 must be a sender, got bool" },
         .{ "variant_untagged", "zigexec.variantSender: expected a tagged union of senders" },
         .{ "variant_field", "zigexec.variantSender: field 'invalid' must be a sender, got bool" },
-        .{ "channel_endpoint_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
         .{ "when_any_empty", "zigexec.whenAny: requires at least one sender" },
         .{ "when_any_container", "zigexec.whenAny: expected a tuple or named struct of senders" },
         .{ "when_any_sender", "zigexec.whenAny: i64 must return a sender or !sender (Values, Operation(R), connectInto); got i64" },
@@ -85,30 +171,37 @@ pub fn build(b: *std.Build) void {
         .{ "sender_type", "zigexec.letValue: pass a constructed sender value; only a factory callback is passed as a type" },
         .{ "repeat_values", "zigexec.repeat: expected an empty completion tuple; use then to discard values" },
         .{ "repeat_condition", "zigexec.repeatUntil: expected one bool completion value; true finishes, false repeats" },
-        .{ "repeat_reset", "zigexec.repeat: expected pub fn reset(self: *Op) void" },
+        .{ "repeat_reset", "zigexec.reset: expected pub fn reset(self: *Op) void or a sender returning an empty tuple" },
+        .{ "lifecycle_old_deinit", "zigexec: replace the removed cleanup hook with deinit(self: *Op) returning void or an empty sender" },
+        .{ "lifecycle_old_cleanup", "zigexec: replace the removed cleanup hook with deinit(self: *Op) returning void or an empty sender" },
+        .{ "lifecycle_old_reset", "zigexec.reset: expected pub fn reset(self: *Op) void or a sender returning an empty tuple" },
+        .{ "lifecycle_values", "zigexec.reset: lifecycle sender must complete with an empty tuple" },
+        .{ "lifecycle_return", "zigexec.deinit: expected pub fn deinit(self: *Op) void or a sender returning an empty tuple" },
+        .{ "lifecycle_error", "zigexec.deinit: handle lifecycle sender errors before returning it" },
         .{ "invalid_scope_token", "must declare pub fn tryAssociate(self) Assoc" },
         .{ "invalid_scope_association", "must satisfy P3815 scope_association (default-initializable, isEngaged, tryAssociate, take, deinit)" },
-        .{ "connect_by_value", "zigexec.connectInto: pass &sender pointing to a mutable sender variable" },
-        .{ "connect_const", "zigexec.connectInto: pass &sender pointing to a mutable sender variable" },
+        .{ "connect_by_value", "zigexec.execution.connect.connectInto: pass &sender pointing to a mutable sender variable" },
+        .{ "connect_const", "zigexec.execution.connect.connectInto: pass &sender pointing to a mutable sender variable" },
+        .{ "framer_encoder", "zigexec.net: encodeMessage requires an Outgoing type and a method" },
+        .{ "worker_discard", "zigexec.io.Worker: detached jobs require discard(self, Values) void" },
+        .{ "operation_start", "zigexec.operation: expected pub fn start(self: *Op) void" },
+        .{ "receiver_stopped", "zigexec.receiver: provide setStopped(self) void for stopped completion" },
         .{ "receiver_env", "zigexec.receiver: provide getEnv() returning an Env" },
         .{ "receiver_value", "zigexec.receiver: incompatible setValue success payload" },
         .{ "receiver_union", "zigexec.receiver: setValue must accept an error union" },
         .{ "sender_error_query", "zigexec.meta.canError: pass @TypeOf(result) inside setValue instead of a sender type" },
-        .{ "retire_borrowed", "zigexec.retire: completion values must survive cleanup; consume borrowed views before retiring" },
-        .{ "listen_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
-        .{ "accept_pending_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
-        .{ "permit_ticket_escape", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
-        .{ "nested_associate_clone", "zigexec.Associated.clone: cannot clone a sender with pre-connect resources" },
+        .{ "completion_behavior_value", "zigexec: CompletionBehavior must be a struct namespace" },
+        .{ "completion_behavior_channel", "zigexec: CompletionBehavior.err must be .never or a struct namespace" },
+        .{ "completion_behavior_field", "zigexec: declare CompletionBehavior.timing as a public constant or function" },
+        .{ "nested_associate_clone", "zigexec.execution.sender.Sender.clone: sender does not support cloning" },
         .{ "channel_lease_send", "zigexec.sync.Channel.send: use sendOwned(&item) for channel_owned types" },
         .{ "channel_nested_owned_send", "zigexec.sync.Channel.send: wrap nested unique handles in a channel_owned type and use sendOwned" },
-        .{ "scope_borrow", "zigexec.letAsyncScope: consume borrowed results inside the scope before joining" },
         .{ "bulk_width", "zigexec.parallel: width must be positive" },
         .{ "optional_arity", "zigexec.stoppedAsOptional: expected exactly one success value" },
         .{ "owned_metadata", "OwnedMessage requires metadata with independent value storage" },
-        .{ "owned_const_result", "zigexec.receiver: owned results require ValueRef(Values) or a by-value receiver" },
-        .{ "split_owned_receive", "zigexec.split: cannot share a unique owned result; consume it before split or share a one-shot ticket" },
+        .{ "owned_const_result", "zigexec.receiver: incompatible setValue success payload" },
+        .{ "split_owned_receive", "zigexec.split: cannot share a unique owned result; consume it before split" },
         .{ "channel_owned_send", "zigexec.sync.Channel.send: use sendOwned(&item) for channel_owned types" },
-        .{ "sync_wait_borrowed_union", "zigexec: take the I/O result into caller-owned storage in a continuation before syncWait" },
     };
     inline for (diagnostic_cases) |case| {
         const check = b.addTest(.{ .root_module = b.createModule(.{
@@ -135,17 +228,6 @@ pub fn build(b: *std.Build) void {
     all_tests.dependOn(error_tests);
     all_tests.dependOn(&run_io_tests.step);
 
-    const example = b.addExecutable(.{
-        .name = "zigexec-example",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/when_all.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "zigexec", .module = mod }},
-        }),
-    });
-    b.installArtifact(example);
-    b.step("run", "Run the parallel whenAll example").dependOn(&b.addRunArtifact(example).step);
     const io_example = b.addExecutable(.{
         .name = "zigexec-io-uring",
         .root_module = b.createModule(.{
@@ -239,7 +321,7 @@ pub fn build(b: *std.Build) void {
         all_tests.dependOn(test_tls);
     }
 
-    for ([_]*std.Build.Step.Compile{ tests, io_tests, example, io_example, echo_example, micro }) |artifact| {
+    for ([_]*std.Build.Step.Compile{ io_tests, io_example, echo_example, micro }) |artifact| {
         enableNewElfLinker(artifact);
     }
 }

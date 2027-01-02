@@ -1,8 +1,16 @@
 //! Explicit execution policies for bulkChunked and bulkUnchunked. The width
 //! fixes the operation layout. A worker receives a range or visits its indices.
 //! Reuse whenAll for cancellation, submission failures and fan-in.
-const behaviour = @import("../detail/completion_behaviour.zig");
-const c = @import("../execution/protocol.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const child_slots = @import("../execution/child_slot.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const ownership = @import("../execution/ownership.zig");
+const receivers = @import("../execution/receiver.zig");
+const callback_contract = @import("../protocol/callback.zig");
+const callable = @import("../meta/callable.zig");
+const invocation = @import("../callbacks/invoke.zig");
 const types = @import("../types.zig");
 const workarounds = @import("../detail/workarounds.zig");
 const fluent = @import("../execution/sender.zig");
@@ -23,11 +31,12 @@ pub fn parallel(scheduler: anytype, comptime width: usize) Policy(@TypeOf(schedu
 }
 
 pub fn Apply(comptime S: type, comptime P: type, comptime F: type, comptime chunked: bool) type {
+    const direct = P == @TypeOf(sequenced);
     const Schedule = types.Schedule(@FieldType(P, "scheduler"));
     const Prefix = if (chunked) @Tuple(&.{ usize, usize }) else @Tuple(&.{usize});
-    const Args = workarounds.tupleConcatTypeWorkaround(Prefix, S.Values);
-    const Result = c.CheckedResult(F, Args, if (chunked) "bulkChunked" else "bulkUnchunked");
-    if (c.Payload(Result) != void) @compileError("bulk callback must return void or !void");
+    const Args = workarounds.TupleConcatTypeWorkaround(Prefix, S.Values);
+    const Result = callback_contract.CheckedResult(F, Args, if (chunked) "bulkChunked" else "bulkUnchunked");
+    if (callable.Payload(Result) != void) @compileError("bulk callback must return void or !void");
     const Lane = struct {
         callback: F,
         values: *const S.Values,
@@ -36,10 +45,10 @@ pub fn Apply(comptime S: type, comptime P: type, comptime F: type, comptime chun
         pub fn call(self: *@This()) Result {
             if (chunked) {
                 if (self.begin != self.end)
-                    return c.invokeStored(&self.callback, .{ self.begin, self.end } ++ self.values.*);
+                    return invocation.invokeStored(&self.callback, .{ self.begin, self.end } ++ self.values.*);
             } else {
                 for (self.begin..self.end) |i| {
-                    const result = c.invokeStored(&self.callback, .{i} ++ self.values.*);
+                    const result = invocation.invokeStored(&self.callback, .{i} ++ self.values.*);
                     if (@typeInfo(Result) == .error_union) try result;
                 }
             }
@@ -54,25 +63,38 @@ pub fn Apply(comptime S: type, comptime P: type, comptime F: type, comptime chun
         count: usize,
         callback: F,
         pub const Values = S.Values;
-        pub fn getCompletionBehaviour(comptime E: type) behaviour.CompletionBehaviour {
-            return behaviour.chain(&.{ S, Group }, E);
+        pub const CompletionBehavior = behavior.Routes(Route, behavior.bind(behavior.Topology.combine, &.{ S, Group }));
+        fn Route(comptime E: type, comptime out: behavior.Channel) type {
+            const next = behavior.Follow(behavior.ChannelOf(S, E, .value), behavior.ChannelOf(Group, E, out));
+            // The empty range bypasses the worker group on success too.
+            return behavior.Either(behavior.ChannelOf(S, E, out), next);
         }
         const Self = @This();
 
         pub fn Operation(comptime R: type) type {
             return struct {
-                pub const deinit_children = .{ "group", "child" };
-                deinit_state: c.DeinitStorage(.{ c.DynamicChild(Group, Joined), c.OperationOf(S, *Op) }) = .{},
-                receiver: c.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 policy: P,
                 count: usize,
                 callback: F,
-                values: c.ValueRef(Values) = undefined,
-                child: c.OperationOf(S, *Op) = undefined,
-                group: c.DynamicChild(Group, Joined) = .{},
+                values: if (direct) void else Values = undefined,
+                child: ChildOp = undefined,
+                group: if (direct) void else GroupOp = if (direct) {} else .{},
                 const Op = @This();
-                pub const __zigexec_repeated = c.isRepeated(R);
-                pub fn getEnv(self: *Op) c.EnvOf(R) {
+                const GroupOp = child_slots.DynamicChild(Group, Joined);
+                const ChildOp = operation_contract.ChildOf(S, *Op);
+                const Parts = @Tuple(&.{ *GroupOp, *ChildOp });
+                pub const __zigexec_repeated = receivers.isRepeated(R);
+                pub const deinit = if (direct) lifetime.ForwardChild(Op).deinit else if (operation_contract.hasDeinit(GroupOp) or operation_contract.hasDeinit(ChildOp)) releaseChildren else null;
+                pub const reset = if (direct) lifetime.ForwardChild(Op).reset else if (operation_contract.hasReset(GroupOp) or operation_contract.hasReset(ChildOp)) resetChildren else null;
+                fn releaseChildren(self: *Op) lifetime.DeinitAllResult(Parts) {
+                    return lifetime.cleanupOperations(.{ &self.group, &self.child });
+                }
+                fn resetChildren(self: *Op) lifetime.ResetAllResult(Parts) {
+                    return lifetime.resetOperations(.{ &self.group, &self.child });
+                }
+
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn start(self: *Op) void {
@@ -85,6 +107,8 @@ pub fn Apply(comptime S: type, comptime P: type, comptime F: type, comptime chun
                     const values = result catch |err| return self.receiver.setValue(err);
                     // No partitions and no scheduler submission for an empty range.
                     if (self.count == 0) return self.receiver.setValue(values);
+                    ownership.assertDetached(&values, &self.child);
+                    if (direct) return self.runSequenced(values);
                     self.values = values;
                     var tasks: @Tuple(&LaneTypes) = undefined;
                     const size = self.count / P.width;
@@ -94,7 +118,7 @@ pub fn Apply(comptime S: type, comptime P: type, comptime F: type, comptime chun
                         const end = begin + size + @as(usize, @intFromBool(i < extra));
                         task.* = fluent.asSender(self.policy.scheduler.schedule()).then(Lane, .{
                             .callback = self.callback,
-                            .values = values,
+                            .values = &self.values,
                             .begin = begin,
                             .end = end,
                         });
@@ -104,21 +128,36 @@ pub fn Apply(comptime S: type, comptime P: type, comptime F: type, comptime chun
                     self.group.connect(group, Joined{ .op = self });
                     self.group.start();
                 }
+                fn runSequenced(self: *Op, input: Values) void {
+                    // One inline submission polls once and gets a fresh callback each round.
+                    var values = input;
+                    if (self.getEnv().stop_token.stopRequested()) {
+                        ownership.discardOwned(&values);
+                        return self.receiver.setStopped();
+                    }
+                    var lane = Lane{ .callback = self.callback, .values = &values, .begin = 0, .end = self.count };
+                    const outcome = lane.call();
+                    if (@typeInfo(Result) == .error_union) outcome catch |err| {
+                        ownership.discardOwned(&values);
+                        return self.receiver.setValue(err);
+                    };
+                    self.receiver.setValue(values);
+                }
                 const Joined = struct {
                     op: *Op,
-                    pub fn getEnv(self: Joined) c.EnvOf(R) {
+                    pub fn getEnv(self: Joined) receiver_contract.EnvOf(R) {
                         return self.op.getEnv();
                     }
                     pub fn setValue(self: Joined, result: anytype) void {
                         _ = result catch |err| {
-                            c.discardOwned(self.op.values);
+                            ownership.discardOwned(&self.op.values);
                             self.op.receiver.setValue(err);
                             return;
                         };
                         self.op.receiver.setValue(self.op.values);
                     }
                     pub fn setStopped(self: Joined) void {
-                        c.discardOwned(self.op.values);
+                        ownership.discardOwned(&self.op.values);
                         self.op.receiver.setStopped();
                     }
                 };
@@ -127,7 +166,7 @@ pub fn Apply(comptime S: type, comptime P: type, comptime F: type, comptime chun
 
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .policy = self.policy, .count = self.count, .callback = self.callback, .receiver = .init(receiver) };
-            c.connectChild(&out.child, self.sender, out);
+            receivers.connectChild(&out.child, self.sender, out);
         }
     };
 }

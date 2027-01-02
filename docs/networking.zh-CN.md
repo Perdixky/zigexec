@@ -12,7 +12,7 @@ zig build run-async-echo -Dtls=false -- 9000
 
 ## 配置并启动服务
 
-`preconnection` 按值保存端点、传输、安全策略和分帧配置，构造时没有 I/O。用 `Endpoint.host`、`ip4`、`ip6`、`unixPath` 或 `unixAbstract` 描述端点。`Address` 表示解析结果或内核返回的具体地址。需要在连接前查看候选地址时，调用 `pc.resolve(ctx, .{ .worker = &worker })`，在 continuation 中取走候选列表，用完后调用 `deinit()`。
+`preconnection` 按值保存端点、传输、安全策略和分帧配置，构造时没有 I/O。用 `Endpoint.host`、`ip4`、`ip6`、`unixPath` 或 `unixAbstract` 描述端点。`Address` 表示解析结果或内核返回的具体地址。需要在连接前查看候选地址时，调用 `pc.resolve(ctx, .{ .worker = &worker })`，对返回的候选列表用完后调用 `deinit()`。
 
 ```zig
 const std = @import("std");
@@ -36,27 +36,48 @@ const Step = union(enum) {
     send: Stream.Send.Then(more, .{}),
 };
 
-fn reply(stream: Stream, item: Stream.Borrowed) ex.VariantSender(Step) {
-    const frame = item.frame() orelse return ex.variantSender(Step{ .eof = ex.just(true) });
-    return ex.variantSender(Step{ .send = stream.send(frame.payload, .{}).then(more, .{}) });
-}
+const cleanup = ex.execution.cleanup;
+const Reply = struct {
+    stream: Stream,
+    lease: net.BufferLease = undefined,
+    const Work = cleanup.OnDeinit(net.BufferLease.release).LetValue(ex.VariantSender(Step), .{});
 
-const Echo = Stream.Receive.LetValue(reply, .{Stream}).RepeatUntil;
-fn echo(stream: Stream) Echo.LetValue(Stream.ShutdownWrite, .{}) {
-    return stream.receive(.{})
-        .letValue(reply, .{stream})
-        .repeatUntil()
-        .letValue(stream.shutdownWrite(), .{});
-}
+    pub fn call(self: *@This(), item: Stream.OwnedReceive) Work {
+        self.lease = item.lease;
+        const step: Step = if (item.event.frame()) |frame|
+            .{ .send = self.stream.send(frame.payload, .{}).then(more, .{}) }
+        else
+            .{ .eof = ex.just(true) };
+        return cleanup.onDeinit(&self.lease, net.BufferLease.release)
+            .letValue(ex.variantSender(step), .{});
+    }
+};
+
+const Echo = struct {
+    const Handle = ex.protocol.sender.ValueOf(Listener.Accept);
+    const Loop = Stream.Receive.LetValue(Reply, .{}).RepeatUntil;
+    const Work = Loop.LetValue(Stream.ShutdownWrite, .{});
+    handle: Handle = undefined,
+
+    pub fn call(self: *@This(), handle: Handle) cleanup.OnDeinit(Handle.closeAsync).LetValue(Work, .{}) {
+        self.handle = handle;
+        const stream = self.handle.view();
+        const work = stream.receive(.{})
+            .letValue(Reply, .{ .stream = stream })
+            .repeatUntil()
+            .letValue(stream.shutdownWrite(), .{});
+        return cleanup.onDeinit(&self.handle, Handle.closeAsync).letValue(work, .{});
+    }
+};
 
 fn logError(err: anyerror) void {
     std.debug.print("session error: {s}\n", .{@errorName(err)});
 }
 
-fn spawnOne(sessions: ex.AsyncScopeToken, ticket: Listener.PendingTicket) !void {
-    var pending = try ticket.take();
-    errdefer pending.deinit();
-    try sessions.spawn(pending.open().letValue(echo, .{}).uponError(logError, .{}));
+fn spawnOne(sessions: ex.AsyncScopeToken, pending: Listener.Pending) !void {
+    var session = pending.open().letValue(Echo, .{}).uponError(logError, .{});
+    errdefer ex.execution.cleanup.discardSender(&session);
+    try sessions.spawn(session);
 }
 
 fn acceptLoop(sessions: ex.AsyncScopeToken, listener: Listener)
@@ -65,30 +86,51 @@ fn acceptLoop(sessions: ex.AsyncScopeToken, listener: Listener)
     return listener.acceptPending().then(spawnOne, .{sessions}).repeat();
 }
 
-fn run(ctx: *ex.IoUring, env: ex.Env) !void {
-    _ = try pc.listen(ctx, .{}).letAsyncScope(acceptLoop, .{}).syncWait(env);
+const Serve = struct {
+    const Handle = ex.protocol.sender.ValueOf(P.Listen(*ex.IoUring));
+    const Work = ex.Just(.{Listener}).LetAsyncScope(acceptLoop, .{});
+    handle: Handle = undefined,
+
+    pub fn call(self: *@This(), handle: Handle) cleanup.OnDeinit(Handle.closeAsync).LetValue(Work, .{}) {
+        self.handle = handle;
+        const work = ex.just(self.handle.view()).letAsyncScope(acceptLoop, .{});
+        return cleanup.onDeinit(&self.handle, Handle.closeAsync).letValue(work, .{});
+    }
+};
+
+fn run(ctx: *ex.IoUring, env: ex.protocol.environment.Env) !void {
+    _ = try pc.listen(ctx, .{}).letValue(Serve, .{}).syncWait(env);
 }
 ```
 
 ### 管理会话
 
-端口设为 `0` 时，系统会自动分配端口。可以在 `.then(...)` 中用 `listener.localEndpoint()` 读取地址。`pc.listen`、`pc.initiate` 和 `listener.accept` 持有底层资源，向下游借出视图，在清理时异步关闭。需长期持有资源时使用 `listenInto`、`initiateInto`、`acceptInto` 或 `pending.openInto`。
+端口设为 `0` 时，可在 `Serve.call` 中调用 `listener.localEndpoint()` 读取系统分配的地址。监听、拨号和接纳连接的 sender 移交拥有资源的句柄，需要提供环境分配器。外部 owner 可用 `listenInto`、`initiateInto`、`acceptInto` 或 `pending.openInto`。
 
-1. **接纳**　用 `listener.acceptPending()` 取得一次性票据。在 `then` 中调用 `ticket.take()`，用 `sessions.spawn(pending.open()...)` 把 TLS 握手与会话收发交给子任务。
-2. **限流**　如需并发上限，在接纳前用 `permits.acquirePermit()` 取得许可。通过 `permit_ticket.take()` 移交许可，用 `permit.hold().letValue(pending.open(), .{}).letValue(...)` 保证先关闭连接再释放许可。
+1. **接纳**　`listener.acceptPending()` 移交待握手的套接字。将 `pending.open()` 交给子任务，在接纳循环外握手。
+2. **限流**　在接纳前获得许可，用 `permit.hold().letValue(pending.open().letValue(Echo, .{}), .{})` 确保先关闭连接再归还许可。
 3. **退出**　接入结束后，作用域等待已启动的会话。失败或取消时会请求停止，再等清理完成。可执行示例用 `--max-connections 128` 限制活跃会话，`--sessions N` 限制累计接入数量。
 
 ## 选择缓冲区策略
 
 | 回显示例参数 | 每个会话如何处理数据 |
 |---|---|
-| 默认 | 借用一条消息，发完再读下一条。 |
-| `--queued` | 读写分开，每条消息单独分配，默认队列容量为 64。 |
+| 默认 | 逐条收发，发送结束后释放消息存储。 |
+| `--queued` | 读写分开，直接把收到的帧移进队列，默认容量为 64。 |
 | `--pooled` | 同样排队，但复用消息存储。 |
 | `--queue-capacity N` | 设置排队模式下的消息数量上限。 |
 | `--provided-single` 或 `--multishot` | 使用 io_uring 提供的接收缓冲区。 |
 
-`Stream.OwnedMessage.init(allocator, frame)` 将消息复制到独立存储，`initFromPool(pool, frame)` 复用缓冲区。通过 `hold()` 将租借期延长到异步清理结束。所有租借归还后才能销毁缓冲池。
+回显示例把 `OwnedReceive` 直接移交给队列，不再为入队复制数据。`--pooled` 将 `pool.allocator()` 传给 I/O 上下文、队列和会话环境，复用已释放的分配。如果应用需要一份独立的副本，可以调用 `Stream.OwnedMessage.init(allocator, frame)`。
+
+```zig
+var pool = ex.net.BufferPool.init(allocator, .{ .max_cached_bytes = 4 * 1024 * 1024 });
+defer pool.deinit();
+var message = try Stream.OwnedMessage.init(pool.allocator(), frame);
+defer message.deinit();
+```
+
+也可以把 `pool.allocator()` 作为连接分配器传入，复用接收存储。缓冲池必须保持地址稳定，直到所有分配都已释放，包括连接关闭后仍存活的帧。缓冲池按大小分级缓存 64 B 到 64 KiB 的空闲块，更大的请求和对齐要求高于指针对齐的请求直接交给底层分配器。缓存预算不含使用中的内存。跨线程共享池时，底层分配器也需要支持并发。
 
 连接的 `preferReceivePool` 是对 io_uring 接收缓冲池的可选提示，TLS 会回退到普通读取。这个内核接收池与上面的消息存储池相互独立。`setReceivePool` 是兼容别名。调用 `Connection.adopt` 时若帧配置无效，描述符仍由调用者持有。
 
@@ -110,12 +152,12 @@ owner 必须保持地址稳定，直到 `close()` 完成。关闭会取消并排
 
 `view.send(payload, message_context)` 在整条消息提交给本地传输栈后成功。每个方向同时只允许一个操作，冲突时返回 `ResourceBusy`。读写可以并行。
 
-两种接收方式每次都只交付一项。用 `.message`、`.fragment`、`.eof` 区分完整消息、片段和正常结束。只关心数据时可用 `item.frame()`，它仅在 EOF 时返回 `null`。空消息和空数据报仍然是有效帧。
+两种接收方式每次都只交付一项。查看 `receive` 结果中的 `item.event` 或 `receiveInto` 的直接结果，用 `.message`、`.fragment`、`.eof` 区分完整消息、片段和正常结束。只关心数据时可用 `item.frame()`，它仅在 EOF 时返回 `null`。空消息和空数据报仍然是有效帧。
 
-- `view.receive(.{})` 返回 `Stream.Borrowed`。连接在建立时保存 `Env.allocator`，按需分配并复用接收缓冲区。通过 `adopt` 接管已有套接字时使用显式传入的分配器。分配器必须存活到连接关闭完成。借用的帧在下游处理与清理期间保持有效，操作重置或清理后失效。请在 `then` 或 `letValue` 中处理，跨轮保存时复制到独立存储。
+- `view.receive(.{})` 移交一个 `Stream.OwnedReceive`。接收缓冲区已耗尽时直接移交底层分配。读端还需保留后续数据或使用内核缓冲池时，只复制当前帧。该分配可在连接关闭后继续使用。保持分配器有效，并对最后的持有者调用 `deinit()`。异步发送时，在 `letValue` 里显式安排发送结束后释放 lease。
 - `view.receiveInto(&buffer, .{})` 将数据写入调用方的缓冲区并返回 `Stream.Received`。可直接使用 `syncWait`。长度前缀消息遇到 `MessageBufferTooSmall` 时可换大缓冲区重试。
 
-成功收到一帧就会消费它。下游发送失败或取消不会让这帧再次出现。上面的例子让每次发送成功后返回 `false`，遇到 EOF 时返回 `true`，由 `repeatUntil()` 决定是否继续。若要在同一条链中启动另一个独立的读操作，先用 `retire()` 结束前一次借用。
+成功收到一帧就会消费它。下游发送失败或取消不会让这帧再次出现。上面的例子让每次发送成功后返回 `false`，遇到 EOF 时返回 `true`，由 `repeatUntil()` 决定是否继续。
 
 [排队回显示例](../examples/async_echo.zig) 用 `whenAll` 并行运行两个分支。读分支用 `queue.asyncPush(&item)` 移交消息，收到 EOF 后关闭队列。写分支重复 `queue.asyncPop()`，收到 `ChannelClosed` 后正常结束。两个分支共用内联调度器。
 

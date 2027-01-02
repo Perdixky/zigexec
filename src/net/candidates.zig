@@ -3,7 +3,10 @@ const fluent = @import("../execution/sender.zig");
 const io = @import("../io/root.zig");
 const time = @import("../time/root.zig");
 const endpoint = @import("endpoint.zig");
-const core = @import("../execution/protocol.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const child_slots = @import("../execution/child_slot.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const receivers = @import("../execution/receiver.zig");
 const lookup = @import("address_lookup.zig");
 
 pub const Endpoint = endpoint.Endpoint;
@@ -15,27 +18,25 @@ pub const Options = struct {
 };
 
 pub const Addresses = struct {
+    guard: @import("../detail/move_guard.zig").MoveGuard = .init(.live),
     items: []Address,
     identity: Endpoint,
     allocator: std.mem.Allocator,
+    pub fn move(self: *Addresses) Addresses {
+        self.guard.assertEql(.live);
+        const result = self.*;
+        self.guard.transition(.moved);
+        self.items = &.{};
+        return result;
+    }
     pub fn deinit(self: *Addresses) void {
         self.allocator.free(self.items);
-        self.* = undefined;
+        self.guard.transition(.released);
+        self.items = &.{};
     }
 };
 
-pub const List = struct {
-    slot: *Slot,
-    pub const borrowed_result = true;
-    const Slot = struct {
-        available: std.atomic.Value(bool) = .init(false),
-        value: Addresses = undefined,
-    };
-    pub fn take(self: List) !Addresses {
-        if (!self.slot.available.swap(false, .acq_rel)) return error.ResourceAlreadyTaken;
-        return self.slot.value;
-    }
-};
+pub const List = Addresses;
 
 const Lookup = struct {
     host: Endpoint.Host,
@@ -75,15 +76,13 @@ fn ResolveImpl(comptime C: type) type {
             return struct {
                 const Collect = Job.Then(SaveAddresses, .{});
                 const Timed = time.WithOptionalDeadline(C, Collect);
-                pub const deinit_children = .{"child"};
                 sender: Self,
-                receiver: core.TypedReceiver(Values, R),
-                slot: List.Slot = .{},
-                output: Values = undefined,
-                child: core.DynamicChild(Timed, *Op) = .{},
+                receiver: receivers.Receiver(Values, R),
+                child: ChildOp = .{},
                 addresses: ?[]Address = null,
                 const Op = @This();
-                pub fn getEnv(self: *Op) core.EnvOf(R) {
+                const ChildOp = child_slots.DynamicChild(Timed, *Op);
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn start(self: *Op) void {
@@ -101,10 +100,6 @@ fn ResolveImpl(comptime C: type) type {
                         },
                     }
                 }
-                pub const reset = deinit;
-                pub fn deinit(self: *Op) void {
-                    if (self.slot.available.swap(false, .acq_rel)) self.slot.value.deinit();
-                }
                 fn save(self: *Op, addresses: []const Address) void {
                     const allocator = self.getEnv().getAllocator() catch |err| {
                         self.releaseAddresses();
@@ -112,14 +107,11 @@ fn ResolveImpl(comptime C: type) type {
                     };
                     const items = allocator.dupe(Address, addresses);
                     self.releaseAddresses();
-                    self.slot.value = .{
+                    self.receiver.setValue(Values{.{
                         .items = items catch |err| return self.receiver.setValue(err),
                         .identity = self.sender.endpoint_value.?,
                         .allocator = allocator,
-                    };
-                    self.slot.available.store(true, .release);
-                    self.output = .{.{ .slot = &self.slot }};
-                    self.receiver.setValue(&self.output);
+                    }});
                 }
                 const SaveAddresses = struct {
                     op: *Op,
@@ -133,7 +125,7 @@ fn ResolveImpl(comptime C: type) type {
                         self.sender.options.worker.?.allocator.free(addresses);
                     }
                 }
-                pub fn setValue(self: *Op, result: anyerror!*const Collect.Values) void {
+                pub fn setValue(self: *Op, result: anyerror!Collect.Values) void {
                     _ = result catch |err| {
                         self.releaseAddresses();
                         self.receiver.setValue(err);
@@ -144,6 +136,12 @@ fn ResolveImpl(comptime C: type) type {
                 pub fn setStopped(self: *Op) void {
                     self.releaseAddresses();
                     self.receiver.setStopped();
+                }
+                pub fn deinit(self: *Op) lifetime.DeinitResult(ChildOp) {
+                    return lifetime.cleanupOperation(&self.child);
+                }
+                pub fn reset(self: *Op) lifetime.ResetResult(ChildOp) {
+                    return lifetime.resetOperation(&self.child);
                 }
             };
         }

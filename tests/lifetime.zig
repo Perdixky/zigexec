@@ -1,110 +1,97 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const connections = ex.execution.connect;
+const receivers = ex.execution.receiver;
+const fluent = ex.execution.sender;
 const t = std.testing;
 const support = @import("support.zig");
 const Event = support.Event;
-const Payload = [64 * 1024]u8;
-const BigValues = ex.Values(.{Payload});
 
-// No big payload in the sender: only the operation owns the produced bytes.
-const LargeSource = struct {
-    origin: *?*const BigValues,
-    pub const Values = BigValues;
+const Buffer = struct {
+    allocator: std.mem.Allocator,
+    bytes: []u8,
+
+    fn init(allocator: std.mem.Allocator, fill: u8) !Buffer {
+        const bytes = try allocator.alloc(u8, 64 * 1024);
+        @memset(bytes, fill);
+        return .{ .allocator = allocator, .bytes = bytes };
+    }
+
+    pub fn deinit(self: *Buffer) void {
+        self.allocator.free(self.bytes);
+    }
+};
+
+const BufferSource = struct {
+    address: *?[*]u8,
+    pub const Values = ex.Values(.{Buffer});
     pub fn Operation(comptime R: type) type {
         return struct {
-            origin: *?*const BigValues,
-            output: Values = undefined,
-            receiver: ex.TypedReceiver(Values, R),
+            address: *?[*]u8,
+            receiver: receivers.Receiver(Values, R),
             pub fn start(self: *@This()) void {
-                @memset(&self.output[0], 37);
-                self.origin.* = &self.output;
-                self.receiver.setValue(&self.output);
+                const allocator = self.receiver.getEnv().getAllocator() catch |err| return self.receiver.setValue(err);
+                const buffer = Buffer.init(allocator, 37) catch |err| return self.receiver.setValue(err);
+                self.address.* = buffer.bytes.ptr;
+                self.receiver.setValue(.{buffer});
             }
         };
     }
     pub fn connectInto(self: @This(), out: anytype, receiver: anytype) void {
-        out.* = .{ .origin = self.origin, .receiver = .init(receiver) };
+        out.* = .{ .address = self.address, .receiver = .init(receiver) };
     }
 };
 
-test "64 KiB value keeps its address through scopes scheduling and stop forwarding" {
-    var origin: ?*const BigValues = null;
+test "a scheduled receiver takes the original allocation from the sender environment" {
     var loop: ex.RunLoop = .{};
-    var stop: ex.StopSource = .{};
+    var stop: ex.protocol.stop_token.StopSource = .{};
     defer stop.deinit();
-    var task = ex.asSender(LargeSource{ .origin = &origin })
-        .continuesOn(loop.getScheduler())
-        .withStopToken(stop.token());
+    var address: ?[*]u8 = null;
+    const source = fluent.asSender(BufferSource{ .address = &address });
+    try t.expectError(error.MissingAllocator, source.syncWait(.{}));
+    try t.expectError(error.OutOfMemory, source.syncWait(.{ .allocator = t.failing_allocator }));
+    try t.expectEqual(null, address);
+    var task = source.continuesOn(loop.getScheduler()).withStopToken(stop.token());
     const Capture = struct {
-        values: ?*const BigValues = null,
-        finished: bool = false,
-        pub fn getEnv(_: *@This()) ex.Env {
+        buffer: ?Buffer = null,
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{ .allocator = t.allocator };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const BigValues) void {
-            const values = result catch {
-                defer self.completeOwnership();
-                @panic("unexpected error");
-            };
-            defer self.completeOwnership();
-            self.values = values;
-        }
-        pub fn setStopped(self: *@This()) void {
-            defer self.completeOwnership();
-            @panic("unexpected stop");
-        }
-        fn completeOwnership(self: *@This()) void {
-            self.finished = true;
-        }
-    };
-    var capture: Capture = .{};
-    var connection: ex.Connection(@TypeOf(task), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&connection, &task, &capture);
-    connection.start();
-    try t.expect(!capture.finished);
-    try t.expectEqual(null, capture.values);
-    loop.finish();
-    loop.run();
-    try t.expect(capture.finished);
-    try t.expectEqual(origin.?, capture.values.?);
-    try t.expectEqual(37, capture.values.?.*[0][0]);
-    try t.expectEqual(37, capture.values.?.*[0][@sizeOf(Payload) - 1]);
-    // Forwarding nodes add only fixed-size metadata, not another 64 KiB tuple.
-    try t.expect(@sizeOf(@TypeOf(task).Operation(*Capture)) < @sizeOf(LargeSource.Operation(*Capture)) + 8192);
-}
-
-test "then materializes large results in its operation before asynchronous consumption" {
-    const Produce = struct {
-        pub fn call(_: @This()) Payload {
-            return @splat(23);
-        }
-    };
-    var loop: ex.RunLoop = .{};
-    const source = ex.just(.{}).then(Produce, .{});
-    var task = source.continuesOn(loop.getScheduler());
-    const Capture = struct {
-        values: ?*const BigValues = null,
-        pub fn getEnv(_: *@This()) ex.Env {
-            return .{ .allocator = t.allocator };
-        }
-        pub fn setValue(self: *@This(), result: anyerror!*const BigValues) void {
-            const values = result catch @panic("unexpected error");
-            self.values = values;
+        pub fn setValue(self: *@This(), result: anyerror!BufferSource.Values) void {
+            self.buffer = (result catch @panic("unexpected error"))[0];
         }
         pub fn setStopped(_: *@This()) void {
             @panic("unexpected stop");
         }
     };
     var capture: Capture = .{};
-    var connection: ex.Connection(@TypeOf(task), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&connection, &task, &capture);
+    defer if (capture.buffer) |*buffer| buffer.deinit();
+    var connection: connections.Connection(@TypeOf(task), *Capture) = undefined;
+    connections.connectInto(&connection, &task, &capture);
     connection.start();
+    try t.expect(address != null);
+    try t.expectEqual(null, capture.buffer);
     loop.finish();
     loop.run();
-    const address = @intFromPtr(capture.values.?);
-    try t.expect(address >= @intFromPtr(&connection));
-    try t.expect(address + @sizeOf(BigValues) <= @intFromPtr(&connection) + @sizeOf(@TypeOf(connection)));
-    try t.expectEqual(23, capture.values.?.*[0][@sizeOf(Payload) - 1]);
+    ex.execution.cleanup.cleanupOperation(&connection);
+    const bytes = capture.buffer.?.bytes;
+    try t.expectEqual(address.?, bytes.ptr);
+    try t.expectEqual(64 * 1024, bytes.len);
+    try t.expectEqual(37, bytes[0]);
+    try t.expectEqual(37, bytes[bytes.len - 1]);
+}
+
+test "then delivers a heap buffer through a scheduler handoff" {
+    const Produce = struct {
+        pub fn call(_: @This(), allocator: std.mem.Allocator) !Buffer {
+            return Buffer.init(allocator, 23);
+        }
+    };
+    const task = ex.readAllocator().then(Produce, .{}).continuesOn(ex.InlineScheduler{});
+    var buffer = (try task.syncWait(.{ .allocator = t.allocator })).?[0];
+    defer buffer.deinit();
+    try t.expectEqual(23, buffer.bytes[buffer.bytes.len - 1]);
 }
 
 // Delay completion until the source has finished all accesses to its operation.
@@ -116,7 +103,7 @@ const PausedSource = struct {
     pub fn Operation(comptime R: type) type {
         return struct {
             sender: PausedSource,
-            receiver: ex.TypedReceiver(Values, R),
+            receiver: receivers.Receiver(Values, R),
             output: Values = .{42},
             pub fn start(self: *@This()) void {
                 const thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
@@ -128,9 +115,9 @@ const PausedSource = struct {
             fn run(self: *@This()) void {
                 self.sender.published.set();
                 self.sender.proceed.wait();
-                std.debug.assert(self.output[0] == 42);
+                std.safety.assert(self.output[0] == 42);
                 self.sender.exited.store(true, .release);
-                self.receiver.setValue(&self.output);
+                self.receiver.setValue(self.output);
             }
         };
     }
@@ -145,29 +132,29 @@ test "root completion may destroy the producer after its last operation access" 
     var exited: std.atomic.Value(bool) = .init(false);
     var sender: PausedSource = .{ .published = &published, .proceed = &proceed, .exited = &exited };
     const Capture = struct {
-        const Connection = ex.Connection(PausedSource, *@This());
+        const Connection = connections.Connection(PausedSource, *@This());
         connection: *Connection,
         exited: *std.atomic.Value(bool),
         value: i64 = 0,
         retired: std.atomic.Value(bool) = .init(false),
         done: Event = .{},
-        pub fn getEnv(_: *@This()) ex.Env {
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{ .allocator = t.allocator };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const PausedSource.Values) void {
+        pub fn setValue(self: *@This(), result: anyerror!PausedSource.Values) void {
             const values = result catch {
                 defer self.completeOwnership();
                 @panic("unexpected error");
             };
             defer self.completeOwnership();
-            self.value = values.*[0];
+            self.value = values[0];
         }
         pub fn setStopped(self: *@This()) void {
             defer self.completeOwnership();
             @panic("unexpected stop");
         }
         fn completeOwnership(self: *@This()) void {
-            std.debug.assert(self.exited.load(.acquire));
+            std.safety.assert(self.exited.load(.acquire));
             t.allocator.destroy(self.connection);
             self.retired.store(true, .release);
             self.done.set();
@@ -176,7 +163,7 @@ test "root completion may destroy the producer after its last operation access" 
     const Connection = Capture.Connection;
     const connection = try t.allocator.create(Connection);
     var capture: Capture = .{ .connection = connection, .exited = &exited };
-    ex.connectInto(connection, &sender, &capture);
+    connections.connectInto(connection, &sender, &capture);
     connection.start();
     published.wait();
     const premature = capture.retired.load(.acquire);
@@ -197,7 +184,7 @@ test "syncWait waits for producer completion" {
         result: i64 = 0,
         fn run(self: *@This()) void {
             const values = ex.syncWait(self.sender, .{ .allocator = t.allocator }) catch @panic("wait failed");
-            std.debug.assert(self.sender.exited.load(.acquire));
+            std.safety.assert(self.sender.exited.load(.acquire));
             self.result = values.?[0];
             self.returned.store(true, .release);
         }
@@ -219,7 +206,7 @@ test "repeat can restart after asynchronous completion" {
         pub fn Operation(comptime R: type) type {
             return struct {
                 round: *std.atomic.Value(usize),
-                receiver: ex.TypedReceiver(Values, R),
+                receiver: receivers.Receiver(Values, R),
                 generation: usize = 0,
                 output: Values = undefined,
                 pub fn start(self: *@This()) void {
@@ -234,9 +221,9 @@ test "repeat can restart after asynchronous completion" {
                     const generation = self.generation;
                     self.output = .{generation == 100};
                     // All source accesses precede its terminal completion.
-                    std.debug.assert(self.generation == generation);
-                    std.debug.assert(self.round.load(.monotonic) == generation);
-                    self.receiver.setValue(&self.output);
+                    std.safety.assert(self.generation == generation);
+                    std.safety.assert(self.round.load(.monotonic) == generation);
+                    self.receiver.setValue(self.output);
                 }
             };
         }
@@ -245,21 +232,21 @@ test "repeat can restart after asynchronous completion" {
         }
     };
     var round: std.atomic.Value(usize) = .init(0);
-    _ = try ex.asSender(Effect{ .round = &round }).repeatUntil().syncWait(.{ .allocator = t.allocator });
+    _ = try fluent.asSender(Effect{ .round = &round }).repeatUntil().syncWait(.{ .allocator = t.allocator });
     try t.expectEqual(100, round.load(.monotonic));
 }
 
 test "shared results remain owned by each subscription across scheduling and owner release" {
-    var origin: ?*const BigValues = null;
-    var shared = try ex.asSender(LargeSource{ .origin = &origin }).split(t.allocator);
+    const Values = ex.Values(.{u32});
+    var shared = try ex.just(@as(u32, 37)).split(t.allocator);
     var loop: ex.RunLoop = .{};
     var task = shared.sender().continuesOn(loop.getScheduler());
     const Capture = struct {
-        values: ?*const BigValues = null,
-        pub fn getEnv(_: *@This()) ex.Env {
+        values: ?Values = null,
+        pub fn getEnv(_: *@This()) environment.Env {
             return .{ .allocator = t.allocator };
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const BigValues) void {
+        pub fn setValue(self: *@This(), result: anyerror!Values) void {
             const values = result catch @panic("unexpected error");
             self.values = values;
         }
@@ -268,12 +255,12 @@ test "shared results remain owned by each subscription across scheduling and own
         }
     };
     var capture: Capture = .{};
-    var connection: ex.Connection(@TypeOf(task), @TypeOf(&capture)) = undefined;
-    ex.connectInto(&connection, &task, &capture);
+    var connection: connections.Connection(@TypeOf(task), @TypeOf(&capture)) = undefined;
+    connections.connectInto(&connection, &task, &capture);
     connection.start();
     shared.deinit();
     // The shared cache is gone before the subscriber consumes its own result.
     loop.finish();
     loop.run();
-    try t.expectEqual(37, capture.values.?.*[0][@sizeOf(Payload) - 1]);
+    try t.expectEqual(37, capture.values.?[0]);
 }

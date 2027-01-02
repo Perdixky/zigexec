@@ -1,9 +1,10 @@
-//! Dedicated io_uring reactor. SQ/CQ access belongs exclusively to its worker;
-//! submissions and cancellation may originate from any thread.
+//! Caller-driven io_uring reactor. The creating thread owns SQ/CQ access.
+//! Submissions and cancellation may originate from any thread.
 const std = @import("std");
 const linux = std.os.linux;
 const blocking = @import("../../detail/blocking.zig");
 const submitter = @import("submission.zig");
+const FixedFiles = @import("fixed_files.zig");
 const Description = @import("../../io/request.zig").Description;
 const IoResult = @import("../../io/request.zig").Result;
 const decode = @import("completion.zig").decode;
@@ -11,8 +12,13 @@ const io = @import("../../io/root.zig");
 const scheduled = @import("../../detail/scheduled.zig");
 const Context = @This();
 const cancellation = @import("cancellation.zig");
-pub const IoCancellation = cancellation.Registration;
-threadlocal var reactor_context: ?*Context = null;
+pub const Instant = @import("../../time/root.zig").Instant;
+pub const withTimeout = @import("../../time/root.zig").withTimeout;
+pub const withDeadline = @import("../../time/root.zig").withDeadline;
+const run_loop = @import("../../schedulers/run_loop.zig");
+const RunLoop = run_loop.RunLoop;
+threadlocal var reactors: std.DoublyLinkedList = .{};
+threadlocal var poll_fds: std.ArrayList(linux.pollfd) = .empty;
 const Fifo = @import("../../detail/fifo.zig").Fifo;
 const RequestQueue = Fifo(Request, "queue_link");
 const TaskQueue = Fifo(Task, "link");
@@ -22,12 +28,16 @@ pub const ProvidedBufferPool = @import("buffer_pool.zig").Pool;
 pub const RecvLoop = @import("recv_loop.zig").RecvLoop;
 
 pub fn isReactorThread(self: *Context) bool {
-    return reactor_context == self;
+    self.pinned.assertUnchanged();
+    return self.owner == std.Thread.getCurrentId();
 }
 
 pub const Options = struct {
     entries: u16 = 64,
     completion_entries: ?u32 = null,
+    /// Optional registered slots for stream listeners and plaintext byte
+    /// streams. Close registered sockets before deinit.
+    fixed_files: u16 = 0,
     /// Create the ring with SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN so the
     /// kernel batches completion task work until the reactor asks for events,
     /// instead of interrupting it. Falls back to no flags if the kernel refuses.
@@ -54,12 +64,14 @@ const UserData = struct {
     }
 };
 
+pinned: std.safety.Pinned = .unbound,
 allocator: std.mem.Allocator,
 ring: linux.IoUring,
+fixed_files: FixedFiles = .{},
 wake_fd: linux.fd_t,
-worker: std.Thread = undefined,
-booted: std.Io.Event = .unset,
-boot_error: ?anyerror = null,
+owner: ?std.Thread.Id = null,
+link: std.DoublyLinkedList.Node = .{},
+driving: bool = false,
 mutex: blocking.Mutex = .{},
 closing: std.atomic.Value(bool) = .init(false),
 retirement_pins: std.atomic.Value(usize) = .init(0),
@@ -96,29 +108,26 @@ pub fn init(allocator: std.mem.Allocator, options: Options) !*Context {
     if (linux.errno(fd_result) != .SUCCESS) return error.EventFdUnavailable;
     const fd: linux.fd_t = @intCast(fd_result);
     errdefer _ = linux.close(fd);
-    self.* = .{ .allocator = allocator, .ring = undefined, .wake_fd = fd };
-    // SINGLE_ISSUER binds the ring to its creating thread, so the reactor
-    // creates it and reports setup errors back before init returns.
-    self.worker = try std.Thread.spawn(.{}, bootAndRun, .{ self, options });
-    self.booted.waitUncancelable(blocking.io);
-    if (self.boot_error) |err| {
-        self.worker.join();
-        return err;
-    }
-    return self;
-}
-
-fn bootAndRun(self: *Context, options: Options) void {
-    self.ring = setupRing(options) catch |err| {
-        self.boot_error = err;
-        self.booted.set(blocking.io);
-        return;
+    self.* = .{
+        .allocator = allocator,
+        .ring = try setupRing(options),
+        .wake_fd = fd,
+        .owner = std.Thread.getCurrentId(),
     };
-    self.watches.notifier.register();
-    defer self.watches.notifier.unregister();
+    errdefer self.ring.deinit();
+    self.fixed_files = try FixedFiles.init(self, options.fixed_files);
+    errdefer self.fixed_files.deinit(allocator);
+    self.pinned.bind();
     self.opcode_probe = self.ring.get_probe() catch null;
-    self.booted.set(blocking.io);
-    self.run();
+    // One ring can submit and wait in a single enter. Multiple rings share
+    // a poll set, reserved here so that driving a loop cannot fail allocation.
+    if (reactors.first != null) {
+        try poll_fds.ensureTotalCapacity(std.heap.page_allocator, 2 * (reactors.len() + 1));
+    }
+    self.watches.notifier.register();
+    reactors.prepend(&self.link);
+    run_loop.drive = drive;
+    return self;
 }
 
 fn setupRing(options: Options) !linux.IoUring {
@@ -158,17 +167,28 @@ fn probeCancelAny(ring: *linux.IoUring) !void {
 /// Close submissions and cancel queued/in-flight work; completion still waits
 /// for target AND cancellation CQEs. Safe from any thread, including the reactor.
 pub fn shutdown(self: *Context) void {
+    self.pinned.assertUnchanged();
     self.mutex.lock();
     self.closing.store(true, .seq_cst);
     self.mutex.unlock();
     self.wakeIfSleeping();
 }
 
-/// Join the worker and release the ring. Never call on the reactor thread.
+/// Drain and release the ring on its creating thread, outside its callbacks.
 /// Keep the context alive until all callers of submit/cancel/shutdown return.
 pub fn deinit(self: *Context) void {
+    if (!self.isReactorThread() or self.driving) @panic("zigexec: deinit io_uring on its owner outside reactor callbacks");
     self.shutdown();
-    self.worker.join();
+    while (self.turn(null, true) != .drained) {}
+    std.safety.assert(self.watches.active.first == null);
+    self.watches.notifier.unregister();
+    reactors.remove(&self.link);
+    if (reactors.first == null) run_loop.drive = null;
+    if (reactors.first == reactors.last) {
+        poll_fds.deinit(std.heap.page_allocator);
+        poll_fds = .empty;
+    }
+    self.fixed_files.deinit(self.allocator);
     self.ring.deinit();
     _ = linux.close(self.wake_fd);
     const allocator = self.allocator;
@@ -177,6 +197,7 @@ pub fn deinit(self: *Context) void {
 
 pub const Scheduler = struct {
     context: *Context,
+    pub const submit_timing = .asynchronous;
     pub const Schedule = scheduled.Schedule(Scheduler);
     pub const ScheduleNop = io.ScheduleNop(*Context);
 
@@ -194,6 +215,7 @@ pub const Scheduler = struct {
     }
 };
 pub fn getScheduler(self: *Context) Scheduler {
+    self.pinned.assertUnchanged();
     return .{ .context = self };
 }
 
@@ -206,9 +228,11 @@ fn supports(self: *Context, description: Description) bool {
 }
 
 pub fn submit(self: *Context, request: *Request) void {
+    self.pinned.assertUnchanged();
+    request.pinned.bindOrAssertUnchanged();
     if (!self.supports(request.description)) return self.rejectRequest(request, .{ .err = error.OperationNotSupported });
     submitter.validate(request) catch |err| return self.rejectRequest(request, .{ .err = err });
-    if (reactor_context == self) {
+    if (self.isReactorThread()) {
         if (self.closing.load(.seq_cst)) return self.rejectRequest(request, .{ .err = error.ContextClosed });
         // Fill the SQE now, while the request's cache lines are still warm from
         // connect/start; the queue drain would touch them again only after the
@@ -241,6 +265,7 @@ fn rejectRequest(self: *Context, request: *Request, result: IoResult) void {
 /// Keep the reactor available to retire deliveries whose work may
 /// complete on a different scheduler, including during context shutdown.
 pub fn pinRetirement(self: *Context) error{ContextClosed}!void {
+    self.pinned.assertUnchanged();
     self.mutex.lock();
     defer self.mutex.unlock();
     if (self.closing.load(.monotonic)) return error.ContextClosed;
@@ -248,7 +273,7 @@ pub fn pinRetirement(self: *Context) error{ContextClosed}!void {
 }
 
 pub fn unpinRetirement(self: *Context) void {
-    std.debug.assert(self.isReactorThread());
+    std.safety.assert(self.isReactorThread());
     _ = self.retirement_pins.fetchSub(1, .release);
 }
 
@@ -261,7 +286,7 @@ fn submitTask(self: *Context, task: *Task) error{ContextClosed}!void {
 }
 
 fn enqueueTask(self: *Context, task: *Task, retirement: bool) error{ContextClosed}!void {
-    if (reactor_context == self) {
+    if (self.isReactorThread()) {
         if (!retirement and self.closing.load(.seq_cst)) return error.ContextClosed;
         self.local_tasks.append(task);
         return;
@@ -280,6 +305,7 @@ fn enqueueTask(self: *Context, task: *Task, retirement: bool) error{ContextClose
 /// Coalesce stop requests with all other work before waking the reactor.
 /// The notifier lock protects context lifetime until this call returns.
 pub fn notifyStop(self: *Context) void {
+    self.pinned.assertUnchanged();
     self.mutex.lock();
     self.stop_pending = true;
     const notify = self.markInboxPendingLocked();
@@ -320,10 +346,12 @@ fn runTasks(self: *Context) void {
 }
 
 pub fn cancel(self: *Context, request: *Request) void {
+    self.pinned.assertUnchanged();
+    request.pinned.bindOrAssertUnchanged();
     const idle = @backingInt(Request.CancelState.idle);
     const canceling = @backingInt(Request.CancelState.canceling);
     if (request.cancel_state.cmpxchgStrong(idle, canceling, .acq_rel, .acquire) != null) return;
-    if (reactor_context == self) {
+    if (self.isReactorThread()) {
         if (request.in_flight and !request.cancel_sent and !request.local_cancel_queued) {
             self.local_cancels.append(&request.cancel_link);
             request.local_cancel_queued = true;
@@ -511,6 +539,7 @@ fn processCqes(self: *Context, cqes: []const linux.io_uring_cqe) void {
         }
         if (cqe.user_data == UserData.cancel_all) continue;
         const request = UserData.requestPtr(cqe.user_data);
+        request.pinned.assertUnchanged();
         // Retain address identity until both CQEs arrive. This prevents a
         // late cancellation from hitting a newly allocated operation (ABA).
         if (UserData.isCancel(cqe.user_data)) {
@@ -536,40 +565,106 @@ fn processCqes(self: *Context, cqes: []const linux.io_uring_cqe) void {
     }
 }
 
-fn run(self: *Context) void {
-    reactor_context = self;
-    defer reactor_context = null;
-    defer std.debug.assert(self.watches.active.first == null);
+fn wakeLoop(ptr: *anyopaque) void {
+    const self: *Context = @ptrCast(@alignCast(ptr));
+    self.wake();
+}
+
+const Turn = enum { drained, idle, busy };
+
+/// Service one batch. Only the single-ring path blocks in enter. During
+/// deinit there is no enclosing run loop and we wait solely for retirement.
+fn turn(self: *Context, loop: ?*RunLoop, block: bool) Turn {
+    const outer = self.driving;
+    self.driving = true;
+    defer self.driving = outer;
+
+    const closing = self.closing.load(.seq_cst);
+    self.takeInbox();
+    self.runTasks();
+    const pinned = self.retirement_pins.load(.acquire) != 0;
+    self.armWake(closing, pinned);
+    const pending_cancels = self.flushCancels(closing);
+    self.flushPending(closing);
+    if (closing and self.active_count == 0 and !pinned and !self.hasQueued()) return .drained;
+
+    const need_wake_arm = !self.wake_armed and (!closing or pinned);
+    const busy = pending_cancels or need_wake_arm or (!closing and self.local_cancels.first != null) or self.hasQueued();
+    // Recheck after callbacks: they can finish the loop, schedule cleanup,
+    // create another context, or shut down this one.
+    const wait = block and !busy and (loop == null or
+        (reactors.first == reactors.last and run_loop.beginWait(loop.?, .{ .context = self, .wake = wakeLoop })));
+    if (wait) {
+        self.sleeping.store(true, .seq_cst);
+        const ready = self.hasQueued() or closing != self.closing.load(.seq_cst);
+        self.enter(if (ready) 0 else 1);
+        self.sleeping.store(false, .monotonic);
+        if (loop) |l| run_loop.endWait(l);
+    } else if (!block or self.active_count != 0 or self.ring.sq_ready() != 0) {
+        // A multi-ring poll may have woken for deferred work on the wake
+        // poll itself, even when there are no application requests.
+        self.enter(0);
+    }
     var cqes: [256]linux.io_uring_cqe = undefined;
-    while (true) {
-        const closing = self.closing.load(.seq_cst);
-        // After observing shutdown, this snapshot includes every remote request
-        // accepted before the shutdown admission lock closed the inbox.
-        self.takeInbox();
-        self.runTasks();
-        const pinned = self.retirement_pins.load(.acquire) != 0;
-        self.armWake(closing, pinned);
-        const pending_cancels = self.flushCancels(closing);
-        self.flushPending(closing);
-        if (closing and self.active_count == 0 and !pinned and !self.hasQueued()) break;
-        const need_wake_arm = !self.wake_armed and (!closing or pinned);
-        const must_not_block = pending_cancels or need_wake_arm or (!closing and self.local_cancels.first != null) or self.hasQueued();
-        var wait: u32 = 0;
-        if (!must_not_block) {
-            self.sleeping.store(true, .seq_cst);
-            if (!self.hasQueued() and (closing or !self.closing.load(.seq_cst))) {
-                wait = 1;
-            } else {
-                self.sleeping.store(false, .monotonic);
-            }
+    const count = self.ring.copy_cqes(&cqes, 0) catch |err| switch (err) {
+        error.SignalInterrupt, error.SystemResources, error.CompletionQueueOvercommitted => return .busy,
+        else => std.debug.panic("zigexec: io_uring CQ failure: {s}", .{@errorName(err)}),
+    };
+    self.processCqes(cqes[0..count]);
+    return if (count != 0 or busy) .busy else .idle;
+}
+
+fn drive(loop: *RunLoop) bool {
+    if (reactors.first == reactors.last) {
+        const ctx: *Context = @fieldParentPtr("link", reactors.first.?);
+        return ctx.turn(loop, true) != .drained or reactors.first != reactors.last;
+    }
+
+    // Never wait for one context while another can make progress. Traverse
+    // again after dispatch since callbacks can submit to earlier rings.
+    var cursor = reactors.first;
+    var busy = false;
+    while (cursor) |link| : (cursor = link.next) {
+        const ctx: *Context = @fieldParentPtr("link", link);
+        if (ctx.turn(loop, false) == .busy) busy = true;
+    }
+    if (busy or reactors.first == reactors.last) return true;
+    return waitForRings(loop);
+}
+
+fn waitForRings(loop: *RunLoop) bool {
+    var cursor = reactors.first;
+    defer {
+        cursor = reactors.first;
+        while (cursor) |link| : (cursor = link.next) {
+            const ctx: *Context = @fieldParentPtr("link", link);
+            ctx.sleeping.store(false, .monotonic);
         }
-        self.enter(wait);
-        if (wait != 0) self.sleeping.store(false, .monotonic);
-        const count = self.ring.copy_cqes(&cqes, 0) catch |err| switch (err) {
-            error.SignalInterrupt, error.SystemResources, error.CompletionQueueOvercommitted => continue,
-            else => std.debug.panic("zigexec: io_uring CQ failure: {s}", .{@errorName(err)}),
-        };
-        self.processCqes(cqes[0..count]);
+    }
+    var target: ?*Context = null;
+    poll_fds.clearRetainingCapacity();
+    while (cursor) |link| : (cursor = link.next) {
+        const ctx: *Context = @fieldParentPtr("link", link);
+        ctx.sleeping.store(true, .seq_cst);
+        const closing = ctx.closing.load(.seq_cst);
+        if (ctx.hasQueued()) return true;
+        if (closing and ctx.active_count == 0 and ctx.retirement_pins.load(.acquire) == 0) continue;
+        const needs_cancel = if (closing)
+            !ctx.cancel_all_sent and ctx.active_count != 0
+        else
+            ctx.local_cancels.first != null;
+        if (ctx.ring.sq_ready() != 0 or needs_cancel) return true;
+        target = ctx;
+        poll_fds.appendAssumeCapacity(.{ .fd = ctx.ring.fd, .events = linux.POLL.IN, .revents = 0 });
+        poll_fds.appendAssumeCapacity(.{ .fd = ctx.wake_fd, .events = linux.POLL.IN, .revents = 0 });
+    }
+    const ctx = target orelse return false;
+    if (!run_loop.beginWait(loop, .{ .context = ctx, .wake = wakeLoop })) return true;
+    defer run_loop.endWait(loop);
+    const rc = linux.poll(poll_fds.items.ptr, @intCast(poll_fds.items.len), -1);
+    switch (linux.errno(rc)) {
+        .SUCCESS, .INTR => return true,
+        else => @panic("zigexec: polling io_uring contexts failed"),
     }
 }
 

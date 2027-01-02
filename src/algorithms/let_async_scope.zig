@@ -1,67 +1,79 @@
 //! Start the body on upstream success. Keep the upstream operation and
 //! callback alive through join, including when the factory failed after spawn.
-const c = @import("../execution/protocol.zig");
+const completions = @import("../protocol/completion.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const tokens = @import("../protocol/stop_token.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const ownership = @import("../execution/ownership.zig");
+const receivers = @import("../execution/receiver.zig");
+const environment = @import("../protocol/environment.zig");
+const sender_contract = @import("../protocol/sender.zig");
+const callback_contract = @import("../protocol/callback.zig");
+const callable = @import("../meta/callable.zig");
+const invocation = @import("../callbacks/invoke.zig");
 const managed = @import("../scopes/async_scope.zig");
 const CountingScope = @import("../scopes/counting_scope.zig");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const Empty = @Tuple(&.{});
 
 pub fn LetAsyncScope(comptime S: type, comptime F: type) type {
     const Args = @Tuple(&[_]type{managed.Token} ++ @typeInfo(S.Values).@"struct".field_types);
-    const concrete = @import("../detail/diagnostics.zig").isSender(F);
-    const discard_body = concrete and c.senderNeedsDiscard(F);
-    const Result = if (concrete) F else c.CheckedResult(F, Args, "letAsyncScope");
-    const Body = c.Payload(Result);
-    if (Body != void) @import("../detail/diagnostics.zig").requireSender(Body, F, "letAsyncScope");
+    const concrete = sender_contract.isSender(F);
+    const discard_body = concrete and sender_contract.senderNeedsDiscard(F);
+    const Result = if (concrete) F else callback_contract.CheckedResult(F, Args, "letAsyncScope");
+    const Body = callable.Payload(Result);
+    if (Body != void) sender_contract.requireSender(Body, F, "letAsyncScope");
     const V = if (Body == void) Empty else Body.Values;
-    if (@import("../execution/value_traits.zig").borrowsOperation(V))
-        @compileError("zigexec.letAsyncScope: consume borrowed results inside the scope before joining");
     return struct {
         sender: S,
         callback: F,
         pub const Values = V;
-        pub const completion_behaviour: @import("../detail/completion_behaviour.zig").CompletionBehaviour = .{ .topology = .dynamic };
+        pub const CompletionBehavior = struct {
+            pub const topology: behavior.Topology = .dynamic;
+        };
         const Self = @This();
 
         pub fn connectInto(self: Self, out: anytype, receiver: anytype) void {
             out.* = .{ .receiver = .init(receiver), .callback = self.callback };
-            c.connectChild(&out.upstream, self.sender, out);
+            receivers.connectChild(&out.upstream, self.sender, out);
         }
 
         pub fn Operation(comptime R: type) type {
             return struct {
-                pub const deinit_children = .{"upstream"};
-                receiver: c.TypedReceiver(V, R),
+                receiver: receivers.Receiver(V, R),
                 callback: F,
                 pending: if (discard_body) bool else void = if (discard_body) true else {},
-                upstream: c.OperationOf(S, *Op) = undefined,
+                upstream: UpstreamOp = undefined,
                 state: managed.State = .{},
-                stop: c.StopCallbackFor(R) = .{},
+                stop: receivers.StopCallbackFor(R) = .{},
+                retirement: if (Body == void) void else lifetime.Cleanup(operation_contract.ChildOf(Body, BodyReceiver), Op, join) = undefined,
                 active: union {
-                    body: if (Body == void) void else c.OperationOf(Body, BodyReceiver),
-                    join_op: c.OperationOf(CountingScope.Join, Joined),
+                    body: if (Body == void) void else operation_contract.ChildOf(Body, BodyReceiver),
+                    join_op: operation_contract.ChildOf(CountingScope.Join, Joined),
                 } = undefined,
-                result: c.Completion(V) = undefined,
-                started: StartGuard = .{},
+                result: completions.Completion(V) = undefined,
                 const Op = @This();
-                pub const __zigexec_repeated = c.isRepeated(R);
-                pub const needs_cleanup = discard_body;
+                const UpstreamOp = operation_contract.ChildOf(S, *Op);
+                pub const __zigexec_repeated = receivers.isRepeated(R);
+                pub const deinit = if (discard_body or operation_contract.hasDeinit(UpstreamOp)) releaseUpstream else null;
 
-                pub fn deinit(self: *Op) void {
+                fn releaseUpstream(self: *Op) lifetime.DeinitResult(UpstreamOp) {
                     if (discard_body and self.pending) {
                         self.pending = false;
-                        c.discardSender(&self.callback);
+                        lifetime.discardSender(&self.callback);
                     }
+                    return lifetime.cleanupOperation(&self.upstream);
                 }
-                pub fn getEnv(self: *Op) c.EnvOf(R) {
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
-                pub fn reset(self: *Op) void {
+                pub fn reset(self: *Op) lifetime.ResetResult(UpstreamOp) {
                     self.state = .{};
+                    return lifetime.resetOperation(&self.upstream);
                 }
 
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     if (discard_body and !self.pending) return self.receiver.setStopped();
                     self.upstream.start();
                 }
@@ -73,17 +85,18 @@ pub fn LetAsyncScope(comptime S: type, comptime F: type) type {
                     const self: *Op = @ptrCast(@alignCast(ptr));
                     self.state.scope.requestStop();
                 }
-                pub fn setValue(self: *Op, outcome: anyerror!c.ValueRef(S.Values)) void {
-                    const values = outcome catch |err| return self.receiver.setValue(err);
+                pub fn setValue(self: *Op, outcome: anyerror!S.Values) void {
+                    var values = outcome catch |err| return self.receiver.setValue(err);
+                    ownership.assertDetached(&values, &self.upstream);
                     const env = self.getEnv();
-                    self.state.env = env.withStopToken(c.NeverStopToken{});
+                    self.state.env = env.toDynamic().withStopToken(tokens.NeverStopToken{});
                     self.stop.init(env.stop_token, self, cancel);
                     const token = managed.Token{ .state = &self.state };
                     if (discard_body) self.pending = false;
                     const result = if (concrete) blk: {
-                        c.discardOwned(values);
+                        ownership.discardOwned(&values);
                         break :blk self.callback;
-                    } else c.invokeStored(&self.callback, .{token} ++ c.moveValue(values));
+                    } else invocation.invokeStored(&self.callback, .{token} ++ values);
                     const body = if (@typeInfo(Result) == .error_union) result catch |err| {
                         self.state.fail(err);
                         self.result = .{ .err = err };
@@ -94,22 +107,23 @@ pub fn LetAsyncScope(comptime S: type, comptime F: type) type {
                         return self.join();
                     }
                     self.active = .{ .body = undefined };
-                    c.connectChild(&self.active.body, body, BodyReceiver{ .op = self });
+                    receivers.connectChild(&self.active.body, body, BodyReceiver{ .op = self });
                     self.active.body.start();
                 }
                 const BodyReceiver = struct {
                     op: *Op,
-                    pub fn getEnv(self: @This()) c.Env {
-                        return self.op.state.env.withStopToken(self.op.state.scope.stop.token());
+                    pub fn getEnv(self: @This()) environment.WithToken(receiver_contract.EnvOf(R), tokens.StopToken) {
+                        return self.op.getEnv().withStopToken(self.op.state.scope.stop.token());
                     }
-                    pub fn setValue(self: @This(), result: anyerror!c.ValueRef(V)) void {
+                    pub fn setValue(self: @This(), result: anyerror!V) void {
                         const values = result catch |err| return self.finish(.{ .err = err });
-                        self.finish(.{ .value = c.moveValue(values) });
+                        ownership.assertDetached(&values, self.op);
+                        self.finish(.{ .value = values });
                     }
                     pub fn setStopped(self: @This()) void {
                         self.finish(.stopped);
                     }
-                    fn finish(self: @This(), result: c.Completion(V)) void {
+                    fn finish(self: @This(), result: completions.Completion(V)) void {
                         const op = self.op;
                         op.result = result;
                         switch (result) {
@@ -119,28 +133,28 @@ pub fn LetAsyncScope(comptime S: type, comptime F: type) type {
                         }
                         // A returned associated sender can hold a registration
                         // until cleanup. Retire it before waiting on that count.
-                        c.cleanupOperation(&op.active.body, c.CleanupContinuation.init(op, Op.join));
+                        op.retirement.start(&op.active.body, op);
                     }
                 };
                 fn join(self: *Op) void {
                     // Do not close. Active children may still register work.
                     self.active = .{ .join_op = undefined };
-                    c.connectChild(&self.active.join_op, self.state.scope.join(), Joined{ .op = self });
+                    receivers.connectChild(&self.active.join_op, self.state.scope.join(), Joined{ .op = self });
                     self.active.join_op.start();
                 }
                 const Joined = struct {
                     op: *Op,
-                    pub fn getEnv(self: @This()) c.UnstoppableEnv {
-                        return self.op.state.env;
+                    pub fn getEnv(self: @This()) environment.WithToken(receiver_contract.EnvOf(R), tokens.NeverStopToken) {
+                        return self.op.getEnv().withStopToken(tokens.NeverStopToken{});
                     }
-                    pub fn setValue(self: @This(), result: anyerror!c.ValueRef(Empty)) void {
+                    pub fn setValue(self: @This(), result: anyerror!Empty) void {
                         _ = result catch |err| return self.finish(.{ .err = err });
                         self.finish(null);
                     }
                     pub fn setStopped(self: @This()) void {
                         self.finish(.stopped);
                     }
-                    fn finish(self: @This(), join_failure: ?c.Completion(V)) void {
+                    fn finish(self: @This(), join_failure: ?completions.Completion(V)) void {
                         const op = self.op;
                         op.stop.deinit();
                         op.state.scope.deinit();
@@ -151,7 +165,7 @@ pub fn LetAsyncScope(comptime S: type, comptime F: type) type {
                             op.result.discardValue();
                             op.result = failure;
                         }
-                        op.receiver.complete(&op.result);
+                        op.receiver.complete(op.result);
                     }
                 };
             };

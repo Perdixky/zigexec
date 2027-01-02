@@ -2,10 +2,10 @@
 const std = @import("std");
 const ex = @import("zigexec");
 const Probe = struct {
-    pub fn getEnv(_: *@This()) ex.Env {
+    pub fn getEnv(_: *@This()) ex.protocol.environment.Env {
         return .{};
     }
-    pub fn setValue(_: *@This(), _: anyerror!*const ex.Values(.{[65536]u8})) void {}
+    pub fn setValue(_: *@This(), _: anyerror!ex.Values(.{[65536]u8})) void {}
     pub fn setStopped(_: *@This()) void {}
 };
 pub fn main() void {

@@ -1,11 +1,15 @@
 //! Network connection receive scheduling operations, separated from
 //! connection ownership and framing cursor logic.
 const std = @import("std");
+const contract = @import("protocol.zig");
 const IoUring = @import("../backends/io_uring/context.zig");
 const stopRequested = @import("../io/resource.zig").stopRequested;
 const fluent = @import("../execution/sender.zig");
 const io = @import("../io/root.zig");
-const core = @import("../execution/protocol.zig");
+const completions = @import("../protocol/completion.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const receivers = @import("../execution/receiver.zig");
 const message = @import("message.zig");
 const framing = @import("framing.zig");
 const tls = @import("tls.zig");
@@ -14,10 +18,10 @@ const linux = std.os.linux;
 const Count = @Tuple(&.{usize});
 
 pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type {
-    const stream = F.transport == .reliable_stream;
+    const stream = contract.isStream(F);
     const has_tls = stream and tls.available();
-    const Frame = message.Message(F.Metadata);
-    const Received = message.Received(F.Metadata);
+    const Frame = message.Message(contract.Metadata(F));
+    const Received = message.Received(contract.Metadata(F));
     const Frames = @Tuple(&.{?Frame});
 
     return struct {
@@ -28,25 +32,23 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
             pub fn Operation(comptime R: type) type {
                 return struct {
                     sender: ReadBytes,
-                    receiver: core.TypedReceiver(Count, R),
-                    child: core.OperationOf(fluent.Sender(Read), *@This()) = undefined,
-                    result: Count = undefined,
+                    receiver: receivers.Receiver(Count, R),
+                    child: operation_contract.ChildOf(fluent.Sender(Read), *@This()) = undefined,
                     const Op = @This();
                     pub fn ioReactor(self: *const Op) ?*IoUring {
                         return self.sender.owner.ioReactor();
                     }
-                    pub fn getEnv(self: *Op) core.EnvOf(R) {
+                    pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
                     pub fn start(self: *Op) void {
-                        if (self.sender.buffer.len == 0) return self.setValue(&.{null});
-                        core.connectChild(&self.child, fluent.asSender(Read{ .owner = self.sender.owner, .options = .{}, .storage = self.sender.buffer }), self);
+                        if (self.sender.buffer.len == 0) return self.setValue(.{null});
+                        receivers.connectChild(&self.child, fluent.asSender(Read{ .owner = self.sender.owner, .options = .{}, .storage = self.sender.buffer }), self);
                         self.child.start();
                     }
-                    pub fn setValue(self: *Op, outcome: anyerror!*const Frames) void {
+                    pub fn setValue(self: *Op, outcome: anyerror!Frames) void {
                         const values = outcome catch |err| return self.receiver.setValue(err);
-                        self.result = .{if (values[0]) |frame| frame.payload.len else 0};
-                        self.receiver.setValue(&self.result);
+                        self.receiver.setValue(.{if (values[0]) |frame| frame.payload.len else 0});
                     }
                     pub fn setStopped(self: *Op) void {
                         self.receiver.setStopped();
@@ -66,25 +68,23 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
             pub fn Operation(comptime R: type) type {
                 return struct {
                     sender: ReceiveInto,
-                    receiver: core.TypedReceiver(Values, R),
-                    child: core.OperationOf(fluent.Sender(Read), *@This()) = undefined,
-                    result: Values = undefined,
+                    receiver: receivers.Receiver(Values, R),
+                    child: operation_contract.ChildOf(fluent.Sender(Read), *@This()) = undefined,
                     const Op = @This();
                     pub fn ioReactor(self: *const Op) ?*IoUring {
                         return self.sender.owner.ioReactor();
                     }
-                    pub fn getEnv(self: *Op) core.EnvOf(R) {
+                    pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
                     pub fn start(self: *Op) void {
                         const s = self.sender;
-                        core.connectChild(&self.child, fluent.asSender(Read{ .owner = s.owner, .storage = s.storage, .options = s.options }), self);
+                        receivers.connectChild(&self.child, fluent.asSender(Read{ .owner = s.owner, .storage = s.storage, .options = s.options }), self);
                         self.child.start();
                     }
-                    pub fn setValue(self: *Op, outcome: anyerror!*const Frames) void {
+                    pub fn setValue(self: *Op, outcome: anyerror!Frames) void {
                         const value = outcome catch |err| return self.receiver.setValue(err);
-                        self.result = .{Received.fromFrame(value[0])};
-                        self.receiver.setValue(&self.result);
+                        self.receiver.setValue(.{Received.fromFrame(value[0])});
                     }
                     pub fn setStopped(self: *Op) void {
                         self.receiver.setStopped();
@@ -105,8 +105,7 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
             pub fn Operation(comptime R: type) type {
                 return struct {
                     sender: Read,
-                    receiver: core.TypedReceiver(Frames, R),
-                    result: Frames = undefined,
+                    receiver: receivers.Receiver(Frames, R),
                     acquired: bool = false,
                     direct_output: if (F == framing.ByteStream) bool else void = if (F == framing.ByteStream) false else {},
                     target: []u8 = undefined,
@@ -114,16 +113,16 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                     iovec: if (!stream) std.posix.iovec else void = undefined,
                     header: if (!stream) linux.msghdr else void = undefined,
                     child: if (stream) union {
-                        recv: core.OperationOf(io.Recv(C), *Op),
-                        secure: if (has_tls) core.OperationOf(tls.Drive(C), *Op) else void,
+                        recv: operation_contract.ChildOf(io.Recv(C), *Op),
+                        secure: if (has_tls) operation_contract.ChildOf(tls.Drive(C), *Op) else void,
                     } else union {
-                        datagram: core.OperationOf(io.RecvMsg(C), *Op),
+                        datagram: operation_contract.ChildOf(io.RecvMsg(C), *Op),
                     } = undefined,
                     const Op = @This();
                     pub fn ioReactor(self: *const Op) ?*IoUring {
                         return self.sender.owner.ioReactor();
                     }
-                    pub fn getEnv(self: *Op) core.EnvOf(R) {
+                    pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                         return self.receiver.getEnv();
                     }
                     pub fn reset(self: *Op) void {
@@ -190,12 +189,12 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                             const ctx = slot.context();
                             if (comptime has_tls) if (data.session) |*session| {
                                 self.child = .{ .secure = undefined };
-                                core.connectChild(&self.child.secure, tls.drive(ctx, session, .{ .read = self.target }), self);
+                                receivers.connectChild(&self.child.secure, tls.drive(ctx, session, .{ .read = self.target }), self);
                                 self.child.secure.start();
                                 return;
                             };
                             self.child = .{ .recv = undefined };
-                            core.connectChild(&self.child.recv, io.recv(ctx, slot.fd(), self.target, 0), self);
+                            receivers.connectChild(&self.child.recv, slot.recv(self.target), self);
                             self.child.recv.start();
                             return;
                         }
@@ -211,10 +210,10 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                         self.iovec = .{ .base = self.target.ptr, .len = self.target.len };
                         self.header = .{ .name = self.address.ptr(), .namelen = self.address.len, .iov = @ptrCast(&self.iovec), .iovlen = 1, .control = null, .controllen = 0, .flags = 0 };
                         self.child = .{ .datagram = undefined };
-                        core.connectChild(&self.child.datagram, io.recvmsg(ctx, fd, &self.header), self);
+                        receivers.connectChild(&self.child.datagram, io.recvmsg(ctx, fd, &self.header), self);
                         self.child.datagram.start();
                     }
-                    pub fn setValue(self: *Op, result: anyerror!*const Count) void {
+                    pub fn setValue(self: *Op, result: anyerror!Count) void {
                         const values = result catch |err| {
                             if (stream) self.failStream(err) else self.finish(.{ .err = err });
                             return;
@@ -248,13 +247,9 @@ pub fn Operations(comptime Owner: type, comptime C: type, comptime F: type) type
                     pub fn setStopped(self: *Op) void {
                         self.finish(.stopped);
                     }
-                    fn finish(self: *Op, completion: core.Completion(Frames)) void {
+                    inline fn finish(self: *Op, completion: completions.Completion(Frames)) void {
                         if (self.acquired) self.sender.owner.slot.data.reader.store(false, .release);
-                        if (completion == .value) {
-                            self.result = completion.value;
-                            return self.receiver.setValue(&self.result);
-                        }
-                        self.receiver.complete(&completion);
+                        self.receiver.complete(completion);
                     }
                 };
             }

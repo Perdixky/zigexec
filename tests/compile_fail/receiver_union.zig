@@ -1,12 +1,12 @@
 const ex = @import("zigexec");
 const Receiver = struct {
-    pub fn getEnv(_: *@This()) ex.Env {
+    pub fn getEnv(_: *@This()) ex.protocol.environment.Env {
         return .{};
     }
-    pub fn setValue(_: *@This(), _: *const ex.Values(.{})) void {}
+    pub fn setValue(_: *@This(), _: ex.Values(.{})) void {}
     pub fn setStopped(_: *@This()) void {}
 };
 test {
     var receiver: Receiver = .{};
-    _ = ex.TypedReceiver(ex.Values(.{}), *Receiver).init(&receiver);
+    _ = ex.execution.receiver.Receiver(ex.Values(.{}), *Receiver).init(&receiver);
 }

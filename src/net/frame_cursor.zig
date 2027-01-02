@@ -2,12 +2,13 @@
 //! I/O scheduling. Supports two-phase decode + commit, direct chunk decoding,
 //! partial fragment delivery, and caller-provided output buffers.
 const std = @import("std");
+const contract = @import("protocol.zig");
 const framing = @import("framing.zig");
 const message = @import("message.zig");
 
 pub fn FrameCursor(comptime F: type) type {
     return struct {
-        decoder: F.Decoder = .{},
+        decoder: contract.Decoder(F) = .{},
         buffer: std.ArrayList(u8) = .empty,
         offset: usize = 0,
         eof: bool = false,
@@ -15,10 +16,10 @@ pub fn FrameCursor(comptime F: type) type {
         fragmenting: bool = false,
 
         const Self = @This();
-        pub const Frame = message.Message(F.Metadata);
+        pub const Frame = message.Message(contract.Metadata(F));
 
         pub const CommitToken = struct {
-            decoder: F.Decoder,
+            decoder: contract.Decoder(F),
             count: usize,
             end: bool,
             direct: bool,

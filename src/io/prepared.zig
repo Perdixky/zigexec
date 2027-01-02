@@ -1,5 +1,7 @@
 //! A single request with typed, operation-owned kernel input and output storage.
-const core = @import("../execution/protocol.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const receivers = @import("../execution/receiver.zig");
 const fluent = @import("../execution/sender.zig");
 const raw = @import("sender.zig");
 const Kind = @import("request.zig").Kind;
@@ -17,24 +19,22 @@ pub fn Prepared(comptime Context: type, comptime kind: Kind, comptime Spec: type
                 context: Context,
                 spec: Spec,
                 state: Spec.State = undefined,
-                receiver: core.TypedReceiver(Values, R),
-                child: core.OperationOf(Leaf, *Op) = undefined,
-                output: Values = undefined,
+                receiver: receivers.Receiver(Values, R),
+                child: operation_contract.ChildOf(Leaf, *Op) = undefined,
                 const Op = @This();
 
-                pub fn getEnv(self: *Op) core.EnvOf(R) {
+                pub fn getEnv(self: *Op) receiver_contract.EnvOf(R) {
                     return self.receiver.getEnv();
                 }
                 pub fn start(self: *Op) void {
                     if (self.getEnv().stop_token.stopRequested()) return self.receiver.setStopped();
                     const desc = self.spec.prepare(&self.state) catch |err| return self.receiver.setValue(err);
-                    @import("../execution/protocol.zig").connectChild(&self.child, raw.make(kind, self.context, desc), self);
+                    receivers.connectChild(&self.child, raw.make(kind, self.context, desc), self);
                     self.child.start();
                 }
-                pub fn setValue(self: *Op, result: anyerror!core.ValueRef(Leaf.Values)) void {
+                pub fn setValue(self: *Op, result: anyerror!Leaf.Values) void {
                     const values = result catch |err| return self.receiver.setValue(err);
-                    self.output = self.spec.decode(&self.state, values.*) catch |err| return self.receiver.setValue(err);
-                    self.receiver.setValue(&self.output);
+                    self.receiver.setValue(self.spec.decode(&self.state, values));
                 }
                 pub fn setStopped(self: *Op) void {
                     self.receiver.setStopped();

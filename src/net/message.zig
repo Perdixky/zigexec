@@ -1,4 +1,5 @@
 const std = @import("std");
+const traits = @import("../protocol/ownership.zig");
 const Address = @import("endpoint.zig").Address;
 const buffer_lease = @import("buffer_lease.zig");
 
@@ -23,20 +24,10 @@ pub fn Message(comptime Metadata: type) type {
 }
 
 pub fn Received(comptime Metadata: type) type {
-    return ReceiveResult(Metadata, false);
-}
-
-pub fn Borrowed(comptime Metadata: type) type {
-    return ReceiveResult(Metadata, true);
-}
-
-fn ReceiveResult(comptime Metadata: type, comptime borrowed: bool) type {
     return union(enum) {
         message: Message(Metadata),
         fragment: Message(Metadata),
         eof,
-
-        pub const borrowed_result = borrowed;
 
         pub fn fromFrame(value: ?Message(Metadata)) @This() {
             const item = value orelse return .eof;
@@ -56,12 +47,39 @@ fn ReceiveResult(comptime Metadata: type, comptime borrowed: bool) type {
     };
 }
 
+/// Move the backing allocation and the view together. The payload can be
+/// a sub-slice of a larger read (e.g. after a length prefix).
+pub fn OwnedReceive(comptime Metadata: type) type {
+    if (!traits.isIndependent(Metadata))
+        @compileError("OwnedReceive requires metadata with independent value storage");
+    return struct {
+        pub const channel_owned = true;
+        event: Received(Metadata) = .eof,
+        lease: BufferLease = .{},
+        const Self = @This();
+
+        pub fn frame(self: *const Self) ?Message(Metadata) {
+            self.lease.assertLive();
+            return self.event.frame();
+        }
+        pub fn move(self: *Self) Self {
+            const result = Self{ .event = self.event, .lease = self.lease.move() };
+            self.event = .eof;
+            return result;
+        }
+        pub fn deinit(self: *Self) void {
+            self.lease.release();
+            self.event = .eof;
+        }
+    };
+}
+
 pub const ReceiveOptions = struct { partial: bool = false };
 
-/// Independently stored payload backed by a `BufferLease` (allocator, pool, or
-/// custom release hook). Moving it via `move()` leaves the previous handle empty.
+/// Independently stored payload backed by a `BufferLease`. Pass a pool's
+/// allocator to reuse storage. Moving the message leaves the old handle empty.
 pub fn OwnedMessage(comptime Metadata: type) type {
-    if (!@import("../execution/value_traits.zig").isIndependent(Metadata))
+    if (!traits.isIndependent(Metadata))
         @compileError("OwnedMessage requires metadata with independent value storage");
     return struct {
         pub const channel_owned = true;
@@ -73,53 +91,12 @@ pub fn OwnedMessage(comptime Metadata: type) type {
             const lease = try BufferLease.dupeAllocator(allocator, frame.payload);
             return initWithLease(lease, frame);
         }
-        pub fn initFromPool(pool: *BufferPool, frame: Message(Metadata)) !@This() {
-            const lease = try pool.dupe(frame.payload);
-            return initWithLease(lease, frame);
-        }
         pub fn initWithLease(lease: BufferLease, frame: Message(Metadata)) @This() {
             var owned = frame;
             owned.payload = lease.bytes();
             return .{ .frame = owned, .lease = lease };
         }
         const Owned = @This();
-        const fluent = @import("../execution/sender.zig");
-        pub const Borrow = struct {
-            pub const borrowed_result = true;
-            item: *Owned,
-        };
-        pub const Hold = fluent.Sender(Held);
-        /// Transfer the lease to an operation. A continuation can borrow the
-        /// frame for asynchronous I/O or transfer it to a channel.
-        pub fn hold(self: Owned) Hold {
-            return fluent.asSender(Held{ .item = self });
-        }
-        const Held = struct {
-            item: Owned,
-            pub const Values = @Tuple(&.{Borrow});
-            pub fn deinit(self: *Held) void {
-                self.item.deinit();
-            }
-            pub fn connectInto(self: Held, out: anytype, receiver: anytype) void {
-                out.* = .{ .item = self.item, .receiver = .init(receiver) };
-            }
-            pub fn Operation(comptime R: type) type {
-                return struct {
-                    item: Owned,
-                    receiver: @import("../execution/protocol.zig").TypedReceiver(Values, R),
-                    output: Values = undefined,
-                    pub fn start(self: *@This()) void {
-                        if (!self.item.isOwned()) return self.receiver.setStopped();
-                        self.output = .{.{ .item = &self.item }};
-                        self.receiver.setValue(&self.output);
-                    }
-                    pub fn deinit(self: *@This()) void {
-                        self.item.deinit();
-                    }
-                };
-            }
-        };
-
         pub fn isOwned(self: @This()) bool {
             return self.lease.isOwned();
         }

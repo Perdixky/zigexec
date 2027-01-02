@@ -1,5 +1,9 @@
 const std = @import("std");
 const ex = @import("zigexec");
+const environment = ex.protocol.environment;
+const tokens = ex.protocol.stop_token;
+const connections = ex.execution.connect;
+const HookSender = @import("support.zig").HookSender;
 const linux = std.os.linux;
 const Loop = ex.IoUring.RecvLoop;
 
@@ -11,14 +15,14 @@ test "an early successful consumer retires the live multishot receive before com
         pool: *ex.IoUring.ProvidedBufferPool,
         done: *ex.RunLoop,
 
-        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+        pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
             return .{};
         }
         pub fn onBytes(self: *@This(), _: []const u8) ex.Just(.{bool}) {
             self.offers += 1;
             return ex.just(.{true});
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!ex.Values(.{})) void {
             _ = result catch |err| {
                 self.failure = err;
                 self.complete();
@@ -42,7 +46,7 @@ test "an early successful consumer retires the live multishot receive before com
         pool: ex.IoUring.ProvidedBufferPool = undefined,
         receiver: Receiver = undefined,
         failure: ?anyerror = null,
-        operation: ex.Connection(Loop.Run(*Receiver), *Receiver) = undefined,
+        operation: connections.Connection(Loop.Run(*Receiver), *Receiver) = undefined,
         task: ex.ScheduleTask = .{ .run = run },
         fn run(task: *ex.ScheduleTask) void {
             const self: *@This() = @fieldParentPtr("task", task);
@@ -53,7 +57,7 @@ test "an early successful consumer retires the live multishot receive before com
             self.receiver = .{ .pool = &self.pool, .done = &self.done };
             const loop = Loop{ .pool = &self.pool, .fd = self.socket };
             var sender = loop.run(&self.receiver);
-            ex.connectInto(&self.operation, &sender, &self.receiver);
+            connections.connectInto(&self.operation, &sender, &self.receiver);
             self.operation.start();
         }
     };
@@ -83,7 +87,7 @@ test "multishot per-connection backpressure caps borrowed pool slots on a slow r
         total_bytes: usize = 0,
         failure: ?anyerror = null,
 
-        pub fn getEnv(_: *@This()) ex.UnstoppableEnv {
+        pub fn getEnv(_: *@This()) environment.UnstoppableEnv {
             return .{};
         }
         const Consumer = @This();
@@ -103,7 +107,7 @@ test "multishot per-connection backpressure caps borrowed pool slots on a slow r
             if (self.total_bytes == 0) self.first_offered.finish();
             return self.gate.acquire().then(Check, .{ self, item });
         }
-        pub fn setValue(self: *@This(), result: anyerror!*const ex.Values(.{})) void {
+        pub fn setValue(self: *@This(), result: anyerror!ex.Values(.{})) void {
             _ = result catch |err| {
                 self.failure = err;
                 self.complete();
@@ -128,7 +132,7 @@ test "multishot per-connection backpressure caps borrowed pool slots on a slow r
         pool: ex.IoUring.ProvidedBufferPool = undefined,
         receiver: Receiver = undefined,
         failure: ?anyerror = null,
-        operation: ex.Connection(Loop.Run(*Receiver), *Receiver) = undefined,
+        operation: connections.Connection(Loop.Run(*Receiver), *Receiver) = undefined,
         task: ex.ScheduleTask = .{ .run = run },
         fn run(task: *ex.ScheduleTask) void {
             const self: *@This() = @fieldParentPtr("task", task);
@@ -146,7 +150,7 @@ test "multishot per-connection backpressure caps borrowed pool slots on a slow r
             };
             const loop = Loop{ .pool = &self.pool, .fd = self.socket };
             var sender = loop.run(&self.receiver);
-            ex.connectInto(&self.operation, &sender, &self.receiver);
+            connections.connectInto(&self.operation, &sender, &self.receiver);
             self.operation.start();
         }
     };
@@ -199,7 +203,7 @@ test "a multishot borrow survives handler cleanup on error, stop and cancellatio
     const Probe = struct {
         pool: *ex.IoUring.ProvidedBufferPool,
         mode: enum { fail, stop, cancel },
-        source: *ex.StopSource,
+        source: *tokens.StopSource,
         cleanups: usize = 0,
         borrowed_during_cleanup: bool = false,
 
@@ -218,33 +222,30 @@ test "a multishot borrow survives handler cleanup on error, stop and cancellatio
             pub fn Operation(comptime R: type) type {
                 return struct {
                     spec: Delivery,
-                    receiver: ex.TypedReceiver(Values, R),
-                    after: ex.CleanupContinuation = undefined,
-                    task: ex.ScheduleTask = .{ .run = retire },
-
+                    receiver: ex.execution.receiver.Receiver(Values, R),
                     pub fn start(self: *@This()) void {
                         switch (self.spec.handler.mode) {
                             .fail => self.receiver.setValue(error.HandlerFailed),
                             .stop => self.receiver.setStopped(),
                             .cancel => {
                                 _ = self.spec.handler.source.requestStop();
-                                self.receiver.setValue(&Values{true});
+                                self.receiver.setValue(Values{true});
                             },
                         }
                     }
 
-                    pub fn deinitAsync(self: *@This(), after: ex.CleanupContinuation) void {
-                        self.after = after;
-                        self.spec.handler.pool.context.postRetirement(&self.task);
+                    pub fn deinit(self: *@This()) HookSender(@This()) {
+                        return .{ .owner = self };
+                    }
+                    pub fn submitHook(self: *@This(), after: *ex.ScheduleTask) void {
+                        self.spec.handler.pool.context.postRetirement(after);
                     }
 
-                    fn retire(task: *ex.ScheduleTask) void {
-                        const self: *@This() = @fieldParentPtr("task", task);
+                    pub fn hookFinished(self: *@This()) void {
                         const handler = self.spec.handler;
                         handler.cleanups += 1;
                         handler.borrowed_during_cleanup = (handler.pool.borrowed_slots != 0 or handler.pool.private_buffers != 0) and
                             std.mem.eql(u8, "x", self.spec.bytes);
-                        self.after.run();
                     }
                 };
             }
@@ -261,7 +262,7 @@ test "a multishot borrow survives handler cleanup on error, stop and cancellatio
     defer _ = linux.close(pair[1]);
     const loop = Loop{ .pool = &pool, .fd = pair[0] };
     for ([_]@FieldType(Probe, "mode"){ .fail, .stop, .cancel }) |mode| {
-        var stop: ex.StopSource = .{};
+        var stop: tokens.StopSource = .{};
         defer stop.deinit();
         var probe = Probe{ .pool = &pool, .mode = mode, .source = &stop };
         try std.testing.expectEqual(1, linux.write(pair[1], "x", 1));

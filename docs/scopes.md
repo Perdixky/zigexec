@@ -5,26 +5,26 @@
 Use `whenAll` for a fixed set of branches. Use `letAsyncScope` when new work appears at run time. Each call to `spawn` starts one operation. Only the accept loop repeats in this example.
 
 ```zig
-// letAsyncScope receives its captured values as callback parameters.
-// See examples/async_echo.zig for the complete acceptLoop callback.
+// Simplified from AcceptLoop.call in examples/async_echo.zig.
 return ex.sequence(.{
     permits.acquireOwnedPermit(),
     listener.acceptOwned(),
 })
-    .then(spawnSession, .{ pool, echo, sessions })
-    .then(reachedSessionLimit, .{ remaining })
+    .then(Spawn, spawn)
     .uponError(printTransientAcceptError, .{})
     .repeatUntil();
 ```
 
-In [async_echo.zig](../examples/async_echo.zig), `pc.listen(...).letAsyncScope(accept, .{})` owns the listener through the last session. `spawnSession` receives an owned permit and pending socket. Its final step is
+The outer `syncWait` drives [io_uring](io_uring.md#drive-the-event-loop) on the thread that created the context. The scope shares that loop and waits for its children to retire.
+
+In [async_echo.zig](../examples/async_echo.zig), `pc.listen(...).letValue(Serve, ...)` owns the listener through the last session. `Spawn.call` receives an owned permit and pending socket, starts the session and returns whether to stop accepting.
 
 ```zig
-const session = permit.hold()
-    .letValue(pending.open(), .{})
-    .letValue(echo, .{})
+var session = permit.move().hold()
+    .letValue(pending.move().open().letValue(Session, .{ .args = self.echo_args }), .{})
     .uponError(printError, .{});
-try sessions.spawn(session);
+errdefer ex.execution.cleanup.discardSender(&session);
+try self.sessions.spawn(session);
 ```
 
 ```sh
@@ -33,11 +33,11 @@ zig build run-async-echo -Dtls=false -- 9000 --max-connections 128
 
 [P3149R11 §4.4](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2025/p3149r11.html) shows a listener loop that spawns one task per connection. In our example the scope waits for sessions and `sync.Semaphore` limits simultaneous connections. Direct echo reads and writes in sequence. Only `--queued` and `--pooled` create a [bounded channel](coordination.md) between the reader and writer of each connection.
 
-A permit is returned after socket cleanup. On admission failure the caller retains both handles and releases them with `errdefer`. The default handler borrows one frame through its send. Queued sessions copy frames into owned storage before transferring them across a channel. Use `--sessions N` to stop accepting after N admissions and wait for the sessions.
+A permit is returned after socket cleanup. On admission failure the caller discards the unstarted session with `errdefer`. Direct echo retains the lease until send cleanup. Queued sessions transfer each owned frame directly to the channel. Use `--sessions N` to stop accepting after N admissions and wait for the sessions.
 
 ## Lifetime and errors
 
-- `letAsyncScope` calls its callback with `ex.AsyncScopeToken` followed by the values from the listening sender. The callback returns `void`, a sender, or an error union of either. The body retires before join, so an association held by that operation cannot block itself. Borrowed body results are rejected.
+- `letAsyncScope` calls its callback with `ex.AsyncScopeToken` followed by the scoped listener view. The callback returns `void`, a sender, or an error union of either. The body retires before join, so an association held by that operation cannot block itself. Borrowed body results are rejected.
 - `token.spawn(work)` inherits the allocator and start scheduler. The token attaches scope cancellation. Jobs have empty success tuples. A child error records the first error and asks siblings to stop. Handle session-local errors before spawning to keep unrelated sessions alive. Factory failure, body failure and body cancellation also request stop. A successful body leaves outstanding children free to finish or spawn additional work.
 - `token.spawnFuture(work)` starts work immediately and returns a one-shot observer. Observe or abandon it inside the scope. If the observer is canceled it can finish with stopped while work continues. The scope retains the worker until cleanup. A result already available wins. A ready, unconsumed future still holds an association.
 - Explicit `SimpleCountingScope` and `CountingScope` retain the low-level API. `associate` registers immediately and starts lazily. `close` closes admission. `requestStop` on `CountingScope` requests cancellation independently. Start `join()` and wait before destruction. Explicit `ex.spawn` requires handled errors and an allocator. Rejected handoffs return `error.ScopeClosed`. A rejected `spawnFuture` consumes its input and returns a stopped observer.

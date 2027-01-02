@@ -1,8 +1,19 @@
+/// Build a success/argument tuple from a list of types: Values(.{i64, bool}).
+pub fn Values(comptime types: anytype) type {
+    var fields: [types.len]type = undefined;
+    for (types, 0..) |T, i| {
+        if (@TypeOf(T) != type) @compileError("Values expects a list of types, e.g. .{ i64, bool }");
+        fields[i] = T;
+    }
+    return @Tuple(&fields);
+}
+
 /// Materialize literals using the corresponding callback parameter when known.
 /// `just` and generic parameters have no hint and use the default numeric types.
 pub fn RuntimeTuple(comptime T: type, comptime params: []const ?type) type {
-    if (@typeInfo(T) != .@"struct" or !@typeInfo(T).@"struct".is_tuple)
+    if (!isTuple(T))
         @compileError("zigexec: expected a tuple literal such as .{value} or .{}");
+
     const fields = @typeInfo(T).@"struct".field_types;
     var types: [fields.len]type = undefined;
     for (fields, 0..) |field, i| {
@@ -25,19 +36,4 @@ pub fn ValueTuple(comptime T: type) type {
 pub fn isTuple(comptime T: type) bool {
     // .{} has the empty anonymous struct type on Zig master.
     return @typeInfo(T) == .@"struct" and (@typeInfo(T).@"struct".is_tuple or T == @TypeOf(.{}));
-}
-
-/// Flatten the success tuples of a fixed collection in input order.
-pub fn AllValues(comptime Senders: type) type {
-    var count: usize = 0;
-    for (@typeInfo(Senders).@"struct".field_types) |f| count += @typeInfo(f.Values).@"struct".field_types.len;
-    var types: [count]type = undefined;
-    var i: usize = 0;
-    for (@typeInfo(Senders).@"struct".field_types) |f| {
-        for (@typeInfo(f.Values).@"struct".field_types) |v| {
-            types[i] = v;
-            i += 1;
-        }
-    }
-    return @Tuple(&types);
 }

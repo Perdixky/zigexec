@@ -3,6 +3,7 @@
 //! RunLoop.Scheduler, and IoUring.Scheduler) are stored inline so passing either a
 //! value or `&temporary` never dangles. Larger or stateful pointer-receiver
 //! schedulers are borrowed by pointer and must remain stable until work finishes.
+const contract = @import("../protocol/scheduler.zig");
 const Task = @import("../detail/task.zig").Task;
 const scheduled = @import("../detail/scheduled.zig");
 const Self = @This();
@@ -10,17 +11,27 @@ const Self = @This();
 storage: usize,
 submit_fn: *const fn (usize, *Task) anyerror!void,
 
+/// Capture a typed handle from a stable operation slot. Pointer-receiver
+/// schedulers borrow the slot, just as they do at the dynamic boundary.
+pub fn Handle(comptime S: type) type {
+    if (@typeInfo(S) == .pointer or isInlineHandle(S)) return S;
+    return *S;
+}
+
+pub fn capture(slot: anytype) Handle(@TypeOf(slot.*)) {
+    return if (Handle(@TypeOf(slot.*)) == @TypeOf(slot.*)) slot.* else slot;
+}
+
 fn isInlineHandle(comptime S: type) bool {
     if (@sizeOf(S) > @sizeOf(usize) or @alignOf(S) > @alignOf(usize)) return false;
-    if (!@hasDecl(S, "submit")) return false;
+    if (!contract.hasSubmit(S)) return false;
     const fn_info = @typeInfo(@TypeOf(S.submit)).@"fn";
     return fn_info.param_types.len == 2 and fn_info.param_types[0] == S;
 }
 
 fn callSubmit(scheduler: anytype, task: *Task) anyerror!void {
     const S = @TypeOf(scheduler);
-    const Base = if (@typeInfo(S) == .pointer) @typeInfo(S).pointer.child else S;
-    const ret = @typeInfo(@TypeOf(Base.submit)).@"fn".return_type.?;
+    const ret = contract.SubmitResult(S);
     if (comptime @typeInfo(ret) == .error_union) {
         return scheduler.submit(task);
     } else {

@@ -1,16 +1,17 @@
-const behaviour = @import("../detail/completion_behaviour.zig");
-const StartGuard = @import("../detail/start_guard.zig").StartGuard;
 const std = @import("std");
-const c = @import("../execution/protocol.zig");
+const behavior = @import("../protocol/completion_behavior.zig");
+const operation_contract = @import("../protocol/operation.zig");
+const receiver_contract = @import("../protocol/receiver.zig");
+const tokens = @import("../protocol/stop_token.zig");
+const child_slots = @import("../execution/child_slot.zig");
+const lifetime = @import("../execution/cleanup.zig");
+const receivers = @import("../execution/receiver.zig");
 const Task = @import("../detail/task.zig").Task;
 const Trampoline = @import("../schedulers/trampoline.zig").TrampolineScheduler;
 const CancelSlot = @import("../cancellation/slot.zig").Slot;
 
-/// How many rounds that complete synchronously may run on one trampoline frame
-/// before the loop hands control back to the trampoline's FIFO. Rounds are
-/// always entered through the trampoline; this only bounds how many may nest
-/// inside a single `execute` call, so the C stack stays flat however many
-/// iterations a chain performs. Tunable for workloads that prefer fewer hops.
+/// Rounds that may complete inline share a bounded trampoline frame.
+/// Async success paths with synchronous reset bypass the trampoline.
 var inline_rounds: std.atomic.Value(usize) = .init(16);
 
 pub fn getInlineRounds() usize {
@@ -23,14 +24,9 @@ pub fn setInlineRounds(rounds: usize) void {
 
 /// Keep the child connected between rounds and run its optional reset hook.
 /// The receiver environment is forwarded without an iteration scope.
-/// The round's task is embedded here instead of connecting a startsOn
-/// (trampoline) wrapper, so a round builds no per-round scheduler op.
-///
-/// A round that completes synchronously is consumed by the `execute` call that
-/// started it, so an inline chain pays no per-round trampoline hop. A round
-/// that suspends completes later, off the loop's stack. An atomic handshake
-/// hands off the response after start and any required cleanup have finished.
-/// Inline children with no asynchronous cleanup need no thread handoff.
+/// Only a successful completion can lead to another iteration. An early
+/// worker completion hands ownership back to the start loop, which advances
+/// without recursion. A late completion starts the next round itself.
 pub fn Repeat(comptime S: type, comptime until: bool) type {
     const fields = @typeInfo(S.Values).@"struct".field_types;
     if (until) {
@@ -43,55 +39,96 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
         sender: S,
         pub const Values = @Tuple(&.{});
         const Self = @This();
+        pub const CompletionBehavior = behavior.Routes(Route, behavior.Topology.static);
+
+        fn afterStart(comptime E: type) bool {
+            return switch (behavior.timing(S, E)) {
+                .deferred => true,
+                .asynchronous => behavior.affinity(S, E) == .same_thread,
+                else => false,
+            };
+        }
+
+        fn bypassTrampoline(comptime E: type, comptime Child: type) bool {
+            // A reset sender can itself complete inline and reenter the loop.
+            const success = behavior.ChannelOf(S, E, .value);
+            return (success.timing == .asynchronous or success.timing == .deferred) and
+                lifetime.ResetResult(Child) == void;
+        }
+
+        fn Route(comptime E: type, comptime ch: behavior.Channel) type {
+            const pre_stop = ch == .stopped and (E == void or @FieldType(E, "stop_token") != tokens.NeverStopToken);
+            if (ch == .value and !until) return behavior.Never;
+            if (!pre_stop and !behavior.ChannelOf(S, E, ch).reachable) return behavior.Never;
+            if (E == void) return behavior.Unknown;
+            return struct {
+                const Child = operation_contract.OperationOf(S, *lifetime.LifecycleProbe(E, true));
+                pub const timing: behavior.Timing = if (!pre_stop and afterStart(E) and bypassTrampoline(E, Child)) .asynchronous else .unknown;
+                pub const affinity: behavior.Affinity = if ((behavior.timing(S, E) == .synchronous or behavior.affinity(S, E) == .same_thread) and
+                    lifetime.ResetResult(Child) == void and lifetime.DeinitResult(Child) == void) .same_thread else .unknown;
+            };
+        }
+
         pub fn Operation(comptime R: type) type {
-            const info = behaviour.getCompletionBehaviour(S, c.EnvOf(R));
+            const E = receiver_contract.EnvOf(R);
+            const child_synchronous = behavior.timing(S, E) == .synchronous;
+            const late = afterStart(E);
+            const child_topology = behavior.topology(S, E);
             // A fixed topology may still have concurrent subscribers. Each
             // registration claims the slot or falls back independently.
-            const use_cancel_slot = info.topology == .static and !info.isSynchronous() and
-                @hasField(c.EnvOf(R), "cancel_slot") and @FieldType(c.EnvOf(R), "stop_token") != c.NeverStopToken;
-            const nested = c.isRepeated(R);
+            const use_cancel_slot = child_topology == .static and !child_synchronous and
+                @hasField(E, "cancel_slot") and @FieldType(E, "stop_token") != tokens.NeverStopToken;
+            const nested = receivers.isRepeated(R);
             return struct {
                 pub const __zigexec_repeated = true;
-                pub const deinit_children = .{"child"};
-                receiver: c.TypedReceiver(Values, R),
-                task: Task = .{ .run = execute },
-                child: c.ConnectedChild(S, *Op) = .{},
+                receiver: receivers.Receiver(Values, R),
+                task: if (direct) void else Task = if (direct) {} else .{ .run = execute },
+                child: Slot = .{},
                 cancel_slot: if (use_cancel_slot) CancelSlot else void = if (use_cancel_slot) .{} else {},
-                started: StartGuard = .{},
-                phase: if (synchronous) void else std.atomic.Value(Phase) = if (synchronous) {} else .init(.starting),
+                phase: if (handoff) std.atomic.Value(Phase) else void = if (handoff) .init(.starting) else {},
                 outcome: Outcome = .initial,
+                failure: if (can_fail) receivers.Receiver(Values, R).Failure else void = undefined,
+                // A new round starts only after the previous reset completes.
+                // Final retirement and reset can therefore share this slot.
+                lifecycle: union {
+                    reset: lifetime.Driver(Slot, .reset, Op, resetFinished),
+                    cancel: lifetime.Cleanup(Slot, Op, finishDeliver),
+                    settle: lifetime.Cleanup(Slot, Op, finishSettle),
+                } = undefined,
                 const Op = @This();
-                const Child = c.OperationOf(S, *Op);
-                const reset_kind = c.resetKind(Child);
-                const synchronous = info.isSynchronous() and c.deinitKind(Child) != .async_cleanup;
+                const Slot = child_slots.ConnectedChild(S, *Op);
+                const Child = Slot.Operation;
+                pub const deinit = lifetime.ForwardChild(Op).deinit;
+
+                const direct = bypassTrampoline(E, Child);
+                const synchronous = child_synchronous and (nested or lifetime.DeinitResult(Child) == void);
+                // If a worker can complete before start returns, wait for
+                // both parties before reusing or releasing the operation.
+                const handoff = !late and !synchronous;
 
                 const Phase = enum(u8) { starting, waiting, completed };
 
-                const Outcome = union(enum) {
-                    initial,
-                    again,
-                    value,
-                    err: c.TypedReceiver(Values, R).Failure,
-                    stopped,
-                };
+                const can_fail = behavior.ChannelOf(S, E, .err).reachable;
+                const Outcome = enum(u8) { again, value, initial, err, stopped };
 
-                pub fn reset(self: *Op) void {
+                pub fn reset(self: *Op) lifetime.ResetResult(Slot) {
                     self.outcome = .initial;
                     if (use_cancel_slot) self.cancel_slot = .{};
+                    return lifetime.resetOperation(&self.child);
                 }
 
                 pub fn start(self: *Op) void {
-                    self.started.begin();
                     self.schedule();
                 }
-                pub fn getEnv(self: *Op) c.EnvOf(R) {
+                pub fn getEnv(self: *Op) E {
                     const env = self.receiver.getEnv();
                     if (comptime use_cancel_slot) return env.withCancelSlot(&self.cancel_slot);
-                    if (comptime info.topology == .dynamic and @hasField(c.EnvOf(R), "cancel_slot"))
+                    if (comptime child_topology == .dynamic and @hasField(E, "cancel_slot"))
                         return env.withCancelSlot(null);
                     return env;
                 }
                 fn schedule(self: *Op) void {
+                    if (direct) return self.run();
                     (Trampoline{}).submit(&self.task);
                 }
                 fn resetFinished(self: *Op) void {
@@ -101,10 +138,11 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
 
                 fn execute(task: *Task) void {
                     const self: *Op = @fieldParentPtr("task", task);
-                    // How many rounds this frame may run before resubmitting.
-                    // Clamped to at least one so a zero budget still makes
-                    // progress rather than spinning through the trampoline.
-                    var budget = @max(getInlineRounds(), 1);
+                    self.run();
+                }
+
+                fn run(self: *Op) void {
+                    var budget = if (direct) {} else @max(getInlineRounds(), 1);
                     while (true) {
                         // Stop is observed before every round, including the
                         // first, whose child was connected eagerly and still
@@ -112,32 +150,38 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                         if (self.receiver.getEnv().stop_token.stopRequested()) {
                             self.outcome = .stopped;
                             if (nested) return self.finishDeliver();
-                            return self.child.cleanup(c.CleanupContinuation.init(self, finishDeliver));
+                            self.lifecycle = .{ .cancel = .{} };
+                            return self.lifecycle.cancel.start(&self.child, self);
                         }
-                        if (reset_kind != .none and self.outcome == .again) {
-                            if (reset_kind == .async_cleanup)
-                                return c.resetOperation(&self.child.op, c.CleanupContinuation.init(self, resetFinished));
-                            c.resetOperationSync(&self.child.op);
+                        if (self.outcome == .again) {
+                            if (lifetime.ResetResult(Child) != void) {
+                                self.lifecycle = .{ .reset = .{} };
+                                return self.lifecycle.reset.start(&self.child, self);
+                            }
+                            lifetime.resetOperation(&self.child.op);
                         }
-                        if (!synchronous) self.phase.store(.starting, .monotonic);
+                        // A guaranteed late callback owns the next round.
+                        if (late) return self.child.start();
+                        if (!child_synchronous) self.phase.store(.starting, .monotonic);
                         self.child.start();
-                        // The completion thread may destroy self after handoff.
-                        if (!synchronous and self.phase.swap(.waiting, .acq_rel) == .starting) return;
+                        // Synchronous children can suspend only on final cleanup.
+                        // The callback may destroy self once we publish .waiting.
+                        if (handoff and (!child_synchronous or self.outcome != .again) and
+                            self.phase.swap(.waiting, .acq_rel) == .starting) return;
                         if (self.outcome != .again) return self.finishDeliver();
-                        budget -= 1;
-                        if (budget == 0) break;
+                        if (!direct) {
+                            budget -= 1;
+                            if (budget == 0) return self.schedule();
+                        }
                     }
-                    // Budget exhausted: hand the stack back to the trampoline
-                    // rather than growing this one without bound.
-                    self.schedule();
                 }
 
                 fn finishDeliver(self: *Op) void {
                     if (comptime use_cancel_slot) self.cancel_slot.deinit();
                     switch (self.outcome) {
                         .initial, .again => unreachable,
-                        .value => self.receiver.setValue(&.{}),
-                        .err => |err| err.deliver(self.receiver),
+                        .value => self.receiver.setValue(.{}),
+                        .err => if (can_fail) self.failure.deliver(self.receiver) else unreachable,
                         .stopped => self.receiver.setStopped(),
                     }
                 }
@@ -145,7 +189,7 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                 fn finishSettle(self: *Op) void {
                     // The second arrival owns the operation. The other thread
                     // must not access it again after the exchange.
-                    if (self.phase.swap(.completed, .acq_rel) == .starting) return;
+                    if (handoff and self.phase.swap(.completed, .acq_rel) == .starting) return;
                     if (self.outcome == .again) return self.schedule();
                     self.finishDeliver();
                 }
@@ -153,17 +197,26 @@ pub fn Repeat(comptime S: type, comptime until: bool) type {
                 fn settle(self: *Op, outcome: Outcome) void {
                     self.outcome = outcome;
                     if (synchronous) {
-                        if (!nested and outcome != .again) self.child.cleanup(c.CleanupContinuation.noop);
+                        if (!nested and outcome != .again) lifetime.cleanupOperation(&self.child);
                         return;
+                    }
+                    if (child_synchronous) {
+                        if (outcome == .again) return;
+                        self.phase.store(.starting, .monotonic);
                     }
                     // An enclosing loop owns the final cleanup of fixed children.
                     if (nested or outcome == .again) return self.finishSettle();
-                    self.child.cleanup(c.CleanupContinuation.init(self, finishSettle));
+                    self.lifecycle = .{ .settle = .{} };
+                    self.lifecycle.settle.start(&self.child, self);
                 }
 
                 pub fn setValue(self: *Op, result: anytype) void {
-                    const values = result catch |err| return self.settle(.{ .err = .init(err) });
-                    const done = until and values.*[0];
+                    const values = result catch |err| {
+                        if (!can_fail) unreachable;
+                        self.failure = .init(err);
+                        return self.settle(.err);
+                    };
+                    const done = until and values[0];
                     self.settle(if (done) .value else .again);
                 }
                 pub fn setStopped(self: *Op) void {

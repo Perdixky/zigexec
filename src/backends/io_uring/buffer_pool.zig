@@ -17,6 +17,8 @@ pub const Slot = struct {
 };
 
 pub const Pool = struct {
+    /// The pool is returned by value. Bind only when a receiver retains its address.
+    pinned: @import("../../detail/move_guard.zig").SharedPin = .unbound,
     br: *align(std.heap.page_size_min) linux.io_uring_buf_ring,
     data: []u8,
     slots: []Slot,
@@ -34,6 +36,7 @@ pub const Pool = struct {
     private_buffers: usize = 0,
 
     pub fn perConnectionLimit(self: *const Pool) usize {
+        self.pinned.assertUnchangedOrUnbound();
         if (self.max_borrowed_per_connection != 0) return self.max_borrowed_per_connection;
         return if (self.slots.len >= 4) @min(@as(usize, 16), self.slots.len / 4) else self.slots.len;
     }
@@ -69,7 +72,7 @@ pub const Pool = struct {
     }
 
     fn initOnReactor(allocator: Allocator, context: *Context, group: u16, count: u16, multi: bool) !Pool {
-        std.debug.assert(context.isReactorThread());
+        std.safety.assert(context.isReactorThread());
         if (context.provided_buffer_ring == .unavailable) return error.OperationNotSupported;
         const slots = try allocator.alloc(Slot, count);
         errdefer allocator.free(slots);
@@ -107,6 +110,7 @@ pub const Pool = struct {
     }
 
     pub fn deinit(self: *Pool) void {
+        self.pinned.assertUnchangedOrUnbound();
         if (self.context.isReactorThread()) return self.deinitOnReactor();
         const DeinitJob = struct {
             task: Task = .{ .run = run },
@@ -127,19 +131,21 @@ pub const Pool = struct {
     }
 
     fn deinitOnReactor(self: *Pool) void {
-        std.debug.assert(self.private_buffers == 0 and self.borrowed_slots == 0);
+        std.safety.assert(self.private_buffers == 0 and self.borrowed_slots == 0);
         Ring.free_buf_ring(self.context.ring.fd, self.br, @intCast(self.slots.len), self.group);
         self.allocator.free(self.data);
         self.allocator.free(self.slots);
     }
 
     pub fn buffer(self: *Pool, id: u16) []u8 {
+        self.pinned.assertUnchangedOrUnbound();
         return self.data[@as(usize, id) * chunk_size ..][0..chunk_size];
     }
 
     pub fn release(self: *Pool, id: u16) void {
+        const bytes = self.buffer(id);
         self.borrowed_slots -= 1;
-        Ring.buf_ring_add(self.br, self.buffer(id), id, @intCast(self.slots.len - 1), 0);
+        Ring.buf_ring_add(self.br, bytes, id, @intCast(self.slots.len - 1), 0);
         Ring.buf_ring_advance(self.br, 1);
     }
 };
